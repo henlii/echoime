@@ -1,0 +1,36 @@
+# NOTICE
+
+EchoIME（回响输入法）以 GNU General Public License v3.0（见根目录 `LICENSE`）发布。本项目包含并派生自以下开源项目与协议规范：
+
+## 1. 核心底座与输入法引擎
+
+- **fcitx5-android**
+  - 上游仓库：https://github.com/fcitx5-android/fcitx5-android
+  - 上游许可：LGPL-2.1-or-later
+  - 变更说明：本项目基于 `fcitx5-android` 提交 `0f4ef1d` 派生。依据 LGPL-2.1 第 3 条，本派生发布版本将整体许可转为 GPL-3.0-or-later。
+
+- **Fcitx5 及官方扩展子模块**（`fcitx5`、`fcitx5-lua`、`libime`、`fcitx5-chinese-addons`、`fcitx5-rime`）
+  - 上游组织：https://github.com/fcitx
+  - 上游许可：LGPL-2.1-or-later
+
+- **librime**（及预构建静态依赖 `glog`、`leveldb`、`lua`、`marisa`、`opencc`、`yaml-cpp`）
+  - 上游仓库：https://github.com/rime/librime
+  - 上游许可：BSD-3-Clause（各第三方依赖保留其原始许可）
+
+## 2. 词库与同步协议参考
+
+- **rime-ice（雾凇拼音）**
+  - 上游仓库：https://github.com/iDvel/rime-ice
+  - 上游许可：GPL-3.0
+  - 使用方式：本仓库不直接存储大体积词库压缩包；构建时通过脚本按需获取并打包为内置初始词库。
+
+- **SyncClipboard 协议与参考实现**
+  - 协议来源：https://github.com/Jeric-X/SyncClipboard（MIT）
+  - Android 端协议交互参考：https://github.com/qh7574/Fcitx5-SyncClipboard（LGPL-2.1）
+
+## 3. 规划集成的端侧语音组件（M3）
+
+- **sherpa-onnx**
+  - 上游仓库：https://github.com/k2-fsa/sherpa-onnx
+  - 上游许可：Apache-2.0（与 GPL-3.0 兼容）
+  - 使用方式：M3 阶段作为按需下载端侧语音模型的本地推理运行时集成，并隔离在独立子进程中运行。

@@ -1,162 +1,87 @@
-# fcitx5-android
+# EchoIME（回响输入法）
 
-[Fcitx5](https://github.com/fcitx/fcitx5) input method framework and engines ported to Android.
+面向中文多端用户的开源输入法项目。Android 端基于 [fcitx5-android](https://github.com/fcitx5-android/fcitx5-android) 构建，将 Rime 引擎、雾凇拼音初始词库、跨设备剪贴板同步、WebDAV 词库同步以及全可配置的语音与大模型能力打包为单个 APK，开箱可用且不绑定任何云服务商。
 
-## Download
+- 仓库地址：https://github.com/henlii/echoime
+- 开源协议：[GPL-3.0](LICENSE)（上游组件归属见 [NOTICE](NOTICE)）
+- 架构设计：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
-[<img src="https://github.com/rubenpgrady/get-it-on-github/raw/refs/heads/main/get-it-on-github.png" alt="Git it on GitHub" width="207" height="80">](https://github.com/fcitx5-android/fcitx5-android/releases/latest)
-[<img src="https://fdroid.gitlab.io/artwork/badge/get-it-on.png" alt="Get it on F-Droid" width="207" height="80">](https://f-droid.org/packages/org.fcitx.fcitx5.android)
-[<img alt="Get it on Google Play" src="https://play.google.com/intl/en_us/badges/static/images/badges/en_badge_web_generic.png" width="207" height="80">](https://play.google.com/store/apps/details?id=org.fcitx.fcitx5.android)
+## 目标与范围
 
-You can also download the **latest CI build** on our Jeninks server: [![build status](https://img.shields.io/jenkins/build.svg?jobUrl=https://jenkins.fcitx-im.org/job/android/job/fcitx5-android/)](https://jenkins.fcitx-im.org/job/android/job/fcitx5-android/)
+### 包含
 
-> [!NOTE]
-> APKs downloaded from GitHub Release/F-Droid/Jenkins have the same signature, which means they're compatible when upgrading, but Google Play's do not.
-> <details>
-> <summary>(click here for detailed signature info)</summary>
-> <ul>
-> <li>Package Name: <code>org.fcitx.fcitx5.android</code></li>
-> <li>Certificate SHA-256 fingerprint:</li>
-> <ul>
-> <li>GitHub Release/Jenkins/F-Droid</li>
-> <code>E4:DB:1E:9E:DF:F1:36:29:D0:7D:E4:BB:F8:16:5F:E9:BD:85:57:AB:55:09:26:72:DA:8E:40:DB:E4:84:EC:D7</code>
-> <li>Google Play</li>
-> <code>06:53:6F:F6:E8:76:C0:14:E1:4B:44:6F:61:FA:2B:80:9E:06:67:39:A1:D1:17:0D:0A:7A:89:88:4C:48:00:33</code>
-> </ul>
-> </ul>
-> </details>
+- **单 APK 内置 Rime 与雾凇拼音**：将 `librime` 与 `fcitx5-rime` 直接编入主应用，首次启动自动初始化 `rime-ice` 全拼方案，无需额外安装 Rime 插件 APK。
+- **内置跨设备同步**：主应用内直接集成 SyncClipboard 客户端与 Rime WebDAV 词库同步，支持主备服务器地址自动切换，无需 Shizuku、SAF 授权或外部同步工具。
+- **全可配置语音与 AI 能力**：支持用户自带任意 OpenAI 兼容语音识别接口、流式 WebSocket ASR 与 OpenAI 兼容大模型接口，提供键盘内非跳转语音输入、文本润色纠错与候选栏上方「边写边译」。
+- **端侧离线语音识别**：支持按需下载本地 `sherpa-onnx` 模型（运行于独立 `:voice` 子进程并空闲自动回收），在线接口不可用时自动切回本地识别。
+- **包名独立共存**：采用 `io.github.henlii.echoime` 作为 `applicationId`，可与官方 `org.fcitx.fcitx5.android` 同机并存。
 
-In case you want Fcitx5 on other platforms: [macOS](https://github.com/fcitx-contrib/fcitx5-macos), [iOS](https://github.com/fcitx-contrib/fcitx5-ios), [HarmonyOS](https://github.com/fcitx-contrib/fcitx5-harmony), [ChromeOS](https://github.com/fcitx-contrib/fcitx5-chrome), [Windows](https://github.com/fcitx-contrib/fcitx5-windows); or [try Fcitx5 in the browser](https://fcitx-contrib.github.io/online/index.html)
+### 不包含
 
-## Project status
+- 不自建或绑定专有云端账号、闭源语音服务或收费中转 API。
+- 不将数百 MB 的离线语音模型直接打进默认 APK 安装包。
+- 不修改 Windows 小狼毫（Weasel）TSF 内核 DLL；桌面端后续通过外挂轻量托盘伴侣配合原生 Weasel / Fcitx5 补齐语音、AI 与同步体验。
 
-### Supported Languages
+## 路线图
 
-- English (with spell check)
-- Chinese
-  - Pinyin, Shuangpin, Wubi, Cangjie and custom tables (built-in, powered by [fcitx5-chinese-addons](https://github.com/fcitx/fcitx5-chinese-addons))
-  - Zhuyin/Bopomofo (via [Chewing Plugin](./plugin/chewing))
-  - Jyutping (via [Jyutping Plugin](./plugin/jyutping/), powered by [libime-jyutping](https://github.com/fcitx/libime-jyutping))
-- Vietnamese (via [UniKey Plugin](./plugin/unikey), supports Telex, VNI and VIQR)
-- Japanese (via [Anthy Plugin](./plugin/anthy))
-- Korean (via [Hangul Plugin](./plugin/hangul))
-- Sinhala (via [Sayura Plugin](./plugin/sayura))
-- Thai (via [Thai Plugin](./plugin/thai))
-- Generic (via [RIME Plugin](./plugin/rime), supports importing custom schemas)
+- [ ] **M1：基础输入与双同步单 APK** — 独立包名构建；内置 Rime 与首次启动自动部署雾凇拼音；内置 SyncClipboard（支持主备地址、防回环与敏感内容过滤）；内置 Rime WebDAV 按设备分目录同步（`WorkManager` 定时与手动触发）。
+- [ ] **M2：可配置语音输入与大模型辅助** — 键盘内嵌非跳转语音面板（流式上屏）；多配置 ASR（OpenAI Audio API / WebSocket）与 LLM（Chat Completions + 自定义提示词）管理；文本润色纠错与会话级「边写边译」预览条。
+- [ ] **M3：端侧离线语音与自动回退** — 独立 `:voice` 进程集成 `sherpa-onnx`；模型按需下载与校验；空闲自动销毁释放内存；在线 ASR 故障时自动回退至端侧离线模型。
+- [ ] **桌面伴侣（规划）** — Windows / Linux 轻量托盘伴侣与统一安装引导，复用同一套同步与可配置模型协议。
 
-### Implemented Features
+## 系统结构
 
-- Virtual Keyboard (layout not customizable yet)
-- Expandable candidate view
-- Clipboard management (plain text only)
-- Theming (custom color scheme, background image and dynamic color aka monet color after Android 12)
-- Popup preview on key press
-- Long press popup keyboard for convenient symbol input
-- Symbol and Emoji picker
-- Plugin System for loading addons from other installed apk
-- Floating candidates panel when using physical keyboard
+| 模块 | 路径 | 职责 |
+|---|---|---|
+| Android 主应用 | `app/` | IME 服务、键盘界面、内置 Rime 编译目标、EchoIME 同步与 AI 扩展 |
+| Fcitx5 核心库 | `lib/fcitx5`、`lib/fcitx5-lua`、`lib/libime`、`lib/fcitx5-chinese-addons` | 上游 Fcitx5 引擎、Lua 支持与中文基础设施 |
+| Rime 源码子模块 | `plugin/rime/src/main/cpp/` | `fcitx5-rime` 与基础 Rime 数据子模块，由 `:app` 直接引用编译 |
+| Gradle 构建约定 | `build-logic/` | SDK/NDK/CMake 版本定义与组件打包插件 |
+| 架构与技术文档 | `docs/` | 面向贡献者的系统设计与协议说明 |
 
-### Planned Features
+新增 EchoIME 业务代码统一放在 `app/src/main/java/org/fcitx/fcitx5/android/echoime/` 下，按 `rime/`、`sync/`、`ai/`、`voice/`、`ui/` 分包：界面层只通过各领域服务入口交互，不直接访问底层网络或文件系统。详细分层与数据流见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
-- Customizable keyboard layout
-- More input methods (via plugin)
+## 构建与验证
 
-## Screenshots
+### 依赖环境
 
-|拼音, Material Light theme, key border enabled|自然码双拼, Pixel Dark theme, key border disabled|
-|:-:|:-:|
-|<img src="https://github.com/fcitx5-android/fcitx5-android/assets/13914967/bd429247-62d9-4c78-bab8-70ef3ce47588" width="360px">|<img src="https://github.com/fcitx5-android/fcitx5-android/assets/13914967/3ae969c1-7ed0-4f92-a5df-19dc8c90a8c3" width="360px">|
+版本要求定义于 [Versions.kt](build-logic/convention/src/main/kotlin/Versions.kt)：
 
-|Emoji picker, Pixel Light theme, key border enabled|Symbol picker, Material Dark theme, key border disabled|
-|:-:|:-:|
-|<img src="https://user-images.githubusercontent.com/13914967/202181845-6a5f6bb2-a877-468c-851a-fd7e66e64ed4.png" width="360px">|<img src="https://user-images.githubusercontent.com/13914967/202181861-dd253439-1d5e-4f5f-9535-934f28796a6b.png" width="360px">|
+- JDK 17（构建 Gradle）
+- Android SDK：`platforms;android-36`、`build-tools;36.1.0`、`ndk;28.0.13004108`、`cmake;3.31.6`
+- 宿主机工具：`extra-cmake-modules`、`gettext`（Debian/Ubuntu 可用 `sudo apt install extra-cmake-modules gettext`）
 
-## Get involved
+### 拉取源码与必需子模块
 
-Trello kanban: https://trello.com/b/gftk6ZdV/kanban
+本仓库仅需初始化核心与 Rime 相关的 10 个子模块（无需拉取韩语、日语等独立语言插件），且必须递归拉取嵌套子模块（`yoga`、`kenlm`）：
 
-Matrix Room: https://matrix.to/#/#fcitx5-android:mozilla.org
-
-Discuss on Telegram: [@fcitx5_android_group](https://t.me/fcitx5_android_group) ([@fcitx5_android](https://t.me/fcitx5_android) originally)
-
-## Build
-
-### Dependencies
-
-- Android SDK Platform & Build-Tools 35.
-- Android NDK (Side by side) 25 & CMake 3.22.1, they can be installed using SDK Manager in Android Studio or `sdkmanager` command line.
-- [KDE/extra-cmake-modules](https://github.com/KDE/extra-cmake-modules)
-- GNU Gettext >= 0.20 (for `msgfmt` binary; or install `appstream` if you really have to use gettext <= 0.19.)
-
-### How to set up development environment
-
-<details>
-<summary>Prerequisites for Windows</summary>
-
-- Enable [Developer Mode](https://learn.microsoft.com/en-us/windows/apps/get-started/enable-your-device-for-development) so that symlinks can be created without administrator privilege.
-
-- Enable symlink support for `git`:
-
-    ```shell
-    git config --global core.symlinks true
-    ```
-
-</details>
-
-First, clone this repository and fetch all submodules:
-
-```shell
-git clone git@github.com:fcitx5-android/fcitx5-android.git
-git submodule update --init --recursive
+```bash
+git clone https://github.com/henlii/echoime.git
+cd echoime
+git submodule update --init --recursive \
+  lib/fcitx5/src/main/cpp/fcitx5 \
+  lib/fcitx5/src/main/cpp/prebuilt \
+  lib/fcitx5-lua/src/main/cpp/fcitx5-lua \
+  lib/libime/src/main/cpp/libime \
+  lib/fcitx5-chinese-addons/src/main/cpp/fcitx5-chinese-addons \
+  plugin/rime/src/main/cpp/fcitx5-rime \
+  plugin/rime/src/main/cpp/rime-prelude \
+  plugin/rime/src/main/cpp/rime-essay \
+  plugin/rime/src/main/cpp/rime-luna-pinyin \
+  plugin/rime/src/main/cpp/rime-stroke
 ```
 
-Install `extra-cmake-modules` and `gettext` with your system package manager:
+### 配置 SDK 并编译单 ABI 调试包
 
-```shell
-# For Arch Linux (Arch has gettext in it's base meta package)
-sudo pacman -S extra-cmake-modules
+在仓库根目录创建 `local.properties` 指定 `sdk.dir`，随后编译目标架构（模拟器常用 `x86_64`，真机常用 `arm64-v8a`）：
 
-# For Debian/Ubuntu
-sudo apt install extra-cmake-modules gettext
-
-# For macOS
-brew install extra-cmake-modules gettext
-
-# For Windows, install MSYS2 and execute in its shell (UCRT64)
-pacman -S mingw-w64-ucrt-x86_64-extra-cmake-modules mingw-w64-ucrt-x86_64-gettext
-# then add C:\msys64\ucrt64\bin to PATH
+```bash
+echo "sdk.dir=$ANDROID_HOME" > local.properties
+./gradlew :app:assembleDebug -PbuildABI=x86_64
 ```
 
-Install Android SDK Platform, Android SDK Build-Tools, Android NDK and cmake via SDK Manager in Android Studio:
+产物输出在 `app/build/outputs/apk/debug/`。
 
-<details>
-<summary>Detailed steps (screenshots)</summary>
+## 许可证与上游致谢
 
-**Note:** These screenshots are for references and the versions in them may be out of date.
-The current recommended versions are recorded in [Versions.kt](build-logic/convention/src/main/kotlin/Versions.kt) file.
-
-![Open SDK Manager](https://user-images.githubusercontent.com/13914967/202184493-3ee1546b-0a83-4cc9-9e41-d20b0904a0cf.png)
-
-![Install SDK Platform](https://user-images.githubusercontent.com/13914967/202184534-340a9e7c-7c42-49bd-9cf5-1ec9dcafcf32.png)
-
-![Install SDK Build-Tools](https://user-images.githubusercontent.com/13914967/202185945-0c7a9f39-1fcc-4018-9c81-b3d2bf1c2d3f.png)
-
-![Install NDK](https://user-images.githubusercontent.com/13914967/202185601-0cf877ea-e148-4b88-bd2f-70533189b3d4.png)
-
-![Install CMake](https://user-images.githubusercontent.com/13914967/202184655-3c1ab47c-432f-4bd7-a508-92096482de50.png)
-
-</details>
-
-### Trouble-shooting
-
-- Android Studio indexing takes forever to complete and cosumes a lot of memory.
-
-    Switch to "Project" view in the "Project" tool window (namely the file tree side bar), right click `lib/fcitx5/src/main/cpp/prebuilt` directory, then select "Mark Directory as > Excluded". You may also need to restart the IDE to interrupt ongoing indexing process.
-
-- Gradle error: "No variants found for ':app'. Check build files to ensure at least one variant exists." or "[CXX1210] <whatever>/CMakeLists.txt debug|arm64-v8a : No compatible library found"
-
-    Examine if there are environment variables set such as `_JAVA_OPTIONS` or `JAVA_TOOL_OPTIONS`. You might want to clear them (maybe in the startup script `studio.sh` of Android Studio), as some gradle plugin treats anything in stderr as errors and aborts.
-
-## Nix
-
-Appropriate Android SDK with NDK is available in the development shell.  The `gradlew` should work out-of-the-box, so you can install the app to your phone with `./gradlew installDebug` after applying the patch mentioned above. For development, you may want to install the unstable version of Android Studio, and point the project SDK path to `$ANDROID_SDK_ROOT` defined in the shell. Notice that Android Studio may generate wrong `local.properties` which sets the SDK location to `~/Android/SDK` (installed by SDK Manager). In such case, you need specify `sdk.dir` as the project SDK in that file manually, in case Android Studio sticks to the wrong global SDK.
+本项目遵循 [GNU General Public License v3.0](LICENSE)。完整上游依赖、许可升级依据与致谢列表见 [NOTICE](NOTICE)。

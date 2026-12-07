@@ -3,6 +3,8 @@
 /app/src/main/assets/usr/
 # Generated asset descriptor
 /app/src/main/assets/descriptor.json
+# On-demand bundled Rime schema archive (generated via scripts/fetch-rime-ice.sh)
+/app/src/main/assets/echoime/rime-ice.zip
 
 # Plugins
 # Installed data

@@ -5,7 +5,7 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Fixed-color EchoIME emerald brand badge -->
+    <!-- Fallback vector matching finalized 缩小版 A -->
     <path android:pathData="M12,1A11,11 0 1,1 11.99,1Z">
         <aapt:attr name="android:fillColor">
             <gradient
@@ -15,31 +15,44 @@
                 android:startY="2"
                 android:type="linear">
                 <item
-                    android:color="#FF18D876"
+                    android:color="#FFF9FBFF"
                     android:offset="0.0" />
                 <item
-                    android:color="#FF07C160"
-                    android:offset="0.55" />
-                <item
-                    android:color="#FF048B54"
+                    android:color="#FFD9E5F3"
                     android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>
-    <!-- Crisp white EchoIME "E" + 2 concentric echo arcs -->
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M6.2,7.9C6.2,7.13 6.83,6.5 7.6,6.5H12.2C12.97,6.5 13.6,7.13 13.6,7.9C13.6,8.67 12.97,9.3 12.2,9.3H9.0V10.8H11.6C12.32,10.8 12.9,11.38 12.9,12.1C12.9,12.82 12.32,13.4 11.6,13.4H9.0V14.9H12.2C12.97,14.9 13.6,15.53 13.6,16.3C13.6,17.07 12.97,17.7 12.2,17.7H7.6C6.83,17.7 6.2,17.07 6.2,16.3V7.9Z" />
+    <path android:pathData="M12,7.2L13.3,10.7L16.8,12L13.3,13.3L12,16.8L10.7,13.3L7.2,12L10.7,10.7Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="16.8"
+                android:endY="16.8"
+                android:startX="7.2"
+                android:startY="7.2"
+                android:type="linear">
+                <item
+                    android:color="#FF10B981"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FF0EA5E9"
+                    android:offset="0.52" />
+                <item
+                    android:color="#FF4F46E5"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
     <path
         android:fillColor="@android:color/transparent"
-        android:pathData="M14.7,9.6C15.7,10.3 16.3,11.1 16.3,12.1C16.3,13.1 15.7,13.9 14.7,14.6"
-        android:strokeWidth="1.45"
-        android:strokeColor="#FFFFFFFF"
+        android:pathData="M6.8,7.0C4.6,8.6 3.7,10.3 3.7,12.0C3.7,13.7 4.6,15.4 6.8,17.0"
+        android:strokeWidth="1.4"
+        android:strokeColor="#FF0EA5E9"
         android:strokeLineCap="round" />
     <path
         android:fillColor="@android:color/transparent"
-        android:pathData="M16.5,7.8C18.0,8.9 18.9,10.4 18.9,12.1C18.9,13.8 18.0,15.3 16.5,16.4"
-        android:strokeWidth="1.45"
-        android:strokeColor="#FFFFFFFF"
+        android:pathData="M17.2,7.0C19.4,8.6 20.3,10.3 20.3,12.0C20.3,13.7 19.4,15.4 17.2,17.0"
+        android:strokeWidth="1.4"
+        android:strokeColor="#FF0EA5E9"
         android:strokeLineCap="round" />
 </vector>

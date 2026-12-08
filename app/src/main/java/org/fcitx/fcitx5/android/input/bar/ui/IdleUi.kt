@@ -73,9 +73,9 @@ class IdleUi(
             else -> -90f * translateDirection
         }
 
-    val menuButton = ToolButton(ctx, R.drawable.ic_echo_logo_24, theme).apply {
+    val menuButton = ToolButton(ctx, R.drawable.ic_echo_logo_badge, theme).apply {
         clearIconTint()
-        setIconPadding(ctx.dp(2))
+        setIconPadding(ctx.dp(1))
         setPressHighlightColor(theme.keyPressHighlightColor)
         contentDescription = ctx.getString(R.string.echo_toolbar_panel_title)
     }
@@ -168,9 +168,9 @@ class IdleUi(
                 rippleColor = theme.keyPressHighlightColor
             )
         } else {
-            menuButton.setIcon(R.drawable.ic_echo_logo_24)
+            menuButton.setIcon(R.drawable.ic_echo_logo_badge)
             menuButton.clearIconTint()
-            menuButton.setIconPadding(ctx.dp(2))
+            menuButton.setIconPadding(ctx.dp(1))
             menuButton.setPressHighlightColor(theme.keyPressHighlightColor)
         }
     }

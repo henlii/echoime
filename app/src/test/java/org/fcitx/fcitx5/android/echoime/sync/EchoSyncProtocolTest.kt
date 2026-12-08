@@ -927,4 +927,25 @@ class EchoSyncProtocolTest {
         )
         assertEquals("\"abc123\"", etag)
     }
+
+    @Test
+    fun nativeToastGateSuppressesDuringSyncAndGraceWindow() {
+        var nowMs = 10_000L
+        org.fcitx.fcitx5.android.core.FcitxNativeToastGate.resetForTest()
+        org.fcitx.fcitx5.android.core.FcitxNativeToastGate.clock = { nowMs }
+        try {
+            assertFalse(org.fcitx.fcitx5.android.core.FcitxNativeToastGate.isSuppressed())
+            org.fcitx.fcitx5.android.core.FcitxNativeToastGate.beginSuppress()
+            assertTrue(org.fcitx.fcitx5.android.core.FcitxNativeToastGate.isSuppressed())
+
+            org.fcitx.fcitx5.android.core.FcitxNativeToastGate.endSuppress(graceMs = 3_500L)
+            nowMs += 3_000L
+            assertTrue(org.fcitx.fcitx5.android.core.FcitxNativeToastGate.isSuppressed())
+
+            nowMs += 600L
+            assertFalse(org.fcitx.fcitx5.android.core.FcitxNativeToastGate.isSuppressed())
+        } finally {
+            org.fcitx.fcitx5.android.core.FcitxNativeToastGate.resetForTest()
+        }
+    }
 }

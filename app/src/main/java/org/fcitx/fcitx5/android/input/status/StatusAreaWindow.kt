@@ -143,9 +143,9 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
 
     private val normalGridView by lazy {
         RecyclerView(context).apply {
-            layoutManager = GridLayoutManager(context, 4)
+            layoutManager = GridLayoutManager(context, 5)
             adapter = normalGridAdapter
-            setPadding(context.dp(6), context.dp(6), context.dp(6), context.dp(6))
+            setPadding(context.dp(4), context.dp(4), context.dp(4), context.dp(4))
             clipToPadding = false
         }
     }
@@ -198,9 +198,9 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
 
     private val editAllGridView by lazy {
         RecyclerView(context).apply {
-            layoutManager = GridLayoutManager(context, 4)
+            layoutManager = GridLayoutManager(context, 5)
             adapter = editAllGridAdapter
-            setPadding(context.dp(6), context.dp(2), context.dp(6), context.dp(6))
+            setPadding(context.dp(4), context.dp(2), context.dp(4), context.dp(4))
             clipToPadding = false
         }
     }
@@ -209,27 +209,27 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
         LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(0, context.dp(4), 0, 0)
+            setPadding(0, context.dp(2), 0, 0)
             addView(
                 FrameLayout(context).apply {
                     addView(
                         pinnedStripRecycler,
                         FrameLayout.LayoutParams(
                             FrameLayout.LayoutParams.MATCH_PARENT,
-                            context.dp(42)
+                            context.dp(38)
                         )
                     )
                     addView(
                         pinnedEmptyHint,
                         FrameLayout.LayoutParams(
                             FrameLayout.LayoutParams.MATCH_PARENT,
-                            context.dp(42)
+                            context.dp(38)
                         )
                     )
                 },
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    context.dp(42)
+                    context.dp(38)
                 )
             )
             addView(
@@ -492,8 +492,8 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
 
     private fun createTileView(showBadge: Boolean): TileViews {
         val root = FrameLayout(context).apply {
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(80))
-            setPadding(context.dp(4), context.dp(4), context.dp(4), context.dp(4))
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(62))
+            setPadding(context.dp(2), context.dp(2), context.dp(2), context.dp(2))
         }
         val iconCircle = FrameLayout(context).apply {
             background = EchoToolbarCatalog.createCapsuleBackground(
@@ -507,14 +507,14 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
             scaleType = ImageView.ScaleType.CENTER_INSIDE
         }
         val textIconView = TextView(context).apply {
-            textSize = 16f
+            textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
             visibility = View.GONE
         }
         iconCircle.addView(
             iconView,
-            FrameLayout.LayoutParams(context.dp(22), context.dp(22), Gravity.CENTER)
+            FrameLayout.LayoutParams(context.dp(19), context.dp(19), Gravity.CENTER)
         )
         iconCircle.addView(
             textIconView,
@@ -525,7 +525,7 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
             )
         )
         val badgeView = TextView(context).apply {
-            textSize = 10f
+            textSize = 9.5f
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
             visibility = if (showBadge) View.VISIBLE else View.GONE
@@ -533,15 +533,16 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
         val iconHolder = FrameLayout(context).apply {
             addView(
                 iconCircle,
-                FrameLayout.LayoutParams(context.dp(44), context.dp(44), Gravity.CENTER)
+                FrameLayout.LayoutParams(context.dp(36), context.dp(36), Gravity.CENTER)
             )
             addView(
                 badgeView,
-                FrameLayout.LayoutParams(context.dp(18), context.dp(18), Gravity.TOP or Gravity.END)
+                FrameLayout.LayoutParams(context.dp(15), context.dp(15), Gravity.TOP or Gravity.END)
             )
         }
         val labelView = TextView(context).apply {
-            textSize = 11.5f
+            textSize = 10.5f
+            includeFontPadding = false
             maxLines = 1
             gravity = Gravity.CENTER
             setTextColor(theme.keyTextColor)
@@ -549,13 +550,13 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            addView(iconHolder, LinearLayout.LayoutParams(context.dp(52), context.dp(48)))
+            addView(iconHolder, LinearLayout.LayoutParams(context.dp(42), context.dp(38)))
             addView(
                 labelView,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = context.dp(3) }
+                ).apply { topMargin = context.dp(2) }
             )
         }
         root.addView(
@@ -629,9 +630,9 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
             setPadding(context.dp(10), 0, context.dp(8), 0)
             layoutParams = RecyclerView.LayoutParams(
                 RecyclerView.LayoutParams.WRAP_CONTENT,
-                context.dp(32)
+                context.dp(28)
             ).apply {
-                marginEnd = context.dp(6)
+                marginEnd = context.dp(5)
             }
             background = EchoToolbarCatalog.createCapsuleBackground(
                 context,

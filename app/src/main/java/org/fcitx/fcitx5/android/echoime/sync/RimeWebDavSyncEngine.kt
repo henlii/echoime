@@ -11,6 +11,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import org.fcitx.fcitx5.android.core.FcitxNativeToastGate
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.echoime.rime.RimeBootstrap
 import org.fcitx.fcitx5.android.echoime.rime.RimeSyncController
@@ -119,6 +120,7 @@ object RimeWebDavSyncEngine {
                 val client = WebDavClient(config)
 
                 try {
+                    FcitxNativeToastGate.beginSuppress()
                     val selfSyncDir = File(syncRoot, selfId)
                     val beforeSnapshot = captureDirSnapshot(selfSyncDir)
 
@@ -245,6 +247,7 @@ object RimeWebDavSyncEngine {
                     Timber.i("Rime WebDAV sync completed: ${summary.toDisplayText()}")
                     summary
                 } finally {
+                    FcitxNativeToastGate.endSuppress(graceMs = 3_500L)
                     if (stateDirty) {
                         saveStateCache(stateFile, stateCache)
                     }

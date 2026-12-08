@@ -12,7 +12,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,7 @@ pub struct AppState {
     pub sc_healthy: AtomicBool,
     pub webdav_healthy: AtomicBool,
     pub sse_connected: AtomicBool,
+    pub push_seq: AtomicU64,
     pub sc_status: RwLock<String>,
     pub rime_status: RwLock<String>,
 
@@ -95,6 +96,7 @@ impl AppState {
             sc_healthy: AtomicBool::new(false),
             webdav_healthy: AtomicBool::new(false),
             sse_connected: AtomicBool::new(false),
+            push_seq: AtomicU64::new(0),
             sc_status: RwLock::new("等待首次同步".to_string()),
             rime_status: RwLock::new("等待首次同步".to_string()),
             nodes: RwLock::new(Vec::new()),

@@ -35,6 +35,10 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 
 pub fn open_ui_window(_port: u16, _token: &str) {}
 pub fn open_folder(_path: &Path) {}
+
+pub fn pick_files_dialog() -> Vec<String> {
+    Vec::new()
+}
 pub fn show_balloon(_title: &str, _body: &str) {}
 pub fn request_tray_quit() {}
 

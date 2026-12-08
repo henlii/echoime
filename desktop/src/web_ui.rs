@@ -716,6 +716,10 @@ fn handle_request(state: Arc<AppState>, mut req: Request) {
                 }
             }
         }
+        (&Method::Post, "/api/open-ui") => {
+            crate::native_ui::request_open_window(state.clone(), false);
+            let _ = req.respond(json_resp(200, serde_json::json!({"ok": true})));
+        }
         (&Method::Post, "/api/open-downloads") => {
             let dl_dir = PathBuf::from(&state.config.read().unwrap().downloads_dir);
             crate::platform::open_folder(&dl_dir);

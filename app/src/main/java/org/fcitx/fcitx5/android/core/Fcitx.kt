@@ -6,8 +6,10 @@ package org.fcitx.fcitx5.android.core
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import androidx.annotation.Keep
 import androidx.core.content.ContextCompat
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -25,6 +27,43 @@ import org.fcitx.fcitx5.android.utils.appContext
 import org.fcitx.fcitx5.android.utils.toast
 import timber.log.Timber
 import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * 在托管 Rime WebDAV 同步期间屏蔽 librime 原生重复弹出的 Toast 提示。
+ */
+internal object FcitxNativeToastGate {
+    private val activeCount = AtomicInteger(0)
+
+    @Volatile
+    private var graceUntilMs: Long = 0L
+
+    @Volatile
+    internal var clock: () -> Long = { SystemClock.elapsedRealtime() }
+
+    fun beginSuppress() {
+        activeCount.incrementAndGet()
+    }
+
+    fun endSuppress(graceMs: Long = 3_500L) {
+        if (graceMs > 0L) {
+            val target = clock() + graceMs
+            if (target > graceUntilMs) {
+                graceUntilMs = target
+            }
+        }
+        activeCount.updateAndGet { prev -> if (prev > 0) prev - 1 else 0 }
+    }
+
+    fun isSuppressed(): Boolean {
+        return activeCount.get() > 0 || clock() < graceUntilMs
+    }
+
+    internal fun resetForTest() {
+        activeCount.set(0)
+        graceUntilMs = 0L
+        clock = { SystemClock.elapsedRealtime() }
+    }
+}
 
 /**
  * Do not use this class directly, accessing fcitx via daemon instead
@@ -214,6 +253,10 @@ class Fcitx(private val context: Context) : FcitxAPI, FcitxLifecycleOwner {
         @Suppress("unused")
         @JvmStatic
         fun showToast(s: String) {
+            if (FcitxNativeToastGate.isSuppressed()) {
+                Timber.d("Suppressed native Fcitx toast: %s", s)
+                return
+            }
             ContextCompat.getMainExecutor(appContext).execute {
                 appContext.toast(s)
             }

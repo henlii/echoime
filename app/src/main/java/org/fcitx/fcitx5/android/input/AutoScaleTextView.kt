@@ -42,11 +42,29 @@ class AutoScaleTextView @JvmOverloads constructor(
         Proportional
     }
 
+    enum class VerticalBoundsMode {
+        FontMetrics,
+        CapHeight,
+        TightGlyph
+    }
+
     var scaleMode = Mode.None
+
+    var verticalBoundsMode = VerticalBoundsMode.FontMetrics
+        set(value) {
+            if (field != value) {
+                field = value
+                needsMeasureText = true
+                needsCalculateTransform = true
+                requestLayout()
+                invalidate()
+            }
+        }
 
     private var needsMeasureText = true
     private val fontMetrics = Paint.FontMetrics()
     private val textBounds = Rect()
+    private val capBounds = Rect()
 
     private var needsCalculateTransform = true
     private var baselineX = 0.0f
@@ -70,7 +88,8 @@ class AutoScaleTextView @JvmOverloads constructor(
         val heightMode = MeasureSpec.getMode(heightMeasureSpec)
         val heightSize = MeasureSpec.getSize(heightMeasureSpec)
         val width = measureTextBounds().width() + paddingLeft + paddingRight
-        val height = ceil(fontMetrics.bottom - fontMetrics.top + paddingTop + paddingBottom).toInt()
+        val (_, verticalHeight) = resolveVerticalMetrics()
+        val height = ceil(verticalHeight + paddingTop + paddingBottom).toInt()
         val maxHeight = if (maxHeight >= 0) maxHeight else Int.MAX_VALUE
         val maxWidth = if (maxWidth >= 0) maxWidth else Int.MAX_VALUE
         setMeasuredDimension(
@@ -89,10 +108,10 @@ class AutoScaleTextView @JvmOverloads constructor(
         if (needsMeasureText) {
             val paint = paint
             paint.getFontMetrics(fontMetrics)
+            paint.getTextBounds("H", 0, 1, capBounds)
             val codePointCount = Character.codePointCount(text, 0, text.length)
-            if (codePointCount == 1) {
-                // use actual text bounds when there is only one "character",
-                // e.g. full-width punctuation
+            if (codePointCount == 1 || verticalBoundsMode == VerticalBoundsMode.TightGlyph) {
+                // use actual text bounds when there is only one "character" or tight glyph mode
                 paint.getTextBounds(text.toString(), 0, text.length, textBounds)
             } else {
                 textBounds.set(
@@ -105,6 +124,30 @@ class AutoScaleTextView @JvmOverloads constructor(
             needsMeasureText = false
         }
         return textBounds
+    }
+
+    private fun resolveVerticalMetrics(): Pair<Float, Float> {
+        measureTextBounds()
+        return when (verticalBoundsMode) {
+            VerticalBoundsMode.FontMetrics ->
+                fontMetrics.top to (fontMetrics.bottom - fontMetrics.top)
+            VerticalBoundsMode.CapHeight -> {
+                if (capBounds.height() > 0) {
+                    val top = capBounds.top.toFloat()
+                    val bottom = max(capBounds.bottom, 0).toFloat()
+                    top to (bottom - top)
+                } else {
+                    fontMetrics.top to (fontMetrics.bottom - fontMetrics.top)
+                }
+            }
+            VerticalBoundsMode.TightGlyph -> {
+                if (textBounds.height() > 0) {
+                    (textBounds.top - 1f) to (textBounds.height() + 2f)
+                } else {
+                    fontMetrics.top to (fontMetrics.bottom - fontMetrics.top)
+                }
+            }
+        }
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
@@ -120,8 +163,7 @@ class AutoScaleTextView @JvmOverloads constructor(
         measureTextBounds()
         val textLeft: Float = textBounds.left.toFloat()
         val textWidth: Float = textBounds.width().toFloat()
-        val textTop: Float = fontMetrics.top
-        val textHeight: Float = fontMetrics.bottom - fontMetrics.top
+        val (textTop, textHeight) = resolveVerticalMetrics()
         if (textWidth > contentWidth) {
             when (scaleMode) {
                 Mode.None -> {

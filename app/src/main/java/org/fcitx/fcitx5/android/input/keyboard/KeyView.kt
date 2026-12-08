@@ -349,6 +349,8 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
         theme.keyTextColor.alpha(if (theme.isDark) 0.45f else 0.36f)
 
     private fun applyTopRightAltTextPosition() {
+        altText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.FontMetrics
+        mainText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.FontMetrics
         mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
             topMargin = 0
@@ -370,12 +372,21 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
     }
 
     private fun applyTopCenterAltTextPosition(isPunctuationKey: Boolean = false) {
+        appearanceView.clipChildren = false
+        val boundsMode = if (isPunctuationKey) {
+            AutoScaleTextView.VerticalBoundsMode.TightGlyph
+        } else {
+            AutoScaleTextView.VerticalBoundsMode.CapHeight
+        }
+        altText.verticalBoundsMode = boundsMode
+        mainText.verticalBoundsMode = boundsMode
         altText.includeFontPadding = false
         mainText.includeFontPadding = false
         altText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (isPunctuationKey) 12.5f else 10f)
         altText.setTypeface(altText.typeface, Typeface.NORMAL)
         altText.setTextColor(softHintColor())
         altText.visibility = View.VISIBLE
+        val gapPx = maxOf(4, dp(1.7f).roundToInt())
         altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
             bottomToBottom = unset; bottomMargin = 0
@@ -386,22 +397,24 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
             leftToLeft = parentId
             rightToRight = parentId
             verticalChainStyle = ConstraintLayout.LayoutParams.CHAIN_PACKED
-            verticalBias = 0.48f
+            verticalBias = 0.5f
         }
         mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
-            topToTop = unset; topMargin = 0
+            topToTop = unset
             bottomToTop = unset
             leftMargin = 0; rightMargin = 0
             // set
             leftToLeft = parentId
             rightToRight = parentId
-            topToBottom = altText.existingOrNewId
+            topToBottom = altText.existingOrNewId; topMargin = gapPx
             bottomToBottom = parentId; bottomMargin = vMargin
         }
     }
 
     private fun applyDiagonalAltTextPosition() {
+        altText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.FontMetrics
+        mainText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.FontMetrics
         mainText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
         mainText.setTypeface(mainText.typeface, Typeface.BOLD)
         mainText.setTextColor(theme.keyTextColor)
@@ -424,6 +437,8 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
     }
 
     private fun applyBottomAltTextPosition() {
+        altText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.FontMetrics
+        mainText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.FontMetrics
         mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
             bottomToBottom = unset; topToBottom = unset
@@ -445,6 +460,8 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
     }
 
     private fun applyNoAltTextPosition() {
+        altText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.FontMetrics
+        mainText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.FontMetrics
         mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
             topMargin = 0

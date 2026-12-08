@@ -7,10 +7,12 @@
 mod config;
 mod failover;
 mod hash;
+mod native_ui;
 mod rime_sync;
 mod state;
 mod sync_clipboard;
 mod transfer;
+mod weasel_config;
 mod web_ui;
 mod webdav;
 
@@ -57,19 +59,22 @@ fn forward_to_running_instance(port: u16, send_files: &[String]) {
     if token.is_empty() {
         return;
     }
-    if !send_files.is_empty() {
-        if let Ok(client) = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()
-        {
+    if let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    {
+        if !send_files.is_empty() {
             let _ = client
                 .post(format!("http://127.0.0.1:{port}/api/queue-send"))
                 .header("X-EchoIME-Token", token)
                 .json(&serde_json::json!({ "paths": send_files }))
                 .send();
         }
+        let _ = client
+            .post(format!("http://127.0.0.1:{port}/api/open-ui"))
+            .header("X-EchoIME-Token", token)
+            .send();
     }
-    platform::open_ui_window(port, token);
 }
 
 fn main() {
@@ -77,6 +82,7 @@ fn main() {
     let mut config_path = default_config_path();
     let mut sync_rime_once = false;
     let mut open_ui_on_start = false;
+    let mut open_web_ui_on_start = false;
     let mut send_files: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -92,6 +98,10 @@ fn main() {
             }
             "--open-ui" => {
                 open_ui_on_start = true;
+                i += 1;
+            }
+            "--web-ui" => {
+                open_web_ui_on_start = true;
                 i += 1;
             }
             "--send" => {
@@ -140,7 +150,8 @@ fn main() {
     let _ = fs::write(token_file_path(), &token);
 
     let state = AppState::new(config_path, cfg, token);
-    if !send_files.is_empty() {
+    let has_queued = !send_files.is_empty();
+    if has_queued {
         *state.queued_send_files.lock().unwrap() = send_files;
         open_ui_on_start = true;
     }
@@ -177,14 +188,25 @@ fn main() {
         thread::spawn(move || handle_tray_actions(st, action_rx));
     }
 
-    if open_ui_on_start {
+    if open_web_ui_on_start {
         let port = state.config.read().unwrap().ui_port;
         platform::open_ui_window(port, &state.session_token);
     }
 
-    // 5. Run Win32 message loop (blocking on main thread)
-    platform::run_tray_and_clipboard_loop(state.clone(), action_tx);
+    // 5. Run Win32 tray & clipboard message loop on dedicated OS thread
+    {
+        let st = state.clone();
+        thread::spawn(move || platform::run_tray_and_clipboard_loop(st, action_tx));
+    }
+
+    if open_ui_on_start {
+        native_ui::request_open_window(state.clone(), has_queued);
+    }
+
+    // 6. Run native Slint event loop on main thread until quit
+    let _ = slint::run_event_loop_until_quit();
     state.shutdown.store(true, Ordering::Relaxed);
+    platform::request_tray_quit();
     state.log("EchoIME Companion 已退出");
 }
 
@@ -192,8 +214,7 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
     while let Ok(action) = rx.recv() {
         match action {
             TrayAction::OpenUi => {
-                let port = state.config.read().unwrap().ui_port;
-                platform::open_ui_window(port, &state.session_token);
+                native_ui::request_open_window(state.clone(), false);
             }
             TrayAction::OpenDownloads => {
                 let dl = PathBuf::from(&state.config.read().unwrap().downloads_dir);
@@ -229,34 +250,102 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
                 let Some(content) = platform::read_clipboard_content(max_b) else {
                     continue;
                 };
+                let push_gen = state.push_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let st = state.clone();
-                thread::spawn(move || push_local_clipboard(&st, content, max_b));
+                thread::spawn(move || push_local_clipboard(&st, content, max_b, push_gen));
             }
             TrayAction::Exit => {
                 state.shutdown.store(true, Ordering::Relaxed);
                 platform::request_tray_quit();
+                let _ = slint::quit_event_loop();
                 break;
             }
         }
     }
 }
 
-fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b: u64) {
+const PUSH_RETRY_DELAYS_MS: &[u64] = &[1500, 4000];
+
+fn execute_push_with_retry<T, F, A, W>(
+    delays_ms: &[u64],
+    should_abort: A,
+    mut wait_delay: W,
+    mut attempt: F,
+) -> Option<Result<T, failover::SyncError>>
+where
+    F: FnMut(usize) -> Result<T, failover::SyncError>,
+    A: Fn() -> bool,
+    W: FnMut(u64) -> bool,
+{
+    let mut last_res: Option<Result<T, failover::SyncError>> = None;
+    for idx in 0..=delays_ms.len() {
+        if should_abort() {
+            return None;
+        }
+        let res = attempt(idx);
+        match &res {
+            Ok(_) => return Some(res),
+            Err(failover::SyncError::NonRetryable(_)) => return Some(res),
+            Err(failover::SyncError::Retryable(_)) => {
+                last_res = Some(res);
+                if idx >= delays_ms.len() || should_abort() {
+                    return last_res;
+                }
+                if wait_delay(delays_ms[idx]) || should_abort() {
+                    return None;
+                }
+            }
+        }
+    }
+    last_res
+}
+
+fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b: u64, push_gen: u64) {
     let ep = state.sc_endpoint();
     let Ok(client) = SyncClipboardClient::new(ep, max_b) else {
         return;
     };
+    let should_abort = || {
+        state.shutdown.load(Ordering::Relaxed)
+            || state.paused.load(Ordering::Relaxed)
+            || state.push_seq.load(Ordering::Relaxed) != push_gen
+    };
+    let wait_interruptible = |ms: u64| -> bool {
+        let slices = (ms / 100).max(1);
+        for _ in 0..slices {
+            if should_abort() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        should_abort()
+    };
+
     match content {
         ClipboardContent::Text(text) => {
             let h = hash_text(&text);
             if state.is_loop_hash(&h) {
                 return;
             }
-            if let Ok(res) = client.push_text(&text) {
+            let res = execute_push_with_retry(
+                PUSH_RETRY_DELAYS_MS,
+                should_abort,
+                wait_interruptible,
+                |attempt| {
+                    if attempt > 0 {
+                        *state.sc_status.write().unwrap() = format!("推送失败，正在自动重试（{attempt}/2）…");
+                    }
+                    client.push_text(&text)
+                },
+            );
+            if let Some(Ok(pushed)) = res {
                 state.sc_healthy.store(true, Ordering::Relaxed);
-                state.mark_pulled_hash(&res.hash);
+                state.mark_pulled_hash(&pushed.hash);
                 *state.sc_status.write().unwrap() =
                     format!("已推送文本（{} 字符）", text.chars().count());
+            } else if let Some(Err(e)) = res {
+                state.sc_healthy.store(false, Ordering::Relaxed);
+                *state.sc_status.write().unwrap() = format!("推送失败：{e}");
             }
         }
         ClipboardContent::PngImage(png_bytes) => {
@@ -266,9 +355,15 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
                 let name = format!("echoime_{}.png", now_ms());
                 if let Ok(h) = hash_file(&name, &tmp) {
                     if !state.is_loop_hash(&h) {
-                        if let Ok(res) = client.push_file(&name, &tmp, true) {
+                        let res = execute_push_with_retry(
+                            PUSH_RETRY_DELAYS_MS,
+                            should_abort,
+                            wait_interruptible,
+                            |_| client.push_file(&name, &tmp, true),
+                        );
+                        if let Some(Ok(pushed)) = res {
                             state.sc_healthy.store(true, Ordering::Relaxed);
-                            state.mark_pulled_hash(&res.hash);
+                            state.mark_pulled_hash(&pushed.hash);
                             *state.sc_status.write().unwrap() = format!("已推送截图（{} B）", png_bytes.len());
                         }
                     }
@@ -291,9 +386,15 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
                 || lower.ends_with(".gif");
             if let Ok(h) = hash_file(&name, &path) {
                 if !state.is_loop_hash(&h) {
-                    if let Ok(res) = client.push_file(&name, &path, is_img) {
+                    let res = execute_push_with_retry(
+                        PUSH_RETRY_DELAYS_MS,
+                        should_abort,
+                        wait_interruptible,
+                        |_| client.push_file(&name, &path, is_img),
+                    );
+                    if let Some(Ok(pushed)) = res {
                         state.sc_healthy.store(true, Ordering::Relaxed);
-                        state.mark_pulled_hash(&res.hash);
+                        state.mark_pulled_hash(&pushed.hash);
                         *state.sc_status.write().unwrap() = format!("已推送文件：{name}");
                     }
                 }
@@ -302,7 +403,7 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
     }
 }
 
-fn poll_sc_once(state: &Arc<AppState>, force: bool) -> bool {
+pub(crate) fn poll_sc_once(state: &Arc<AppState>, force: bool) -> bool {
     let cfg = state.config.read().unwrap().clone();
     if !cfg.sc_enabled {
         return true;
@@ -534,7 +635,7 @@ fn sse_event_loop(state: Arc<AppState>) {
     }
 }
 
-fn trigger_rime_sync(state: &Arc<AppState>) {
+pub(crate) fn trigger_rime_sync(state: &Arc<AppState>) {
     let _guard = state.rime_sync_lock.lock().unwrap();
     let cfg = state.config.read().unwrap().clone();
     if !cfg.rime_enabled {

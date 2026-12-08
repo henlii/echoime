@@ -146,6 +146,96 @@ pub fn open_folder(path: &Path) {
     }
 }
 
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: HWND,
+    h_instance: HINSTANCE,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: usize,
+    lp_template_name: *const u16,
+    pv_reserved: *mut std::ffi::c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+}
+
+pub fn pick_files_dialog() -> Vec<String> {
+    const OFN_ALLOWMULTISELECT: u32 = 0x00000200;
+    const OFN_EXPLORER: u32 = 0x00080000;
+    const OFN_FILEMUSTEXIST: u32 = 0x00001000;
+    const OFN_NOCHANGEDIR: u32 = 0x00000008;
+
+    let mut buf: Vec<u16> = vec![0u16; 32768];
+    let filter: Vec<u16> = "所有文件 (*.*)\0*.*\0\0".encode_utf16().collect();
+    let title = to_wide("选择要发送的文件");
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: null_mut(),
+        h_instance: null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: null(),
+        lpstr_title: title.as_ptr(),
+        flags: OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: null(),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: null(),
+        pv_reserved: null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() && buf[start] != 0 {
+        let mut end = start;
+        while end < buf.len() && buf[end] != 0 {
+            end += 1;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..end]));
+        start = end + 1;
+    }
+    if parts.len() <= 1 {
+        return parts;
+    }
+    let dir = PathBuf::from(&parts[0]);
+    parts[1..]
+        .iter()
+        .map(|name| dir.join(name).to_string_lossy().to_string())
+        .collect()
+}
+
 pub fn show_balloon(title: &str, body: &str) {
     if let Ok(mut guard) = PENDING_BALLOON.lock() {
         *guard = Some((title.to_string(), body.to_string()));

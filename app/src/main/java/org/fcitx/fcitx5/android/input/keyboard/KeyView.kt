@@ -361,7 +361,7 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
         altText.visibility = View.VISIBLE
         altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
-            bottomToBottom = unset; bottomMargin = 0
+            bottomToBottom = unset; bottomToTop = unset; bottomMargin = 0
             // set
             topToTop = parentId; topMargin = vMargin
             leftToLeft = unset
@@ -370,6 +370,8 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
     }
 
     private fun applyTopCenterAltTextPosition(isPunctuationKey: Boolean = false) {
+        altText.includeFontPadding = false
+        mainText.includeFontPadding = false
         altText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (isPunctuationKey) 12.5f else 10f)
         altText.setTypeface(altText.typeface, Typeface.NORMAL)
         altText.setTextColor(softHintColor())
@@ -379,9 +381,12 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
             bottomToBottom = unset; bottomMargin = 0
             leftMargin = 0; rightMargin = 0
             // set
-            topToTop = parentId; topMargin = vMargin + dp(1)
+            topToTop = parentId; topMargin = vMargin
+            bottomToTop = mainText.existingOrNewId
             leftToLeft = parentId
             rightToRight = parentId
+            verticalChainStyle = ConstraintLayout.LayoutParams.CHAIN_PACKED
+            verticalBias = 0.48f
         }
         mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
@@ -392,7 +397,7 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
             leftToLeft = parentId
             rightToRight = parentId
             topToBottom = altText.existingOrNewId
-            bottomToBottom = parentId; bottomMargin = vMargin + dp(1)
+            bottomToBottom = parentId; bottomMargin = vMargin
         }
     }
 
@@ -401,7 +406,7 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
         mainText.setTypeface(mainText.typeface, Typeface.BOLD)
         mainText.setTextColor(theme.keyTextColor)
         mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
-            bottomToBottom = unset; bottomToTop = unset
+            bottomToBottom = unset; bottomToTop = unset; topToBottom = unset
             rightToRight = unset; rightMargin = 0
             topToTop = parentId; topMargin = vMargin + dp(6)
             leftToLeft = parentId; leftMargin = hMargin + dp(7)
@@ -411,7 +416,7 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
         altText.setTextColor(theme.candidateCommentColor)
         altText.visibility = View.VISIBLE
         altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
-            topToTop = unset; topMargin = 0
+            topToTop = unset; bottomToTop = unset; topMargin = 0
             leftToLeft = unset; leftMargin = 0
             bottomToBottom = parentId; bottomMargin = vMargin + dp(6)
             rightToRight = parentId; rightMargin = hMargin + dp(7)
@@ -421,7 +426,7 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
     private fun applyBottomAltTextPosition() {
         mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
-            bottomToBottom = unset
+            bottomToBottom = unset; topToBottom = unset
             // set
             topToTop = parentId; topMargin = vMargin
             bottomToTop = altText.existingOrNewId
@@ -430,7 +435,7 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
         altText.visibility = View.VISIBLE
         altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
-            topToTop = unset; topMargin = 0
+            topToTop = unset; bottomToTop = unset; topMargin = 0
             rightMargin = 0
             // set
             leftToLeft = parentId
@@ -443,7 +448,7 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
         mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
             topMargin = 0
-            bottomToTop = unset
+            bottomToTop = unset; topToBottom = unset
             // set
             topToTop = parentId
             bottomToBottom = parentId

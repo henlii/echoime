@@ -363,4 +363,27 @@ object EchoHelpCatalog {
             )
         )
     )
+
+    val SMART_PREDICTION = EchoHelpSection(
+        title = "智能短句预测",
+        subtitle = "本地四层即时预测 + 可选云端快模型异步补位，标点后也能续写",
+        illustrationRes = R.drawable.illus_echo_voice_ai,
+        items = listOf(
+            EchoHelpItem(
+                title = "个人历史短句学习",
+                badge = "仅存本机",
+                detail = "在应用私有数据库里记录常用分句与标点后衔接，越用越贴合你的口语习惯；密码框与隐私模式自动停记，可随时一键清空。"
+            ),
+            EchoHelpItem(
+                title = "剪贴板与上下文联动",
+                badge = "非敏感条目",
+                detail = "当输入「地址：」「手机号」「链接」「验证码」等提示语时，自动从近 10 分钟内的非敏感剪贴板（含跨设备同步）里直推对应内容。"
+            ),
+            EchoHelpItem(
+                title = "可选云端短句续写",
+                badge = "默认关闭",
+                detail = "开启后复用下方配置的大模型接口（也可单独填一个更快的轻量模型），停顿后异步补出 3 至 4 条语境短句；发往云端前自动遮蔽长数字与邮箱，断网时自动退回本地。"
+            )
+        )
+    )
 }

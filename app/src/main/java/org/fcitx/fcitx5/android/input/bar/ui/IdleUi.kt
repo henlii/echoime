@@ -82,6 +82,7 @@ class IdleUi(
 
     val hideKeyboardButton = ToolButton(ctx, R.drawable.ic_baseline_arrow_drop_down_24, theme).apply {
         setIconTint(theme.keyTextColor)
+        setIconPadding(ctx.dp(4))
         background = EchoToolbarCatalog.createCapsuleBackground(
             ctx,
             fillColor = theme.keyBackgroundColor,
@@ -190,9 +191,11 @@ class IdleUi(
     fun setHideKeyboardIsVoiceInput(isVoiceInput: Boolean, callback: View.OnClickListener) {
         if (isVoiceInput) {
             hideKeyboardButton.setIcon(R.drawable.ic_baseline_keyboard_voice_24)
+            hideKeyboardButton.setIconPadding(ctx.dp(6))
             hideKeyboardButton.contentDescription = ctx.getString(R.string.switch_to_voice_input)
         } else {
             hideKeyboardButton.setIcon(R.drawable.ic_baseline_arrow_drop_down_24)
+            hideKeyboardButton.setIconPadding(ctx.dp(4))
             hideKeyboardButton.contentDescription = ctx.getString(R.string.hide_keyboard)
         }
         hideKeyboardButton.setOnClickListener(callback)

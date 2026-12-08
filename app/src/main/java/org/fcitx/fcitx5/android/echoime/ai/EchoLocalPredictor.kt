@@ -26,6 +26,7 @@ object EchoLocalPredictor {
     private external fun nativePredict(
         lmPath: String,
         context: String,
+        afterPunctuation: Boolean,
         maxResults: Int
     ): Array<String>
 
@@ -85,12 +86,13 @@ object EchoLocalPredictor {
 
     suspend fun predict(
         context: String,
+        afterPunctuation: Boolean = false,
         maxResults: Int = DEFAULT_MAX_RESULTS
     ): List<String> = withContext(Dispatchers.IO) {
         if (context.isEmpty() || maxResults <= 0) return@withContext emptyList()
         val lmPath = resolveLmPath() ?: return@withContext emptyList()
         try {
-            nativePredict(lmPath, context, maxResults).asList()
+            nativePredict(lmPath, context, afterPunctuation, maxResults).asList()
         } catch (t: Throwable) {
             Timber.w(t, "EchoLocalPredictor.predict failed")
             emptyList()

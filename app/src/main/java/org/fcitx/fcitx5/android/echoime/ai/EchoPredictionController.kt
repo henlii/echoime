@@ -5,15 +5,19 @@
 
 package org.fcitx.fcitx5.android.echoime.ai
 
+import android.os.Build
 import android.view.inputmethod.EditorInfo
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.core.CapabilityFlag
 import org.fcitx.fcitx5.android.core.CapabilityFlags
 import org.fcitx.fcitx5.android.core.FcitxEvent
 import org.fcitx.fcitx5.android.core.InputMethodEntry
+import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent
 import org.fcitx.fcitx5.android.input.broadcast.InputBroadcastReceiver
@@ -26,13 +30,14 @@ import org.mechdancer.dependency.UniqueComponent
 import org.mechdancer.dependency.manager.ManagedHandler
 import org.mechdancer.dependency.manager.managedHandler
 import org.mechdancer.dependency.manager.must
+import splitties.bitflags.hasFlag
 import timber.log.Timber
 
 /**
- * 端侧中文实时上下文预测控制器：
- * - 在输入上屏后（候选与 preedit 归空）和光标移动后（onSelectionUpdate，180ms 防抖）触发预测；
- * - 遇到密码框、非中文输入法、选区非空或已有 Rime 候选时自动让位；
- * - 选中预测词后立即上屏、写入会话内二元学习，并链式预测下一词。
+ * EchoIME 四层综合短句预测控制器：
+ * - 第一阶段（0～15ms 离线）：剪贴板结构化直推 + 个人历史短句库 + 口语短句衔接库 + libime 多步束搜索；
+ * - 第二阶段（可选云端）：在停顿防抖后调用用户自配 OpenAI 兼容快模型异步补位，无闪烁融合；
+ * - 遇到密码框、敏感框、隐私模式（NO_PERSONALIZED_LEARNING）、非中文输入法或 Rime 候选中自动让位。
  */
 class EchoPredictionController :
     UniqueComponent<EchoPredictionController>(),
@@ -44,24 +49,54 @@ class EchoPredictionController :
     private val horizontalCandidate: HorizontalCandidateComponent by manager.must()
     private val kawaiiBar: KawaiiBarComponent by manager.must()
 
-    private val localPredictionEnabled by AppPrefs.getInstance().keyboard.localPrediction
+    private val prefs = AppPrefs.getInstance()
+    private val localPredictionEnabled by prefs.keyboard.localPrediction
+    private val predPrefs get() = prefs.echoPrediction
+    private val voicePrefs get() = prefs.echoVoice
 
     private var predictJob: Job? = null
+    private var cloudJob: Job? = null
+    private var requestToken: Long = 0L
+
     private var preeditEmpty: Boolean = true
     private var rimeCandidatesEmpty: Boolean = true
     private var isPasswordOrSensitive: Boolean = false
+    private var isPrivateMode: Boolean = false
     private var isChineseIme: Boolean = true
     private var isShowingPredictions: Boolean = false
-    private var lastContextClause: String = ""
+
+    private var currentAppPackage: String = ""
+    private var currentScene: InputScene = InputScene.GENERAL
+    private var lastContext: PredictionContextSnapshot? = null
+    private var dismissedRawBefore: String? = null
     private var lastPredictionCommitTimeMs: Long = 0L
 
+    // 会话草稿追踪，用于学习真实上屏与发送后的完整分句
+    private var sessionDraftText: String = ""
+    private var lastRecordedDraftHash: Int = 0
+
+    // 云端短句预测内存 LRU 缓存（最多 32 条）
+    private val cloudCache = object : LinkedHashMap<String, List<String>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean {
+            return size > CLOUD_CACHE_SIZE
+        }
+    }
+
     override fun onStartInput(info: EditorInfo, capFlags: CapabilityFlags) {
+        flushSessionDraftToHistory()
         isPasswordOrSensitive = capFlags.has(CapabilityFlag.Password) ||
             capFlags.has(CapabilityFlag.Sensitive) ||
             capFlags.has(CapabilityFlag.Number) ||
             capFlags.has(CapabilityFlag.Dialable) ||
             capFlags.has(CapabilityFlag.Email) ||
             capFlags.has(CapabilityFlag.Url)
+        isPrivateMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            info.imeOptions.hasFlag(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
+        currentAppPackage = info.packageName.orEmpty()
+        currentScene = EchoPredictionContextParser.classifyScene(info.imeOptions, info.inputType)
+        sessionDraftText = ""
+        lastRecordedDraftHash = 0
+        dismissedRawBefore = null
         clearPredictions()
     }
 
@@ -86,6 +121,7 @@ class EchoPredictionController :
 
     override fun onWindowAttached(window: InputWindow) {
         if (window !is KeyboardWindow) {
+            flushSessionDraftToHistory()
             clearPredictions()
         }
     }
@@ -94,16 +130,14 @@ class EchoPredictionController :
         rimeCandidatesEmpty = data.candidates.isEmpty()
         if (!rimeCandidatesEmpty) {
             // 真正的 Rime/Fcitx 候选到来，立刻让位且不回退 Idle 避免闪烁
-            predictJob?.cancel()
-            predictJob = null
+            cancelJobs()
             if (isShowingPredictions) {
                 isShowingPredictions = false
-                lastContextClause = ""
+                lastContext = null
                 kawaiiBar.setLocalPredictionActive(false, null, restoreToIdle = false)
             }
             return
         }
-        // 候选归空且无 preedit（通常是刚选词上屏），短延迟触发预测
         if (preeditEmpty && canPredict()) {
             schedulePredict(POST_COMMIT_DELAY_MS)
         }
@@ -111,7 +145,6 @@ class EchoPredictionController :
 
     override fun onSelectionUpdate(start: Int, end: Int) {
         if (start != end) {
-            // 正在框选文本，不弹出预测
             clearPredictions()
             return
         }
@@ -119,7 +152,6 @@ class EchoPredictionController :
             clearPredictions()
             return
         }
-        // 刚点完预测词上屏触发的 onSelectionUpdate 交给链式预测处理，避免重复抖动
         if (System.currentTimeMillis() - lastPredictionCommitTimeMs < CHAIN_SUPPRESS_MS) {
             return
         }
@@ -134,12 +166,19 @@ class EchoPredictionController :
             rimeCandidatesEmpty
     }
 
+    private fun canLearnHistory(): Boolean {
+        return !isPasswordOrSensitive &&
+            !isPrivateMode &&
+            predPrefs.historyLearningEnabled.getValue()
+    }
+
     private fun schedulePredict(delayMs: Long) {
-        predictJob?.cancel()
+        cancelJobs()
+        val token = ++requestToken
         predictJob = service.lifecycleScope.launch {
             delay(delayMs)
-            if (!canPredict()) {
-                clearPredictions()
+            if (token != requestToken || !canPredict()) {
+                if (!canPredict()) clearPredictions()
                 return@launch
             }
             val ic = service.currentInputConnection
@@ -148,43 +187,263 @@ class EchoPredictionController :
                 return@launch
             }
             val before = runCatching { ic.getTextBeforeCursor(CONTEXT_FETCH_CHARS, 0) }.getOrNull()
-            val clause = EchoLocalPredictor.extractTrailingChineseClause(before, MAX_CLAUSE_CHARS)
-            if (clause.isEmpty()) {
+            val after = runCatching { ic.getTextAfterCursor(AFTER_FETCH_CHARS, 0) }.getOrNull()
+
+            val beforeStr = before?.toString().orEmpty()
+            observeSessionDraft(beforeStr)
+
+            if (dismissedRawBefore != null && dismissedRawBefore == beforeStr) {
+                return@launch
+            }
+            if (dismissedRawBefore != null && dismissedRawBefore != beforeStr) {
+                dismissedRawBefore = null
+            }
+
+            val clipSnippets = if (predPrefs.clipboardAssistEnabled.getValue() && !isPrivateMode) {
+                ClipboardManager.getRecentNonSensitive(CLIPBOARD_WINDOW_MS, CLIPBOARD_LIMIT)
+                    .map { ClipboardSnippet(it.text, it.timestamp) }
+            } else {
+                emptyList()
+            }
+
+            val ctx = EchoPredictionContextParser.parse(
+                beforeCursor = before,
+                afterCursor = after,
+                appPackage = currentAppPackage,
+                scene = currentScene,
+                clipboardSnippets = clipSnippets
+            )
+            if (!ctx.canTrigger) {
                 clearPredictions()
                 return@launch
             }
-            val words = EchoLocalPredictor.predict(clause, MAX_PREDICTIONS)
-            if (!canPredict()) {
-                clearPredictions()
+
+            // 第一阶段：本地四源融合（0～15ms）
+            val (clipCands, historyCands, colloquialCands, libimeCands) = withContext(Dispatchers.IO) {
+                val clip = if (predPrefs.clipboardAssistEnabled.getValue()) {
+                    EchoClipboardPredictor.predict(ctx, maxResults = 2)
+                } else {
+                    emptyList()
+                }
+                val history = if (canLearnHistory()) {
+                    EchoPredictionHistoryStore.getInstance(service).query(ctx, maxResults = 5)
+                } else {
+                    emptyList()
+                }
+                val colloquial = EchoColloquialPhraseBank.predict(ctx, maxResults = 4)
+                val libimeInput = if (ctx.trailingPunctuation == TrailingPunctuation.NONE) {
+                    ctx.currentClause
+                } else {
+                    ctx.previousClause
+                }
+                val libime = if (libimeInput.isNotEmpty()) {
+                    EchoLocalPredictor.predict(
+                        context = libimeInput,
+                        afterPunctuation = ctx.trailingPunctuation != TrailingPunctuation.NONE,
+                        maxResults = 8
+                    )
+                } else {
+                    emptyList()
+                }
+                LocalStageResult(clip, history, colloquial, libime)
+            }
+
+            if (token != requestToken || !canPredict()) {
+                if (!canPredict()) clearPredictions()
                 return@launch
             }
-            if (words.isEmpty()) {
-                clearPredictions()
-                return@launch
+
+            val localMerged = EchoPredictionMerger.mergeLocal(
+                clipboard = clipCands,
+                history = historyCands,
+                colloquial = colloquialCands,
+                libime = libimeCands,
+                afterPrefix = ctx.afterPrefix,
+                maxResults = MAX_PREDICTIONS
+            )
+
+            lastContext = ctx
+            if (localMerged.isNotEmpty()) {
+                showPredictions(localMerged)
+                Timber.i(
+                    "EchoPredictionController local=%d (punct=%s, clip=%d, hist=%d, col=%d, lm=%d)",
+                    localMerged.size,
+                    ctx.trailingPunctuation,
+                    clipCands.size,
+                    historyCands.size,
+                    colloquialCands.size,
+                    libimeCands.size
+                )
+            } else {
+                hidePredictionBarOnly()
             }
-            lastContextClause = clause
-            isShowingPredictions = true
-            Timber.i("EchoLocalPredictor predicted %d words (ctxLen=%d)", words.size, clause.length)
-            horizontalCandidate.showLocalPredictions(words) { selectedWord ->
-                onPredictionSelected(selectedWord)
-            }
-            kawaiiBar.setLocalPredictionActive(
-                active = true,
-                onDismiss = { dismissPredictions() }
+
+            // 第二阶段：可选云端快模型异步短句补位
+            maybeScheduleCloudPrediction(
+                token = token,
+                ctx = ctx,
+                clipCands = clipCands,
+                historyCands = historyCands,
+                colloquialCands = colloquialCands,
+                libimeCands = libimeCands
             )
         }
     }
 
-    private fun onPredictionSelected(word: String) {
-        val prevClause = lastContextClause
-        lastPredictionCommitTimeMs = System.currentTimeMillis()
-        service.commitText(word)
-        EchoLocalPredictor.buildLearnPair(prevClause, word)?.let { (prev, next) ->
-            service.lifecycleScope.launch {
-                EchoLocalPredictor.learn(prev, next)
+    private fun maybeScheduleCloudPrediction(
+        token: Long,
+        ctx: PredictionContextSnapshot,
+        clipCands: List<String>,
+        historyCands: List<String>,
+        colloquialCands: List<String>,
+        libimeCands: List<String>
+    ) {
+        if (isPrivateMode || !predPrefs.cloudPredictionEnabled.getValue()) return
+        val primaryUrl = voicePrefs.llmPrimaryUrl.getValue().trim()
+        val effectiveModel = predPrefs.cloudPredictionModel.getValue().trim()
+            .ifEmpty { voicePrefs.llmModel.getValue().trim() }
+        if (primaryUrl.isEmpty() || effectiveModel.isEmpty()) return
+
+        val includeClipboard = predPrefs.cloudPredictionUseClipboard.getValue()
+        val clipKey = if (includeClipboard) {
+            ctx.clipboardSnippets.firstOrNull()?.text?.take(48).orEmpty().hashCode()
+        } else {
+            0
+        }
+        val cacheKey = "${ctx.scene.name}|${ctx.rawBefore.takeLast(40)}|$clipKey"
+
+        val cached = synchronized(cloudCache) { cloudCache[cacheKey] }
+        if (cached != null) {
+            val merged = EchoPredictionMerger.mergeWithCloud(
+                clipboard = clipCands,
+                cloud = cached,
+                history = historyCands,
+                colloquial = colloquialCands,
+                libime = libimeCands,
+                afterPrefix = ctx.afterPrefix,
+                maxResults = MAX_PREDICTIONS
+            )
+            if (merged.isNotEmpty() && token == requestToken && canPredict()) {
+                showPredictions(merged)
+            }
+            return
+        }
+
+        val debounceMs = predPrefs.cloudPredictionDebounceMs.getValue().coerceIn(150, 1500).toLong()
+        cloudJob?.cancel()
+        cloudJob = service.lifecycleScope.launch {
+            delay(debounceMs)
+            if (token != requestToken || !canPredict()) return@launch
+            val cloudResult = withContext(Dispatchers.IO) {
+                val client = EchoLlmClient(
+                    primaryUrl = primaryUrl,
+                    backupUrl = voicePrefs.llmBackupUrl.getValue().trim(),
+                    apiKey = voicePrefs.llmApiKey.getValue().trim(),
+                    timeoutSec = 5
+                )
+                client.predictShortSentences(
+                    ctx = ctx,
+                    model = effectiveModel,
+                    includeClipboard = includeClipboard,
+                    localHints = historyCands.take(2),
+                    maxResults = 4
+                )
+            }
+            if (token != requestToken || !canPredict()) return@launch
+            val cloudWords = cloudResult.getOrNull().orEmpty()
+            if (cloudWords.isEmpty()) return@launch
+
+            synchronized(cloudCache) {
+                cloudCache[cacheKey] = cloudWords
+            }
+            val merged = EchoPredictionMerger.mergeWithCloud(
+                clipboard = clipCands,
+                cloud = cloudWords,
+                history = historyCands,
+                colloquial = colloquialCands,
+                libime = libimeCands,
+                afterPrefix = ctx.afterPrefix,
+                maxResults = MAX_PREDICTIONS
+            )
+            if (merged.isNotEmpty()) {
+                showPredictions(merged)
+                Timber.i("EchoPredictionController cloud merged=%d (cloud=%d)", merged.size, cloudWords.size)
             }
         }
-        // 链式预测下一词
+    }
+
+    private fun showPredictions(words: List<String>) {
+        isShowingPredictions = true
+        horizontalCandidate.showLocalPredictions(words) { selectedWord ->
+            onPredictionSelected(selectedWord)
+        }
+        kawaiiBar.setLocalPredictionActive(
+            active = true,
+            onDismiss = { dismissPredictions() }
+        )
+    }
+
+    private fun observeSessionDraft(beforeStr: String) {
+        if (!canLearnHistory()) return
+        val trimmed = beforeStr.trim()
+        // 输入框从有内容骤变为空（常见于聊天发送按钮），落盘学习刚才的完整句子
+        if (sessionDraftText.length >= 2 && trimmed.isEmpty()) {
+            flushSessionDraftToHistory()
+            sessionDraftText = ""
+            return
+        }
+        // 退格删字时同步收缩草稿，不把半截删改误当作已发送
+        if (trimmed.isNotEmpty() && sessionDraftText.startsWith(trimmed) && trimmed.length < sessionDraftText.length) {
+            sessionDraftText = trimmed
+            return
+        }
+        if (trimmed.isNotEmpty()) {
+            sessionDraftText = trimmed
+            val lastChar = trimmed.last()
+            val punct = EchoPredictionContextParser.classifyPunctuation(lastChar)
+            if (punct != TrailingPunctuation.NONE && trimmed.length >= 3) {
+                recordDraftAsync(trimmed)
+            }
+        }
+    }
+
+    private fun flushSessionDraftToHistory() {
+        if (!canLearnHistory()) return
+        val draft = sessionDraftText.trim()
+        if (draft.length < 2) return
+        recordDraftAsync(draft)
+    }
+
+    private fun recordDraftAsync(text: String) {
+        val hash = text.hashCode()
+        if (hash == lastRecordedDraftHash) return
+        lastRecordedDraftHash = hash
+        val appPkg = currentAppPackage
+        service.lifecycleScope.launch(Dispatchers.IO) {
+            EchoPredictionHistoryStore.getInstance(service).recordText(text, appPkg)
+        }
+    }
+
+    private fun onPredictionSelected(word: String) {
+        val ctx = lastContext
+        lastPredictionCommitTimeMs = System.currentTimeMillis()
+        dismissedRawBefore = null
+        service.commitText(word)
+
+        if (ctx != null) {
+            if (canLearnHistory()) {
+                service.lifecycleScope.launch(Dispatchers.IO) {
+                    EchoPredictionHistoryStore.getInstance(service).recordPredictionAccepted(ctx, word)
+                }
+            }
+            val prevClause = if (ctx.currentClause.isNotEmpty()) ctx.currentClause else ctx.previousClause
+            EchoLocalPredictor.buildLearnPair(prevClause, word)?.let { (prev, next) ->
+                service.lifecycleScope.launch {
+                    EchoLocalPredictor.learn(prev, next)
+                }
+            }
+        }
+
         if (canPredict()) {
             schedulePredict(CHAIN_PREDICT_DELAY_MS)
         } else {
@@ -193,33 +452,62 @@ class EchoPredictionController :
     }
 
     fun dismissPredictions() {
+        dismissedRawBefore = lastContext?.rawBefore
         clearPredictions()
     }
 
-    private fun clearPredictions() {
+    private fun cancelJobs() {
         predictJob?.cancel()
         predictJob = null
+        cloudJob?.cancel()
+        cloudJob = null
+    }
+
+    private fun hidePredictionBarOnly() {
         if (!isShowingPredictions) return
         isShowingPredictions = false
-        lastContextClause = ""
+        horizontalCandidate.clearLocalPredictions()
+        kawaiiBar.setLocalPredictionActive(false, null)
+    }
+
+    private fun clearPredictions(keepToken: Boolean = false) {
+        cancelJobs()
+        if (!keepToken) {
+            requestToken++
+        }
+        if (!isShowingPredictions) return
+        isShowingPredictions = false
+        lastContext = null
         horizontalCandidate.clearLocalPredictions()
         kawaiiBar.setLocalPredictionActive(false, null)
     }
 
     fun release() {
-        predictJob?.cancel()
-        predictJob = null
+        flushSessionDraftToHistory()
+        cancelJobs()
+        requestToken++
         isShowingPredictions = false
-        lastContextClause = ""
+        lastContext = null
+        sessionDraftText = ""
     }
 
+    private data class LocalStageResult(
+        val clipboard: List<String>,
+        val history: List<String>,
+        val colloquial: List<String>,
+        val libime: List<String>
+    )
+
     companion object {
-        private const val CONTEXT_FETCH_CHARS = 32
-        private const val MAX_CLAUSE_CHARS = 12
-        private const val MAX_PREDICTIONS = 12
-        private const val POST_COMMIT_DELAY_MS = 50L
-        private const val CURSOR_MOVE_DEBOUNCE_MS = 180L
-        private const val CHAIN_PREDICT_DELAY_MS = 40L
+        private const val CONTEXT_FETCH_CHARS = 120
+        private const val AFTER_FETCH_CHARS = 24
+        private const val MAX_PREDICTIONS = 10
+        private const val POST_COMMIT_DELAY_MS = 45L
+        private const val CURSOR_MOVE_DEBOUNCE_MS = 110L
+        private const val CHAIN_PREDICT_DELAY_MS = 45L
         private const val CHAIN_SUPPRESS_MS = 150L
+        private const val CLIPBOARD_WINDOW_MS = 10 * 60_000L
+        private const val CLIPBOARD_LIMIT = 5
+        private const val CLOUD_CACHE_SIZE = 32
     }
 }

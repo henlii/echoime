@@ -565,7 +565,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     ) {
         if (active) {
             barStateMachine.push(CandidatesUpdated, CandidateEmpty to false)
-            candidateUi.expandButton.setIcon(R.drawable.ic_baseline_expand_less_24)
+            candidateUi.expandButton.setIcon(R.drawable.ic_baseline_close_24)
             candidateUi.expandButton.contentDescription =
                 context.getString(R.string.echo_dismiss_predictions)
             candidateUi.expandButton.setOnClickListener {

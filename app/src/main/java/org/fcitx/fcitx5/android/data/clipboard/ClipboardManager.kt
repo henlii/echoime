@@ -104,6 +104,19 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
 
     fun allEntries() = clbDao.allEntries()
 
+    suspend fun getRecentNonSensitive(maxAgeMs: Long, limit: Int = 5): List<ClipboardEntry> {
+        if (!::clbDao.isInitialized) return emptyList()
+        val since = System.currentTimeMillis() - maxAgeMs
+        val fromDb = runCatching { clbDao.getRecentNonSensitive(since, limit) }.getOrDefault(emptyList())
+        if (fromDb.isNotEmpty()) return fromDb
+        val last = lastEntry
+        return if (last != null && !last.deleted && !last.sensitive && last.timestamp >= since) {
+            listOf(last)
+        } else {
+            emptyList()
+        }
+    }
+
     suspend fun pin(id: Int) = clbDao.updatePinStatus(id, true)
 
     suspend fun unpin(id: Int) = clbDao.updatePinStatus(id, false)

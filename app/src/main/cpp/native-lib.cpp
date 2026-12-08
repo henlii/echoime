@@ -6,6 +6,7 @@
 
 #include <sys/stat.h>
 
+#include <cmath>
 #include <memory>
 #include <future>
 #include <fstream>
@@ -1302,7 +1303,11 @@ public:
         return instance;
     }
 
-    std::vector<std::string> predict(const std::string &lmPath, const std::string &context, size_t maxResults) {
+    std::vector<std::string> predict(
+            const std::string &lmPath,
+            const std::string &context,
+            bool afterPunctuation,
+            size_t maxResults) {
         if (lmPath.empty() || context.empty() || maxResults == 0) {
             return {};
         }
@@ -1323,22 +1328,12 @@ public:
         std::unordered_set<std::string> seen;
         const std::string lastToken = tokens.back();
 
-        auto containsFourByteUtf8 = [](const std::string &s) {
-            for (unsigned char c : s) {
-                if ((c & 0xF8) == 0xF0) {
-                    return true;
-                }
-            }
-            return false;
-        };
-
-        auto appendFiltered = [&](const std::vector<std::string> &raw) {
-            for (const auto &word : raw) {
+        auto appendCandidates = [&](const std::vector<std::string> &cands) {
+            for (const auto &word : cands) {
                 if (results.size() >= maxResults) {
                     break;
                 }
-                if (word.empty() || word == "<unk>" || word == "<s>" || word == "</s>" ||
-                    word == lastToken || containsFourByteUtf8(word)) {
+                if (word.empty() || word == lastToken || containsFourByteUtf8(word)) {
                     continue;
                 }
                 if (seen.insert(word).second) {
@@ -1348,17 +1343,17 @@ public:
         };
 
         try {
-            appendFiltered(prediction_->predict(tokens, maxResults));
+            appendCandidates(predictBeamPhrasesLocked(tokens, afterPunctuation, maxResults));
             if (results.size() < 4 && chars.size() >= 2) {
                 std::string suffix2 = chars[chars.size() - 2] + chars[chars.size() - 1];
                 if (suffix2 != lastToken) {
-                    appendFiltered(prediction_->predict({suffix2}, maxResults));
+                    appendCandidates(predictBeamPhrasesLocked({suffix2}, afterPunctuation, maxResults));
                 }
             }
             if (results.size() < 4) {
                 const std::string &suffix1 = chars.back();
                 if (suffix1 != lastToken) {
-                    appendFiltered(prediction_->predict({suffix1}, maxResults));
+                    appendCandidates(predictBeamPhrasesLocked({suffix1}, afterPunctuation, maxResults));
                 }
             }
         } catch (const std::exception &e) {
@@ -1459,6 +1454,168 @@ private:
         return reversedTokens;
     }
 
+    static bool containsFourByteUtf8(const std::string &s) {
+        for (unsigned char c : s) {
+            if ((c & 0xF8) == 0xF0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static size_t countUtf8Chars(const std::string &s) {
+        size_t count = 0;
+        for (unsigned char c : s) {
+            if ((c & 0xC0) != 0x80) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    static bool isNoiseStandaloneParticle(const std::string &w) {
+        static const std::unordered_set<std::string> kNoise = {
+                "的", "之", "与", "和", "及", "或", "为", "于", "由",
+                "将", "被", "而", "并", "其", "该", "此", "把", "从", "向", "以"
+        };
+        return kNoise.count(w) > 0;
+    }
+
+    static bool isBadEndingParticle(const std::string &w) {
+        static const std::unordered_set<std::string> kBadEnd = {
+                "的", "之", "与", "和", "及", "或", "为", "于", "由",
+                "将", "被", "而", "并", "其", "该", "此", "把", "从", "向", "以",
+                "在", "对", "给"
+        };
+        return kBadEnd.count(w) > 0;
+    }
+
+    static bool isInvalidToken(const std::string &w) {
+        return w.empty() || w == "<unk>" || w == "<s>" || w == "</s>" || containsFourByteUtf8(w);
+    }
+
+    struct BeamHyp {
+        std::string text;
+        std::string lastWord;
+        libime::State state;
+        float totalScore;
+        size_t steps;
+        size_t charCount;
+    };
+
+    std::vector<std::string> predictBeamPhrasesLocked(
+            const std::vector<std::string> &tokens,
+            bool afterPunctuation,
+            size_t maxResults) {
+        libime::State baseState = afterPunctuation ? model_->beginState() : model_->nullState();
+        for (const auto &tok : tokens) {
+            libime::State nextState;
+            libime::WordNode node(tok, model_->index(tok));
+            model_->score(baseState, node, nextState);
+            baseState = nextState;
+        }
+
+        const std::string &lastInputToken = tokens.back();
+        const auto step1Raw = prediction_->predictWithScore(baseState, tokens, 16);
+        if (step1Raw.empty()) {
+            return {};
+        }
+
+        std::vector<std::pair<std::string, float>> rankedOut;
+        std::vector<BeamHyp> beam1;
+
+        for (const auto &[w1, s1Score] : step1Raw) {
+            if (isInvalidToken(w1) || w1 == lastInputToken) {
+                continue;
+            }
+            const size_t c1 = countUtf8Chars(w1);
+            if (c1 == 0 || c1 > 6) {
+                continue;
+            }
+            libime::State nextState;
+            libime::WordNode node(w1, model_->index(w1));
+            model_->score(baseState, node, nextState);
+
+            if (!isNoiseStandaloneParticle(w1) && !isBadEndingParticle(w1)) {
+                float bonus = (c1 >= 2 && c1 <= 6) ? 0.35f : 0.0f;
+                rankedOut.emplace_back(w1, s1Score + bonus);
+            }
+            if (beam1.size() < 5 && c1 <= 4) {
+                beam1.push_back(BeamHyp{w1, w1, nextState, s1Score, 1, c1});
+            }
+        }
+
+        std::vector<BeamHyp> beam2;
+        for (const auto &h1 : beam1) {
+            std::vector<std::string> ctx2{lastInputToken, h1.lastWord};
+            const auto step2Raw = prediction_->predictWithScore(h1.state, ctx2, 8);
+            size_t expanded = 0;
+            for (const auto &[w2, s2Score] : step2Raw) {
+                if (isInvalidToken(w2) || w2 == h1.lastWord) {
+                    continue;
+                }
+                const size_t c2 = h1.charCount + countUtf8Chars(w2);
+                if (c2 > 6) {
+                    continue;
+                }
+                libime::State nextState;
+                libime::WordNode node(w2, model_->index(w2));
+                model_->score(h1.state, node, nextState);
+
+                std::string phrase = h1.text + w2;
+                float total = h1.totalScore + s2Score;
+                if (!isBadEndingParticle(w2)) {
+                    float norm = total / std::pow(2.0f, 0.72f) + 0.35f;
+                    rankedOut.emplace_back(phrase, norm);
+                }
+                if (c2 <= 4 && beam2.size() < 4) {
+                    beam2.push_back(BeamHyp{std::move(phrase), w2, nextState, total, 2, c2});
+                }
+                if (++expanded >= 3) {
+                    break;
+                }
+            }
+        }
+
+        for (const auto &h2 : beam2) {
+            std::vector<std::string> ctx3{h2.lastWord};
+            const auto step3Raw = prediction_->predictWithScore(h2.state, ctx3, 6);
+            size_t expanded = 0;
+            for (const auto &[w3, s3Score] : step3Raw) {
+                if (isInvalidToken(w3) || w3 == h2.lastWord || isBadEndingParticle(w3)) {
+                    continue;
+                }
+                const size_t c3 = h2.charCount + countUtf8Chars(w3);
+                if (c3 > 6) {
+                    continue;
+                }
+                std::string phrase = h2.text + w3;
+                float total = h2.totalScore + s3Score;
+                float norm = total / std::pow(3.0f, 0.72f) + 0.35f;
+                rankedOut.emplace_back(std::move(phrase), norm);
+                if (++expanded >= 2) {
+                    break;
+                }
+            }
+        }
+
+        std::sort(rankedOut.begin(), rankedOut.end(), [](const auto &a, const auto &b) {
+            return a.second > b.second;
+        });
+
+        std::vector<std::string> finalList;
+        std::unordered_set<std::string> dedup;
+        for (const auto &[phrase, _] : rankedOut) {
+            if (finalList.size() >= maxResults) {
+                break;
+            }
+            if (dedup.insert(phrase).second) {
+                finalList.push_back(phrase);
+            }
+        }
+        return finalList;
+    }
+
     std::mutex mutex_;
     std::string loadedPath_;
     std::unique_ptr<libime::UserLanguageModel> model_;
@@ -1470,7 +1627,7 @@ private:
 extern "C"
 JNIEXPORT jobjectArray JNICALL
 Java_org_fcitx_fcitx5_android_echoime_ai_EchoLocalPredictor_nativePredict(
-        JNIEnv *env, jclass clazz, jstring lm_path, jstring context, jint max_results) {
+        JNIEnv *env, jclass clazz, jstring lm_path, jstring context, jboolean after_punctuation, jint max_results) {
     FCITX_UNUSED(clazz);
     jclass stringClass = env->FindClass("java/lang/String");
     if (!stringClass) {
@@ -1484,6 +1641,7 @@ Java_org_fcitx_fcitx5_android_echoime_ai_EchoLocalPredictor_nativePredict(
     const auto results = EchoLocalPredictorEngine::Instance().predict(
             *CString(env, lm_path),
             *CString(env, context),
+            after_punctuation == JNI_TRUE,
             static_cast<size_t>(max_results)
     );
     jobjectArray array = env->NewObjectArray(static_cast<jsize>(results.size()), stringClass, nullptr);

@@ -433,6 +433,15 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val llmLastStatus = string("echo_llm_last_status", "")
     }
 
+    inner class EchoPrediction : ManagedPreferenceInternal(sharedPreferences) {
+        val historyLearningEnabled = bool("echo_pred_history_enabled", true)
+        val clipboardAssistEnabled = bool("echo_pred_clipboard_enabled", true)
+        val cloudPredictionEnabled = bool("echo_pred_cloud_enabled", false)
+        val cloudPredictionModel = string("echo_pred_cloud_model", "")
+        val cloudPredictionUseClipboard = bool("echo_pred_cloud_clipboard", false)
+        val cloudPredictionDebounceMs = int("echo_pred_cloud_debounce_ms", 350)
+    }
+
     private val providers = mutableListOf<ManagedPreferenceProvider>()
 
     fun <T : ManagedPreferenceProvider> registerProvider(
@@ -453,6 +462,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
     val clipboard = Clipboard().register()
     val echoSync = EchoSync().register()
     val echoVoice = EchoVoice().register()
+    val echoPrediction = EchoPrediction().register()
     val symbols = Symbols().register()
     val advanced = Advanced().register()
 

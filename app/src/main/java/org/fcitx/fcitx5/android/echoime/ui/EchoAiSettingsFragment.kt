@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.text.InputType
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
+import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.preference.EditTextPreference
@@ -23,6 +24,7 @@ import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.echoime.ai.EchoAsrClient
 import org.fcitx.fcitx5.android.echoime.ai.EchoLlmClient
+import org.fcitx.fcitx5.android.echoime.ai.EchoPredictionHistoryStore
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
 import org.fcitx.fcitx5.android.ui.main.modified.MySwitchPreference
 import org.fcitx.fcitx5.android.utils.addPreference
@@ -36,10 +38,13 @@ import org.fcitx.fcitx5.android.utils.toast
 class EchoAiSettingsFragment : PaddingPreferenceFragment() {
 
     private val voicePrefs get() = AppPrefs.getInstance().echoVoice
+    private val predPrefs get() = AppPrefs.getInstance().echoPrediction
+    private val keyboardPrefs get() = AppPrefs.getInstance().keyboard
 
     private var micPermPref: Preference? = null
     private var asrStatusPref: Preference? = null
     private var llmStatusPref: Preference? = null
+    private var predHistoryClearPref: Preference? = null
 
     private val requestMicLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -182,6 +187,68 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     setTitle(R.string.echo_voice_status)
                 }.also { addPreference(it) }
             }
+
+            addHelpCategory(R.string.echo_pred_category, EchoHelpCatalog.SMART_PREDICTION) {
+                addSwitchPref(
+                    title = R.string.echo_local_prediction,
+                    summary = R.string.echo_local_prediction_summary,
+                    pref = keyboardPrefs.localPrediction
+                )
+                addSwitchPref(
+                    title = R.string.echo_pred_history_enabled,
+                    summary = R.string.echo_pred_history_enabled_summary,
+                    pref = predPrefs.historyLearningEnabled
+                )
+                predHistoryClearPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    setTitle(R.string.echo_pred_history_clear)
+                    setOnPreferenceClickListener {
+                        AlertDialog.Builder(ctx)
+                            .setTitle(R.string.echo_pred_history_clear)
+                            .setMessage(R.string.echo_pred_history_clear_confirm)
+                            .setPositiveButton(android.R.string.ok) { _, _ ->
+                                viewLifecycleOwner.lifecycleScope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        EchoPredictionHistoryStore.getInstance(ctx).clearAll()
+                                    }
+                                    refreshStatuses()
+                                    ctx.toast(R.string.echo_pred_history_cleared_toast)
+                                }
+                            }
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .show()
+                        true
+                    }
+                }.also { addPreference(it) }
+                addSwitchPref(
+                    title = R.string.echo_pred_clipboard_enabled,
+                    summary = R.string.echo_pred_clipboard_enabled_summary,
+                    pref = predPrefs.clipboardAssistEnabled
+                )
+                addSwitchPref(
+                    title = R.string.echo_pred_cloud_enabled,
+                    summary = R.string.echo_pred_cloud_enabled_summary,
+                    pref = predPrefs.cloudPredictionEnabled
+                )
+                addTextPref(
+                    title = R.string.echo_pred_cloud_model,
+                    pref = predPrefs.cloudPredictionModel,
+                    inputType = InputType.TYPE_CLASS_TEXT
+                )
+                addSwitchPref(
+                    title = R.string.echo_pred_cloud_clipboard,
+                    summary = R.string.echo_pred_cloud_clipboard_summary,
+                    pref = predPrefs.cloudPredictionUseClipboard
+                )
+                addBoundedIntPref(
+                    title = R.string.echo_pred_cloud_debounce,
+                    pref = predPrefs.cloudPredictionDebounceMs,
+                    min = 150,
+                    max = 1500,
+                    unit = "ms"
+                )
+            }
         }
         refreshStatuses()
     }
@@ -204,6 +271,20 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
             .ifBlank { getString(R.string.echo_sync_status_none) }
         llmStatusPref?.summary = voicePrefs.llmLastStatus.getValue()
             .ifBlank { getString(R.string.echo_sync_status_none) }
+        val ctx = context ?: return
+        if (view == null) return
+        viewLifecycleOwner.lifecycleScope.launch {
+            val (phrases, transitions) = withContext(Dispatchers.IO) {
+                EchoPredictionHistoryStore.getInstance(ctx).stats()
+            }
+            if (isAdded) {
+                predHistoryClearPref?.summary = getString(
+                    R.string.echo_pred_history_stats_summary,
+                    phrases,
+                    transitions
+                )
+            }
+        }
     }
 
     private fun runAsyncTest(

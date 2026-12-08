@@ -505,8 +505,23 @@
     <string name="echo_func_voice">语音</string>
     <string name="echo_func_transfer">传文件</string>
     <string name="echo_func_settings">设置</string>
-    <string name="echo_local_prediction">端侧实时联想预测</string>
-    <string name="echo_local_prediction_summary">输入上屏或移动光标后，使用本地语言模型实时联想下一词</string>
-    <string name="echo_dismiss_predictions">关闭联想</string>
+    <string name="echo_local_prediction">智能短句预测</string>
+    <string name="echo_local_prediction_summary">结合个人历史、输入框上下文、标点与剪贴板实时预测短语和短句</string>
+    <string name="echo_dismiss_predictions">关闭预测</string>
+    <string name="echo_pred_category">智能短句预测</string>
+    <string name="echo_pred_history_enabled">本地个人历史短句学习</string>
+    <string name="echo_pred_history_enabled_summary">仅在本机记录常用分句与标点后衔接，密码框和隐私模式自动停记</string>
+    <string name="echo_pred_history_clear">清空个人预测历史</string>
+    <string name="echo_pred_history_clear_confirm">确定清空本地已学习的全部短句和标点衔接记录吗？</string>
+    <string name="echo_pred_history_cleared_toast">已清空个人预测历史</string>
+    <string name="echo_pred_history_stats_summary">已在本机学习 %1$d 条短句、%2$d 条标点衔接</string>
+    <string name="echo_pred_clipboard_enabled">剪贴板上下文直推</string>
+    <string name="echo_pred_clipboard_enabled_summary">输入地址、手机号、验证码、链接等提示语时，从近 10 分钟非敏感剪贴板自动推荐</string>
+    <string name="echo_pred_cloud_enabled">云端大模型短句续写</string>
+    <string name="echo_pred_cloud_enabled_summary">停顿后复用上方配置的大模型接口异步补出自然短句，未配置或断网自动退回本地</string>
+    <string name="echo_pred_cloud_model">云端预测专用模型名（留空复用上方模型）</string>
+    <string name="echo_pred_cloud_clipboard">云端预测附带最近 1 条剪贴板</string>
+    <string name="echo_pred_cloud_clipboard_summary">默认关闭；开启后仅附带最新 1 条非敏感且脱敏后的剪贴板作为语境参考</string>
+    <string name="echo_pred_cloud_debounce">云端预测停顿防抖</string>
     <string name="echo_setup_later">稍后设置</string>
 </resources>

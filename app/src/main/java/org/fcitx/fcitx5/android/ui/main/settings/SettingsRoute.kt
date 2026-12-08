@@ -18,6 +18,9 @@ import kotlinx.serialization.json.Json
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.RawConfig
 import org.fcitx.fcitx5.android.data.quickphrase.QuickPhrase
+import org.fcitx.fcitx5.android.echoime.ui.EchoAiSettingsFragment
+import org.fcitx.fcitx5.android.echoime.ui.EchoSyncSettingsFragment
+import org.fcitx.fcitx5.android.echoime.ui.EchoTransferFragment
 import org.fcitx.fcitx5.android.ui.main.AboutFragment
 import org.fcitx.fcitx5.android.ui.main.DeveloperFragment
 import org.fcitx.fcitx5.android.ui.main.LicensesFragment
@@ -76,6 +79,15 @@ sealed class SettingsRoute : Parcelable {
 
     @Serializable
     data object Clipboard : SettingsRoute()
+
+    @Serializable
+    data object EchoSync : SettingsRoute()
+
+    @Serializable
+    data object EchoTransfer : SettingsRoute()
+
+    @Serializable
+    data object EchoVoice : SettingsRoute()
 
     @Serializable
     data object Symbol : SettingsRoute()
@@ -215,6 +227,15 @@ sealed class SettingsRoute : Parcelable {
             }
             fragment<ClipboardSettingsFragment, Clipboard> {
                 label = ctx.getString(R.string.clipboard)
+            }
+            fragment<EchoSyncSettingsFragment, EchoSync> {
+                label = ctx.getString(R.string.echo_sync)
+            }
+            fragment<EchoTransferFragment, EchoTransfer> {
+                label = ctx.getString(R.string.echo_transfer)
+            }
+            fragment<EchoAiSettingsFragment, EchoVoice> {
+                label = ctx.getString(R.string.echo_voice_ai)
             }
             fragment<SymbolSettingsFragment, Symbol> {
                 label = ctx.getString(R.string.emoji_and_symbols)

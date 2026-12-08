@@ -1,0 +1,38 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="140dp"
+    android:viewportWidth="320"
+    android:viewportHeight="140">
+    <path
+        android:fillColor="@color/echo_illus_bg"
+        android:pathData="M14,0 H306 A14,14 0 0 1 320,14 V126 A14,14 0 0 1 306,140 H14 A14,14 0 0 1 0,126 V14 A14,14 0 0 1 14,0 Z" />
+
+    <!-- 中央核心引擎徽章 -->
+    <path
+        android:fillColor="@color/echo_brand"
+        android:pathData="M160,36 A34,34 0 1 0 160,104 A34,34 0 1 0 160,36 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M142,60 H178 A4,4 0 0 1 182,64 V78 A4,4 0 0 1 178,82 H142 A4,4 0 0 1 138,78 V64 A4,4 0 0 1 142,60 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M144,66 H150 V71 H144 Z M154,66 H160 V71 H154 Z M164,66 H170 V71 H164 Z M148,74 H172 V78 H148 Z" />
+
+    <!-- 四角功能卡 -->
+    <path android:fillColor="@color/echo_illus_card" android:strokeColor="@color/echo_illus_stroke" android:strokeWidth="1.5" android:pathData="M24,20 H98 A8,8 0 0 1 106,28 V54 A8,8 0 0 1 98,62 H24 A8,8 0 0 1 16,54 V28 A8,8 0 0 1 24,20 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M30,36 A6,6 0 1 0 30,48 A6,6 0 1 0 30,36" />
+    <path android:fillColor="@color/echo_border" android:pathData="M44,38 H94 V46 H44 Z" />
+
+    <path android:fillColor="@color/echo_illus_card" android:strokeColor="@color/echo_illus_stroke" android:strokeWidth="1.5" android:pathData="M24,78 H98 A8,8 0 0 1 106,86 V112 A8,8 0 0 1 98,120 H24 A8,8 0 0 1 16,112 V86 A8,8 0 0 1 24,78 Z" />
+    <path android:fillColor="@color/echo_illus_accent_blue" android:pathData="M30,94 A6,6 0 1 0 30,106 A6,6 0 1 0 30,94" />
+    <path android:fillColor="@color/echo_border" android:pathData="M44,96 H94 V104 H44 Z" />
+
+    <path android:fillColor="@color/echo_illus_card" android:strokeColor="@color/echo_illus_stroke" android:strokeWidth="1.5" android:pathData="M222,20 H296 A8,8 0 0 1 304,28 V54 A8,8 0 0 1 296,62 H222 A8,8 0 0 1 214,54 V28 A8,8 0 0 1 222,20 Z" />
+    <path android:fillColor="@color/echo_illus_accent_amber" android:pathData="M228,36 A6,6 0 1 0 228,48 A6,6 0 1 0 228,36" />
+    <path android:fillColor="@color/echo_border" android:pathData="M242,38 H292 V46 H242 Z" />
+
+    <path android:fillColor="@color/echo_illus_card" android:strokeColor="@color/echo_illus_stroke" android:strokeWidth="1.5" android:pathData="M222,78 H296 A8,8 0 0 1 304,86 V112 A8,8 0 0 1 296,120 H222 A8,8 0 0 1 214,112 V86 A8,8 0 0 1 222,78 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M228,94 A6,6 0 1 0 228,106 A6,6 0 1 0 228,94" />
+    <path android:fillColor="@color/echo_border" android:pathData="M242,96 H292 V104 H242 Z" />
+
+    <!-- 连线 -->
+    <path android:strokeColor="@color/echo_illus_stroke" android:strokeWidth="1.8" android:pathData="M106,48 L128,58 M106,92 L128,82 M214,48 L192,58 M214,92 L192,82" />
+</vector>

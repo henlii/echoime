@@ -37,7 +37,15 @@ sealed class KeyAction {
 
     data class DeleteSelectionAction(val totalCnt: Int = 0) : KeyAction()
 
+    data object ClearBeforeCursorAction : KeyAction()
+
     data class PickerSwitchAction(val key: PickerWindow.Key? = null) : KeyAction()
 
     data object SpaceLongPressAction : KeyAction()
+
+    data object VoiceHoldStartAction : KeyAction()
+
+    data class VoiceHoldMoveAction(val inCancelZone: Boolean) : KeyAction()
+
+    data class VoiceHoldEndAction(val cancel: Boolean) : KeyAction()
 }

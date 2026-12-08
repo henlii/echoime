@@ -20,6 +20,17 @@
     boolean equals(java.lang.Object);
 }
 
+# Keep EchoIME WorkManager workers, @Keep listeners, and kotlinx.serialization DTOs
+-keep class org.fcitx.fcitx5.android.echoime.sync.RimeSyncWorker {
+    public <init>(...);
+}
+-keep class org.fcitx.fcitx5.android.echoime.** {
+    @androidx.annotation.Keep *;
+}
+-keepclasseswithmembers class org.fcitx.fcitx5.android.echoime.**$Companion {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+
 # remove kotlin null checks
 -processkotlinnullchecks remove
 

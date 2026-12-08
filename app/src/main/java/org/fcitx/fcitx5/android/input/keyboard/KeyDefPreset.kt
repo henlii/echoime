@@ -48,15 +48,40 @@ class AlphabetKey(
     Appearance.AltText(
         displayText = character,
         altText = punctuation,
-        textSize = 23f,
+        textSize = 20.5f,
         variant = variant
     ),
     setOf(
         Behavior.Press(KeyAction.FcitxKeyAction(character)),
-        Behavior.Swipe(KeyAction.FcitxKeyAction(punctuation))
+        Behavior.Swipe(
+            if (punctuation.length == 1 && punctuation[0].code < 128) {
+                KeyAction.FcitxKeyAction(punctuation)
+            } else {
+                KeyAction.CommitAction(punctuation)
+            }
+        ),
+        Behavior.SwipeUp(
+            KeyAction.FcitxKeyAction(
+                act = character.uppercase(),
+                states = KeyStates(KeyState.Virtual, KeyState.Shift)
+            )
+        ),
+        Behavior.SwipeDown(
+            KeyAction.FcitxKeyAction(
+                act = character.uppercase(),
+                states = KeyStates(KeyState.Virtual, KeyState.Shift)
+            )
+        )
     ),
     popup ?: arrayOf(
-        Popup.AltPreview(character, punctuation),
+        Popup.AltPreview(
+            content = character,
+            alternative = punctuation,
+            swipeUpContent = character.uppercase(),
+            transformSwipeUp = false,
+            swipeDownContent = character.uppercase(),
+            transformSwipeDown = false
+        ),
         Popup.Keyboard.Preset(character)
     )
 )
@@ -102,8 +127,7 @@ class CapsKey : KeyDef(
     ),
     setOf(
         Behavior.Press(KeyAction.CapsAction(false)),
-        Behavior.LongPress(KeyAction.CapsAction(true)),
-        Behavior.DoubleTap(KeyAction.CapsAction(true))
+        Behavior.LongPress(KeyAction.CapsAction(true))
     )
 )
 
@@ -192,10 +216,119 @@ class CommaKey(
     )
 )
 
-class LanguageKey : KeyDef(
+class SymbolSwitchKey(
+    displayText: String = "符",
+    percentWidth: Float = 0.13f,
+    variant: Variant = Variant.Alternative
+) : KeyDef(
+    Appearance.Text(
+        displayText = displayText,
+        textSize = 16f,
+        textStyle = Typeface.BOLD,
+        percentWidth = percentWidth,
+        variant = variant
+    ),
+    setOf(
+        Behavior.Press(KeyAction.LayoutSwitchAction(PickerWindow.Key.Symbol.name))
+    ),
+    arrayOf(
+        Popup.Menu(
+            arrayOf(
+                Popup.Menu.Item(
+                    "Emoji",
+                    R.drawable.ic_baseline_tag_faces_24,
+                    KeyAction.PickerSwitchAction(PickerWindow.Key.Emoji)
+                ),
+                Popup.Menu.Item(
+                    "QuickPhrase",
+                    R.drawable.ic_baseline_format_quote_24,
+                    KeyAction.QuickPhraseAction
+                ),
+                Popup.Menu.Item(
+                    "Unicode",
+                    R.drawable.ic_logo_unicode,
+                    KeyAction.UnicodeAction
+                )
+            )
+        )
+    )
+)
+
+class EmojiSymbolKey(
+    percentWidth: Float = 0.105f,
+    variant: Variant = Variant.Alternative
+) : KeyDef(
     Appearance.Image(
-        src = R.drawable.ic_baseline_language_24,
-        variant = Variant.AltForeground,
+        src = R.drawable.ic_baseline_tag_faces_24,
+        percentWidth = percentWidth,
+        variant = variant
+    ),
+    setOf(
+        Behavior.Press(KeyAction.PickerSwitchAction(PickerWindow.Key.Emoji))
+    ),
+    arrayOf(
+        Popup.Menu(
+            arrayOf(
+                Popup.Menu.Item(
+                    "符号",
+                    R.drawable.ic_baseline_emoji_symbols_24,
+                    KeyAction.PickerSwitchAction(PickerWindow.Key.Symbol)
+                ),
+                Popup.Menu.Item(
+                    "Emoji",
+                    R.drawable.ic_baseline_tag_faces_24,
+                    KeyAction.PickerSwitchAction(PickerWindow.Key.Emoji)
+                ),
+                Popup.Menu.Item(
+                    "QuickPhrase",
+                    R.drawable.ic_baseline_format_quote_24,
+                    KeyAction.QuickPhraseAction
+                ),
+                Popup.Menu.Item(
+                    "Unicode",
+                    R.drawable.ic_logo_unicode,
+                    KeyAction.UnicodeAction
+                )
+            )
+        )
+    )
+)
+
+class PeriodCommaKey(
+    percentWidth: Float = 0.105f,
+    variant: Variant = Variant.Normal
+) : KeyDef(
+    Appearance.AltText(
+        displayText = ",",
+        altText = ".",
+        textSize = 21f,
+        percentWidth = percentWidth,
+        variant = variant,
+        altTopCentered = true
+    ),
+    setOf(
+        Behavior.Press(KeyAction.FcitxKeyAction(",")),
+        Behavior.SwipeUp(KeyAction.FcitxKeyAction("."))
+    ),
+    arrayOf(
+        Popup.AltPreview(
+            content = ",",
+            alternative = ".",
+            swipeUpContent = ".",
+            transformSwipeUp = true
+        ),
+        Popup.Keyboard.Preset(".")
+    )
+)
+
+class LanguageKey(
+    percentWidth: Float = 0.12f,
+    variant: Variant = Variant.Normal
+) : KeyDef(
+    Appearance.Image(
+        src = R.drawable.ic_echo_lang_zh_24,
+        percentWidth = percentWidth,
+        variant = variant,
         viewId = R.id.button_lang
     ),
     setOf(
@@ -206,17 +339,43 @@ class LanguageKey : KeyDef(
 
 class SpaceKey : KeyDef(
     Appearance.Text(
-        displayText = " ",
-        textSize = 13f,
+        displayText = "空格",
+        textSize = 14f,
         percentWidth = 0f,
         border = Border.Special,
         viewId = R.id.button_space,
-        soundEffect = InputFeedbacks.SoundEffect.SpaceBar
+        soundEffect = InputFeedbacks.SoundEffect.SpaceBar,
+        centerIconRes = R.drawable.ic_echo_mic_24
     ),
     setOf(
         Behavior.Press(KeyAction.SymAction(KeySym(FcitxKeyMapping.FcitxKey_space))),
         Behavior.LongPress(KeyAction.SpaceLongPressAction)
     )
+)
+
+class TextReturnKey(percentWidth: Float = 0.20f) : KeyDef(
+    Appearance.Text(
+        displayText = "换行",
+        textSize = 16f,
+        textStyle = Typeface.NORMAL,
+        percentWidth = percentWidth,
+        variant = Variant.Accent,
+        border = Border.Special,
+        viewId = R.id.button_return,
+        soundEffect = InputFeedbacks.SoundEffect.Return
+    ),
+    setOf(
+        Behavior.Press(KeyAction.SymAction(KeySym(FcitxKeyMapping.FcitxKey_Return)))
+    ),
+    arrayOf(
+        Popup.Menu(
+            arrayOf(
+                Popup.Menu.Item(
+                    "Emoji", R.drawable.ic_baseline_tag_faces_24, KeyAction.PickerSwitchAction()
+                )
+            )
+        )
+    ),
 )
 
 class ReturnKey(percentWidth: Float = 0.15f) : KeyDef(

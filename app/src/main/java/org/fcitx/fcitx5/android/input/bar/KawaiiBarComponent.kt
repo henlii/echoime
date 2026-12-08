@@ -15,6 +15,8 @@ import android.view.inputmethod.InlineSuggestion
 import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputMethodSubtype
 import android.widget.FrameLayout
+import android.widget.PopupMenu
+import android.widget.Toast
 import android.widget.ViewAnimator
 import android.widget.inline.InlineContentView
 import androidx.annotation.Keep
@@ -27,14 +29,20 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.fcitx.fcitx5.android.R
+import org.fcitx.fcitx5.android.core.Action
 import org.fcitx.fcitx5.android.core.CapabilityFlag
 import org.fcitx.fcitx5.android.core.CapabilityFlags
 import org.fcitx.fcitx5.android.core.FcitxEvent.CandidateListEvent
+import org.fcitx.fcitx5.android.daemon.launchOnReady
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.echoime.sync.EchoFileTransferEngine
+import org.fcitx.fcitx5.android.echoime.sync.SyncClipboardCoordinator
+import org.fcitx.fcitx5.android.echoime.ui.EchoToolbarCatalog
+import org.fcitx.fcitx5.android.echoime.voice.EchoVoiceController
 import org.fcitx.fcitx5.android.input.bar.ExpandButtonStateMachine.State.ClickToAttachWindow
 import org.fcitx.fcitx5.android.input.bar.ExpandButtonStateMachine.State.ClickToDetachWindow
 import org.fcitx.fcitx5.android.input.bar.ExpandButtonStateMachine.State.Hidden
@@ -56,12 +64,14 @@ import org.fcitx.fcitx5.android.input.candidates.horizontal.HorizontalCandidateC
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardWindow
 import org.fcitx.fcitx5.android.input.dependency.UniqueViewComponent
 import org.fcitx.fcitx5.android.input.dependency.context
+import org.fcitx.fcitx5.android.input.dependency.fcitx
 import org.fcitx.fcitx5.android.input.dependency.inputMethodService
 import org.fcitx.fcitx5.android.input.dependency.theme
 import org.fcitx.fcitx5.android.input.editing.TextEditingWindow
 import org.fcitx.fcitx5.android.input.keyboard.CommonKeyActionListener
 import org.fcitx.fcitx5.android.input.keyboard.CustomGestureView
 import org.fcitx.fcitx5.android.input.keyboard.KeyboardWindow
+import org.fcitx.fcitx5.android.input.picker.PickerWindow
 import org.fcitx.fcitx5.android.input.popup.PopupComponent
 import org.fcitx.fcitx5.android.input.status.StatusAreaWindow
 import org.fcitx.fcitx5.android.input.wm.InputWindow
@@ -90,12 +100,57 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     private val context by manager.context()
     private val theme by manager.theme()
     private val service by manager.inputMethodService()
+    private val fcitx by manager.fcitx()
     private val windowManager: InputWindowManager by manager.must()
     private val horizontalCandidate: HorizontalCandidateComponent by manager.must()
     private val commonKeyActionListener: CommonKeyActionListener by manager.must()
     private val popup: PopupComponent by manager.must()
+    private val echoVoice: EchoVoiceController by manager.must()
 
     private val prefs = AppPrefs.getInstance()
+    private val toolbarPinnedIds = prefs.internal.toolbarPinnedIds
+    private val editorInfoInspector by prefs.internal.editorInfoInspector
+    private var cachedStatusActions: Array<Action> = emptyArray()
+    private var toolbarPopupMenu: PopupMenu? = null
+
+    @Keep
+    private val onToolbarPinnedIdsChanged =
+        ManagedPreference.OnChangeListener<String> { _, _ ->
+            service.lifecycleScope.launch {
+                rebuildToolbarButtons()
+            }
+        }
+
+    private fun rebuildToolbarButtons() {
+        val allItems = EchoToolbarCatalog.buildAllItems(
+            context,
+            cachedStatusActions,
+            includeEditorInfo = editorInfoInspector
+        )
+        val pinnedIds = EchoToolbarCatalog.parsePinnedIds(toolbarPinnedIds.getValue())
+        val pinnedItems = EchoToolbarCatalog.resolvePinnedItems(allItems, pinnedIds)
+        idleUi.buttonsUi.updateItems(
+            items = pinnedItems,
+            onClick = { item, anchor ->
+                EchoToolbarCatalog.executeItem(
+                    item = item,
+                    anchor = anchor,
+                    context = context,
+                    service = service,
+                    fcitx = fcitx,
+                    windowManager = windowManager,
+                    voiceController = echoVoice,
+                    onPopupCreated = { menu ->
+                        toolbarPopupMenu?.dismiss()
+                        toolbarPopupMenu = menu
+                    }
+                )
+            },
+            onLongClick = { item, _ ->
+                EchoToolbarCatalog.executeLongClick(item, service)
+            }
+        )
+    }
 
     private val clipboardSuggestion = prefs.clipboard.clipboardSuggestion
     private val clipboardItemTimeout = prefs.clipboard.clipboardItemTimeout
@@ -109,6 +164,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     private var clipboardTimeoutJob: Job? = null
 
     private var isClipboardFresh: Boolean = false
+    private var pendingRemoteAttachment: SyncClipboardCoordinator.RemoteAttachment? = null
     private var isInlineSuggestionPresent: Boolean = false
     private var isCapabilityFlagsPassword: Boolean = false
     private var isKeyboardLayoutNumber: Boolean = false
@@ -123,9 +179,11 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         ClipboardManager.OnClipboardUpdateListener {
             if (!clipboardSuggestion.getValue()) return@OnClipboardUpdateListener
             service.lifecycleScope.launch {
+                pendingRemoteAttachment = null
                 if (it.text.isEmpty()) {
                     isClipboardFresh = false
                 } else {
+                    idleUi.clipboardUi.setIcon(R.drawable.ic_clipboard)
                     idleUi.clipboardUi.text.text = if (it.sensitive && clipboardMaskSensitive) {
                         ClipboardEntry.BULLET.repeat(min(42, it.text.length))
                     } else {
@@ -134,6 +192,31 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                     isClipboardFresh = true
                     launchClipboardTimeoutJob()
                 }
+                evalIdleUiState()
+            }
+        }
+
+    @Keep
+    private val onRemoteAttachmentListener =
+        SyncClipboardCoordinator.OnAttachmentUpdateListener { attachment ->
+            if (!clipboardSuggestion.getValue()) return@OnAttachmentUpdateListener
+            service.lifecycleScope.launch {
+                if (attachment == null || !attachment.localFile.isFile) {
+                    if (pendingRemoteAttachment != null) {
+                        pendingRemoteAttachment = null
+                        isClipboardFresh = false
+                        evalIdleUiState()
+                    }
+                    return@launch
+                }
+                pendingRemoteAttachment = attachment
+                idleUi.clipboardUi.setIcon(R.drawable.ic_baseline_send_24)
+                val prefix = context.getString(
+                    if (attachment.isImage) R.string.echo_bar_image_prefix else R.string.echo_bar_file_prefix
+                )
+                idleUi.clipboardUi.text.text = "$prefix ${attachment.fileName}".take(42)
+                isClipboardFresh = true
+                launchClipboardTimeoutJob()
                 evalIdleUiState()
             }
         }
@@ -169,7 +252,9 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         clipboardTimeoutJob = service.lifecycleScope.launch {
             delay(timeout)
             isClipboardFresh = false
+            pendingRemoteAttachment = null
             clipboardTimeoutJob = null
+            evalIdleUiState()
         }
     }
 
@@ -264,24 +349,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     private val idleUi: IdleUi by lazy {
         IdleUi(context, theme, popup, commonKeyActionListener).apply {
             menuButton.setOnClickListener {
-                when (idleUi.currentState) {
-                    IdleUi.State.Empty -> {
-                        isToolbarManuallyToggled = !expandToolbarByDefault
-                        evalIdleUiState(fromUser = true)
-                    }
-                    IdleUi.State.Toolbar -> {
-                        isToolbarManuallyToggled = expandToolbarByDefault
-                        evalIdleUiState(fromUser = true)
-                    }
-                    else -> {
-                        isToolbarManuallyToggled = !expandToolbarByDefault
-                        idleUi.updateState(IdleUi.State.Toolbar, fromUser = true)
-                    }
-                }
-                // reset timeout timer (if present) when user switch layout
-                if (clipboardTimeoutJob != null) {
-                    launchClipboardTimeoutJob()
-                }
+                windowManager.attachWindow(StatusAreaWindow())
             }
             hideKeyboardButton.apply {
                 setOnClickListener(hideKeyboardCallback)
@@ -290,34 +358,27 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                 swipeThresholdX = swipeThresholdY
                 onGestureListener = swipeHideKeyboardCallback
             }
-            buttonsUi.apply {
-                undoButton.setOnClickListener {
-                    service.sendCombinationKeyEvents(KeyEvent.KEYCODE_Z, ctrl = true)
-                }
-                redoButton.setOnClickListener {
-                    service.sendCombinationKeyEvents(KeyEvent.KEYCODE_Z, ctrl = true, shift = true)
-                }
-                cursorMoveButton.setOnClickListener {
-                    windowManager.attachWindow(TextEditingWindow())
-                }
-                clipboardButton.setOnClickListener {
-                    windowManager.attachWindow(ClipboardWindow())
-                }
-                moreButton.setOnClickListener {
-                    windowManager.attachWindow(StatusAreaWindow())
-                }
-            }
             clipboardUi.suggestionView.apply {
                 setOnClickListener {
-                    ClipboardManager.lastEntry?.let {
-                        service.commitText(it.text)
-                    }
+                    val attachment = pendingRemoteAttachment
                     clipboardTimeoutJob?.cancel()
                     clipboardTimeoutJob = null
                     isClipboardFresh = false
+                    pendingRemoteAttachment = null
                     evalIdleUiState()
+                    if (attachment != null) {
+                        handleRemoteAttachmentTap(attachment)
+                    } else {
+                        ClipboardManager.lastEntry?.let {
+                            service.commitText(it.text)
+                        }
+                    }
                 }
                 setOnLongClickListener {
+                    if (pendingRemoteAttachment != null) {
+                        AppUtil.launchMainToEchoTransfer(context)
+                        return@setOnLongClickListener true
+                    }
                     ClipboardManager.lastEntry?.let {
                         AppUtil.launchClipboardEdit(context, it.id, true)
                     }
@@ -419,16 +480,54 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     }
 
     override fun onScopeSetupFinished(scope: DynamicScope) {
-        ClipboardManager.lastEntry?.let {
-            val now = System.currentTimeMillis()
-            val clipboardTimeout = clipboardItemTimeout.getValue() * 1000L
-            if (now - it.timestamp < clipboardTimeout) {
-                onClipboardUpdateListener.onUpdate(it)
-            }
+        val now = System.currentTimeMillis()
+        val clipboardTimeout = clipboardItemTimeout.getValue() * 1000L
+        val lastText = ClipboardManager.lastEntry
+        val lastAttachment = SyncClipboardCoordinator.getLatestAttachment()
+        val textFresh = lastText != null && (clipboardTimeout < 0L || now - lastText.timestamp < clipboardTimeout)
+        val attachmentFresh = lastAttachment != null && lastAttachment.localFile.isFile &&
+            (clipboardTimeout < 0L || now - lastAttachment.updatedAtMs < clipboardTimeout)
+        if (attachmentFresh && (!textFresh || lastAttachment.updatedAtMs >= lastText.timestamp)) {
+            onRemoteAttachmentListener.onAttachmentUpdate(lastAttachment)
+        } else if (textFresh) {
+            onClipboardUpdateListener.onUpdate(lastText)
         }
         ClipboardManager.addOnUpdateListener(onClipboardUpdateListener)
+        SyncClipboardCoordinator.addAttachmentListener(onRemoteAttachmentListener)
         clipboardSuggestion.registerOnChangeListener(onClipboardSuggestionUpdateListener)
         clipboardItemTimeout.registerOnChangeListener(onClipboardTimeoutUpdateListener)
+        toolbarPinnedIds.registerOnChangeListener(onToolbarPinnedIdsChanged)
+        rebuildToolbarButtons()
+        fcitx.launchOnReady { f ->
+            val actions = f.statusArea()
+            service.lifecycleScope.launch {
+                cachedStatusActions = actions
+                rebuildToolbarButtons()
+            }
+        }
+    }
+
+    override fun onStatusAreaUpdate(actions: Array<Action>) {
+        cachedStatusActions = actions
+        rebuildToolbarButtons()
+    }
+
+    private fun handleRemoteAttachmentTap(attachment: SyncClipboardCoordinator.RemoteAttachment) {
+        if (attachment.isImage && attachment.localFile.isFile) {
+            val committed = runCatching {
+                val uri = EchoFileTransferEngine.getShareableUri(context, attachment.localFile)
+                service.commitMediaContent(uri, attachment.mimeType, attachment.fileName)
+            }.getOrDefault(false)
+            if (committed) {
+                return
+            }
+            Toast.makeText(
+                context,
+                R.string.echo_commit_image_unsupported,
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        AppUtil.launchMainToEchoTransfer(context)
     }
 
     override fun onStartInput(info: EditorInfo, capFlags: CapabilityFlags) {
@@ -463,9 +562,15 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         when (window) {
             is InputWindow.ExtendedInputWindow<*> -> {
                 titleUi.setTitle(window.title)
+                titleUi.setReturnButtonIcon(
+                    window.returnButtonIcon,
+                    asCapsule = window is StatusAreaWindow
+                )
                 window.onCreateBarExtension()?.let { titleUi.addExtension(it, window.showTitle) }
                 titleUi.setReturnButtonOnClickListener {
-                    windowManager.attachWindow(KeyboardWindow)
+                    if (!window.onReturnClick()) {
+                        windowManager.attachWindow(KeyboardWindow)
+                    }
                 }
                 barStateMachine.push(ExtendedWindowAttached)
             }
@@ -474,6 +579,8 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     }
 
     override fun onWindowDetached(window: InputWindow) {
+        toolbarPopupMenu?.dismiss()
+        toolbarPopupMenu = null
         barStateMachine.push(WindowDetached)
     }
 

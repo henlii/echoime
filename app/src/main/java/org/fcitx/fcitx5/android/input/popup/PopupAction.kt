@@ -21,6 +21,7 @@ sealed class PopupAction {
     data class PreviewUpdateAction(
         override val viewId: Int,
         val content: String,
+        val transform: Boolean = true,
     ) : PopupAction()
 
     data class DismissAction(

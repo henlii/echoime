@@ -18,6 +18,7 @@ import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.data.DataManager
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
+import org.fcitx.fcitx5.android.echoime.rime.RimeBootstrap
 import org.fcitx.fcitx5.android.utils.ImmutableGraph
 import org.fcitx.fcitx5.android.utils.Locales
 import org.fcitx.fcitx5.android.utils.appContext
@@ -427,7 +428,7 @@ class Fcitx(private val context: Context) : FcitxAPI, FcitxLifecycleOwner {
             val dataDir = DataManager.dataDir.absolutePath
             val plugins = DataManager.getLoadedPlugins()
             val nativeLibDir = StringBuilder(context.applicationInfo.nativeLibraryDir)
-            val extDomains = arrayListOf<String>()
+            val extDomains = arrayListOf("fcitx5-rime")
             plugins.forEach {
                 if (it.nativeLibraryDir.isNotBlank()) {
                     nativeLibDir.append(':')
@@ -446,17 +447,29 @@ class Fcitx(private val context: Context) : FcitxAPI, FcitxLifecycleOwner {
                extDomains=${extDomains.joinToString()}
             """.trimIndent()
             )
+            val wasFirstRun = firstRun
             with(FcitxApplication.getInstance().directBootAwareContext) {
+                val extDataDir = getExternalFilesDir(null) ?: filesDir
+                val echoPrefs = AppPrefs.getInstance().echoSync
+                val preferredId = echoPrefs.rimeDeviceId.getValue().ifBlank { null }
+                RimeBootstrap.ensureInitialized(extDataDir, context.assets, preferredId)
+                if (!FcitxApplication.getInstance().isDirectBootMode) {
+                    RimeBootstrap.readInstallationId(extDataDir)?.let { resolvedId ->
+                        if (echoPrefs.rimeDeviceId.getValue().isBlank()) {
+                            echoPrefs.rimeDeviceId.setValue(resolvedId)
+                        }
+                    }
+                }
                 startupFcitx(
                     locale,
                     dataDir,
                     nativeLibDir.toString(),
-                    (getExternalFilesDir(null) ?: filesDir).absolutePath,
+                    extDataDir.absolutePath,
                     (externalCacheDir ?: cacheDir).absolutePath,
                     extDomains.toTypedArray()
                 )
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !wasFirstRun) {
                 lifecycle.launchWhenReady {
                     SubtypeManager.syncWith(enabledIme())
                 }
@@ -505,7 +518,31 @@ class Fcitx(private val context: Context) : FcitxAPI, FcitxLifecycleOwner {
             // this method runs in same thread with `startupFcitx`
             // block it will also block fcitx
             onFirstRun()
+            lifecycle.launchWhenReady {
+                enableDefaultRimeInputMethod()
+            }
             unregisterFcitxEventHandler(::handleFirstRunReadyEvent)
+        }
+    }
+
+    private suspend fun enableDefaultRimeInputMethod() {
+        runCatching {
+            val available = availableIme().map { it.uniqueName }.toSet()
+            if ("rime" !in available) {
+                Timber.w("Embedded rime input method is not available on first run")
+                return
+            }
+            val enabled = enabledIme().map { it.uniqueName }
+            if ("rime" !in enabled) {
+                setEnabledIme(arrayOf("rime", "keyboard-us"))
+            }
+            activateIme("rime")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                SubtypeManager.syncWith(enabledIme())
+            }
+            Timber.i("Enabled and activated embedded Rime input method on first run")
+        }.onFailure {
+            Timber.w(it, "Failed to enable default Rime input method on first run")
         }
     }
 

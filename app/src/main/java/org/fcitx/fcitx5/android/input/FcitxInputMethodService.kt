@@ -7,11 +7,14 @@ package org.fcitx.fcitx5.android.input
 
 import android.annotation.SuppressLint
 import android.app.Dialog
+import android.content.ClipDescription
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -38,6 +41,9 @@ import androidx.autofill.inline.common.ImageViewStyle
 import androidx.autofill.inline.common.TextViewStyle
 import androidx.autofill.inline.common.ViewStyle
 import androidx.autofill.inline.v1.InlineSuggestionUi
+import androidx.core.view.inputmethod.EditorInfoCompat
+import androidx.core.view.inputmethod.InputConnectionCompat
+import androidx.core.view.inputmethod.InputContentInfoCompat
 import androidx.core.view.updateLayoutParams
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CoroutineStart
@@ -45,6 +51,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.launch
+import org.fcitx.fcitx5.android.BuildConfig
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.CapabilityFlags
 import org.fcitx.fcitx5.android.core.FcitxAPI
@@ -58,6 +65,7 @@ import org.fcitx.fcitx5.android.core.SubtypeManager
 import org.fcitx.fcitx5.android.daemon.FcitxConnection
 import org.fcitx.fcitx5.android.daemon.FcitxDaemon
 import org.fcitx.fcitx5.android.data.InputFeedbacks
+import org.fcitx.fcitx5.android.echoime.sync.SyncClipboardCoordinator
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceProvider
@@ -313,10 +321,11 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             is FcitxEvent.IMChangeEvent -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     val im = event.data.uniqueName
-                    val subtype = SubtypeManager.subtypeOf(im) ?: return
-                    skipNextSubtypeChange = im
-                    // [^1]: notify system that input method subtype has changed
-                    switchInputMethod(InputMethodUtil.componentName, subtype)
+                    SubtypeManager.subtypeOf(im)?.let { subtype ->
+                        skipNextSubtypeChange = im
+                        // [^1]: notify system that input method subtype has changed
+                        switchInputMethod(InputMethodUtil.componentName, subtype)
+                    }
                 }
                 if (inputDeviceMgr.evaluateOnInputMethodActivate()) {
                     showStatusIcon(StatusIconMapping.fromEntry(event.data))
@@ -453,6 +462,90 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         }
     }
 
+    fun setVoiceComposingPreview(text: String) {
+        val ic = currentInputConnection ?: return
+        val start = if (composing.isEmpty()) selection.latest.start else composing.start
+        composing.update(start, start + text.length)
+        selection.predict(start + text.length)
+        ic.setComposingText(text, 1)
+    }
+
+    fun clearVoiceComposingPreview() {
+        val ic = currentInputConnection
+        if (composing.isNotEmpty()) {
+            val start = composing.start
+            resetComposingState()
+            selection.predict(start)
+            ic?.withBatchEdit {
+                setComposingText("", 1)
+                finishComposingText()
+            }
+        }
+    }
+
+    fun clearBeforeCursor() {
+        val ic = currentInputConnection ?: return
+        ic.withBatchEdit {
+            if (composing.isNotEmpty()) {
+                setComposingText("", 1)
+                finishComposingText()
+                resetComposingState()
+            }
+            val sel = selection.latest
+            if (sel.isNotEmpty()) {
+                setSelection(sel.end, sel.end)
+            }
+            var rounds = 0
+            while (rounds < 32) {
+                val before = getTextBeforeCursor(4096, 0)
+                if (before.isNullOrEmpty()) break
+                val deleted = deleteSurroundingText(before.length, 0)
+                if (!deleted) break
+                val afterCheck = getTextBeforeCursor(4096, 0)
+                if (afterCheck != null && afterCheck.length >= before.length && afterCheck == before) {
+                    break
+                }
+                rounds++
+            }
+        }
+        selection.predict(0)
+    }
+
+    fun commitMediaContent(uri: Uri, mimeType: String, description: String): Boolean {
+        val ic = currentInputConnection ?: return false
+        val editorInfo = currentInputEditorInfo ?: return false
+        val supportedMimeTypes = EditorInfoCompat.getContentMimeTypes(editorInfo)
+        val accepted = supportedMimeTypes.any { ClipDescription.compareMimeTypes(mimeType, it) }
+        if (!accepted) return false
+        val contentInfo = InputContentInfoCompat(
+            uri,
+            ClipDescription(description, arrayOf(mimeType)),
+            null
+        )
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) {
+            val targetPackage = editorInfo.packageName
+            if (targetPackage.isNullOrBlank()) return false
+            runCatching {
+                grantUriPermission(targetPackage, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }.onFailure {
+                Timber.w(it, "grantUriPermission failed for $targetPackage")
+                return false
+            }
+        }
+        return runCatching {
+            InputConnectionCompat.commitContent(
+                ic,
+                editorInfo,
+                contentInfo,
+                InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
+                null
+            )
+        }.getOrElse {
+            Timber.w(it, "commitMediaContent failed for $mimeType")
+            false
+        }
+    }
+
     private fun sendDownKeyEvent(eventTime: Long, keyEventCode: Int, metaState: Int = 0) {
         currentInputConnection?.sendKeyEvent(
             KeyEvent(
@@ -565,6 +658,12 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         highlightColor =
             styledColorOrDefault(android.R.attr.colorAccent, DefaultHighlightColor).alpha(0.4f)
         InputFeedbacks.syncSystemPrefs()
+        SyncClipboardCoordinator.onImeWindowShown()
+    }
+
+    override fun onWindowHidden() {
+        super.onWindowHidden()
+        SyncClipboardCoordinator.onImeWindowHidden()
     }
 
     override fun onCreateInputView(): View? {
@@ -690,7 +789,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             //    app to a subtype of ours via system input method picker (on 34+)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val subtype = inputMethodManager.currentInputMethodSubtype ?: return
-                val im = SubtypeManager.inputMethodOf(subtype)
+                val im = SubtypeManager.inputMethodOfOrNull(subtype) ?: return
                 postFcitxJob {
                     activateIme(im)
                 }
@@ -710,7 +809,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     override fun onCurrentInputMethodSubtypeChanged(newSubtype: InputMethodSubtype) {
         super.onCurrentInputMethodSubtypeChanged(newSubtype)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val im = SubtypeManager.inputMethodOf(newSubtype)
+            val im = SubtypeManager.inputMethodOfOrNull(newSubtype) ?: return
             Timber.d("onCurrentInputMethodSubtypeChanged: im=$im")
             // don't change input method if this "subtype change" was our notify to system
             // see [^1]
@@ -1118,6 +1217,6 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     @Suppress("ConstPropertyName")
     companion object {
         const val DefaultHighlightColor = 0x008577  // material_deep_teal_500
-        const val DeleteSurroundingFlag = "org.fcitx.fcitx5.android.DELETE_SURROUNDING"
+        const val DeleteSurroundingFlag = "${BuildConfig.APPLICATION_ID}.DELETE_SURROUNDING"
     }
 }

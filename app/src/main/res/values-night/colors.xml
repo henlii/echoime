@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- EchoIME 深色界面色彩体系 -->
+    <color name="echo_brand">#18C96E</color>
+    <color name="echo_brand_pressed">#14B562</color>
+    <color name="echo_brand_soft">#133122</color>
+    <color name="echo_brand_on_soft">#7BE8AD</color>
+    <color name="echo_canvas">#121316</color>
+    <color name="echo_surface">#1C1E23</color>
+    <color name="echo_surface_subtle">#23262D</color>
+    <color name="echo_border">#2B2E36</color>
+    <color name="echo_divider">#282B33</color>
+    <color name="echo_text_primary">#F1F3F5</color>
+    <color name="echo_text_secondary">#9AA0A6</color>
+    <color name="echo_icon_tint">#C7CBD1</color>
+    <color name="echo_illus_bg">#16261E</color>
+    <color name="echo_illus_card">#22262E</color>
+    <color name="echo_illus_stroke">#2E4D3C</color>
+    <color name="echo_illus_muted">#7C8492</color>
+    <color name="echo_illus_accent_blue">#60A5FA</color>
+    <color name="echo_illus_accent_amber">#FBBF24</color>
+</resources>

@@ -1,0 +1,40 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="140dp"
+    android:viewportWidth="320"
+    android:viewportHeight="140">
+    <path
+        android:fillColor="@color/echo_illus_bg"
+        android:pathData="M14,0 H306 A14,14 0 0 1 320,14 V126 A14,14 0 0 1 306,140 H14 A14,14 0 0 1 0,126 V14 A14,14 0 0 1 14,0 Z" />
+
+    <!-- 左：表情与符号卡片 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_illus_stroke"
+        android:strokeWidth="1.5"
+        android:pathData="M28,22 H144 A10,10 0 0 1 154,32 V108 A10,10 0 0 1 144,118 H28 A10,10 0 0 1 18,108 V32 A10,10 0 0 1 28,22 Z" />
+    <!-- 笑脸圆 -->
+    <path android:fillColor="@color/echo_brand_soft" android:strokeColor="@color/echo_brand" android:strokeWidth="2" android:pathData="M86,44 A22,22 0 1 0 86,88 A22,22 0 1 0 86,44 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M78,59 A2.5,2.5 0 1 0 78,64 A2.5,2.5 0 1 0 78,59 M94,59 A2.5,2.5 0 1 0 94,64 A2.5,2.5 0 1 0 94,59" />
+    <path android:strokeColor="@color/echo_brand" android:strokeWidth="2.2" android:strokeLineCap="round" android:pathData="M77,72 Q86,80 95,72" />
+    <path android:fillColor="@color/echo_border" android:pathData="M42,98 H130 A3,3 0 0 1 130,104 H42 A3,3 0 0 1 42,98 Z" />
+
+    <!-- 右：高级滑块与开关卡片 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_illus_stroke"
+        android:strokeWidth="1.5"
+        android:pathData="M176,22 H292 A10,10 0 0 1 302,32 V108 A10,10 0 0 1 292,118 H176 A10,10 0 0 1 166,108 V32 A10,10 0 0 1 176,22 Z" />
+    <!-- 开关 1（开启） -->
+    <path android:fillColor="@color/echo_border" android:pathData="M184,42 H240 V48 H184 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M258,38 H280 A7,7 0 0 1 280,52 H258 A7,7 0 0 1 258,38 Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M279,40 A5,5 0 1 0 279,50 A5,5 0 1 0 279,40" />
+    <!-- 开关 2（滑块） -->
+    <path android:fillColor="@color/echo_border" android:pathData="M184,68 H286 A3,3 0 0 1 286,74 H184 A3,3 0 0 1 184,68 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M184,68 H244 A3,3 0 0 1 244,74 H184 A3,3 0 0 1 184,68 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M244,64 A7,7 0 1 0 244,78 A7,7 0 1 0 244,64" />
+    <!-- 开关 3 -->
+    <path android:fillColor="@color/echo_border" android:pathData="M184,94 H232 V100 H184 Z" />
+    <path android:fillColor="@color/echo_illus_accent_blue" android:pathData="M258,90 H280 A7,7 0 0 1 280,104 H258 A7,7 0 0 1 258,90 Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M279,92 A5,5 0 1 0 279,102 A5,5 0 1 0 279,92" />
+</vector>

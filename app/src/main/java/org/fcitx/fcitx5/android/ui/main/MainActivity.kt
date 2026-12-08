@@ -93,11 +93,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun processIntent(intent: Intent?) {
-        val action = intent?.action ?: return
-        when (action) {
-            Intent.ACTION_MAIN -> if (SetupActivity.shouldShowUp()) {
+        val action = intent?.action
+        if (action == null || action == Intent.ACTION_MAIN) {
+            if (SetupActivity.shouldShowUp()) {
                 startActivity<SetupActivity>()
             }
+            return
+        }
+        when (action) {
             Intent.ACTION_VIEW -> intent.data?.let {
                 AlertDialog.Builder(this)
                     .setTitle(R.string.pinyin_dict)

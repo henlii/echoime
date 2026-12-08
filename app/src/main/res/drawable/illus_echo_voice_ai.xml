@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="280dp"
+    android:height="120dp"
+    android:viewportWidth="280"
+    android:viewportHeight="120">
+    <!-- 左侧按住空格录音卡片 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_illus_stroke"
+        android:strokeWidth="1.5"
+        android:pathData="M18,22 H108 A12,12 0 0 1 120,34 V86 A12,12 0 0 1 108,98 H18 A12,12 0 0 1 6,86 V34 A12,12 0 0 1 18,22 Z" />
+    <!-- 麦克风圆徽章 -->
+    <path
+        android:fillColor="@color/echo_brand"
+        android:pathData="M63,40 A16,16 0 1 0 63,72 A16,16 0 1 0 63,40 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M63,46 A4,4 0 0 0 59,50 V57 A4,4 0 0 0 67,57 V50 A4,4 0 0 0 63,46 Z M56,57 H58 A5,5 0 0 0 68,57 H70 A7,7 0 0 1 64,63.9 V66 H62 V63.9 A7,7 0 0 1 56,57 Z" />
+    <!-- 底部空格键示意 -->
+    <path
+        android:fillColor="@color/echo_brand_soft"
+        android:pathData="M24,80 H102 A4,4 0 0 1 106,84 V88 A4,4 0 0 1 102,92 H24 A4,4 0 0 1 20,88 V84 A4,4 0 0 1 24,80 Z" />
+    <!-- 中间流转箭头 -->
+    <path
+        android:strokeColor="@color/echo_brand"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M128,60 H156 M150,53 L157,60 L150,67" />
+    <!-- 右侧转写与润色卡片 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_illus_stroke"
+        android:strokeWidth="1.5"
+        android:pathData="M174,22 H262 A12,12 0 0 1 274,34 V86 A12,12 0 0 1 262,98 H174 A12,12 0 0 1 162,86 V34 A12,12 0 0 1 174,22 Z" />
+    <path
+        android:fillColor="@color/echo_brand"
+        android:pathData="M178,40 H232 A3,3 0 0 1 232,46 H178 A3,3 0 0 1 178,40 Z" />
+    <path
+        android:fillColor="@color/echo_illus_muted"
+        android:pathData="M178,56 H256 A3,3 0 0 1 256,62 H178 A3,3 0 0 1 178,56 Z" />
+    <path
+        android:fillColor="@color/echo_illus_accent_blue"
+        android:pathData="M178,72 H222 A3,3 0 0 1 222,78 H178 A3,3 0 0 1 178,72 Z" />
+</vector>

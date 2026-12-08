@@ -6,9 +6,11 @@ package org.fcitx.fcitx5.android.input.wm
 
 import android.view.Gravity
 import android.view.View
+import androidx.annotation.DrawableRes
 import androidx.transition.Fade
 import androidx.transition.Slide
 import androidx.transition.Transition
+import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.input.dependency.context
 import org.mechdancer.dependency.Dependent
 import org.mechdancer.dependency.IUniqueComponent
@@ -69,6 +71,11 @@ sealed class InputWindow : Dependent {
         open val showTitle: Boolean = true
 
         open val title: String = ""
+
+        @get:DrawableRes
+        open val returnButtonIcon: Int = R.drawable.ic_baseline_arrow_back_24
+
+        open fun onReturnClick(): Boolean = false
 
         open fun onCreateBarExtension(): View? {
             return null

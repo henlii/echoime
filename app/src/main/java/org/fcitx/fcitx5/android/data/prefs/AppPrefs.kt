@@ -36,6 +36,10 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val pid = int("pid", 0)
         val editorInfoInspector = bool("editor_info_inspector", false)
         val needNotifications = bool("need_notifications", true)
+        val toolbarPinnedIds = string(
+            "echo_toolbar_pinned_ids",
+            "emoji,clipboard,text_editing,undo,theme"
+        )
     }
 
     inner class Advanced : ManagedPreferenceCategory(R.string.advanced, sharedPreferences) {
@@ -137,7 +141,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val focusChangeResetKeyboard =
             switch(R.string.reset_keyboard_on_focus_change, "reset_keyboard_on_focus_change", true)
         val expandToolbarByDefault =
-            switch(R.string.expand_toolbar_by_default, "expand_toolbar_by_default", false)
+            switch(R.string.expand_toolbar_by_default, "expand_toolbar_by_default", true)
         val inlineSuggestions = switch(R.string.inline_suggestions, "inline_suggestions", true)
         val toolbarNumRowOnPassword =
             switch(R.string.toolbar_num_row_on_password, "toolbar_num_row_on_password", true)
@@ -145,7 +149,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val keepLettersUppercase = switch(
             R.string.keep_keyboard_letters_uppercase,
             "keep_keyboard_letters_uppercase",
-            false
+            true
         )
 
         val showVoiceInputButton =
@@ -155,11 +159,11 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         ) { showVoiceInputButton.getValue() }
 
         val expandKeypressArea =
-            switch(R.string.expand_keypress_area, "expand_keypress_area", false)
+            switch(R.string.expand_keypress_area, "expand_keypress_area", true)
         val swipeSymbolDirection = enumList(
             R.string.swipe_symbol_behavior,
             "swipe_symbol_behavior",
-            SwipeSymbolDirection.Down
+            SwipeSymbolDirection.Up
         )
         val longPressDelay = int(
             R.string.keyboard_long_press_delay,
@@ -173,10 +177,12 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val spaceKeyLongPressBehavior = enumList(
             R.string.space_long_press_behavior,
             "space_long_press_behavior",
-            SpaceLongPressBehavior.None
+            SpaceLongPressBehavior.VoiceInput
         )
         val spaceSwipeMoveCursor =
             switch(R.string.space_swipe_move_cursor, "space_swipe_move_cursor", true)
+        val keyboardSwipeMoveCursor =
+            switch(R.string.keyboard_swipe_move_cursor, "keyboard_swipe_move_cursor", true)
         val showLangSwitchKey =
             switch(R.string.show_lang_switch_key, "show_lang_switch_key", true)
         val langSwitchKeyBehavior = enumList(
@@ -193,10 +199,10 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
                 R.string.keyboard_height,
                 R.string.portrait,
                 "keyboard_height_percent",
-                30,
+                28,
                 R.string.landscape,
                 "keyboard_height_percent_landscape",
-                49,
+                45,
                 10,
                 90,
                 "%"
@@ -371,6 +377,55 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         )
     }
 
+    inner class EchoSync : ManagedPreferenceInternal(sharedPreferences) {
+        val scEnabled = bool("echo_sc_enabled", false)
+        val scPrimaryUrl = string("echo_sc_primary_url", "")
+        val scBackupUrl = string("echo_sc_backup_url", "")
+        val scUsername = string("echo_sc_username", "")
+        val scPassword = string("echo_sc_password", "")
+        val scAutoPush = bool("echo_sc_auto_push", true)
+        val scPollIntervalSec = int("echo_sc_poll_interval_sec", 5)
+        val scDownloadFiles = bool("echo_sc_download_files", true)
+        val scLastStatus = string("echo_sc_last_status", "")
+
+        val rimeSyncEnabled = bool("echo_rime_sync_enabled", false)
+        val rimePrimaryUrl = string("echo_rime_primary_url", "")
+        val rimeBackupUrl = string("echo_rime_backup_url", "")
+        val rimeUsername = string("echo_rime_username", "")
+        val rimePassword = string("echo_rime_password", "")
+        val rimeDeviceId = string("echo_rime_device_id", "")
+        val transferNodeName = string("echo_transfer_node_name", "")
+        val rimeSyncIntervalMin = int("echo_rime_sync_interval_min", 60)
+        val rimeLastSyncTime = string("echo_rime_last_sync_time", "")
+        val rimeLastSyncStatus = string("echo_rime_last_sync_status", "")
+    }
+
+    inner class EchoVoice : ManagedPreferenceInternal(sharedPreferences) {
+        val useBuiltInVoice = bool("echo_voice_builtin_enabled", true)
+        val livePreviewEnabled = bool("echo_voice_live_preview", false)
+
+        val asrPrimaryUrl = string("echo_asr_primary_url", "")
+        val asrBackupUrl = string("echo_asr_backup_url", "")
+        val asrApiKey = string("echo_asr_api_key", "")
+        val asrModel = string("echo_asr_model", "whisper-1")
+        val asrLanguage = string("echo_asr_language", "zh")
+        val asrPrompt = string("echo_asr_prompt", "")
+        val asrTimeoutSec = int("echo_asr_timeout_sec", 25)
+        val asrLastStatus = string("echo_asr_last_status", "")
+
+        val llmPostProcessEnabled = bool("echo_llm_post_enabled", false)
+        val llmPrimaryUrl = string("echo_llm_primary_url", "")
+        val llmBackupUrl = string("echo_llm_backup_url", "")
+        val llmApiKey = string("echo_llm_api_key", "")
+        val llmModel = string("echo_llm_model", "")
+        val llmSystemPrompt = string(
+            "echo_llm_system_prompt",
+            "你是语音输入润色助手。将用户的口语语音转写整理为通顺书面语：去除嗯、啊、那个等口癖与重复卡顿，补全恰当标点，严格保持原意，只输出最终文本，不要解释。"
+        )
+        val llmTimeoutSec = int("echo_llm_timeout_sec", 20)
+        val llmLastStatus = string("echo_llm_last_status", "")
+    }
+
     private val providers = mutableListOf<ManagedPreferenceProvider>()
 
     fun <T : ManagedPreferenceProvider> registerProvider(
@@ -389,6 +444,8 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
     val keyboard = Keyboard().register()
     val candidates = Candidates().register()
     val clipboard = Clipboard().register()
+    val echoSync = EchoSync().register()
+    val echoVoice = EchoVoice().register()
     val symbols = Symbols().register()
     val advanced = Advanced().register()
 

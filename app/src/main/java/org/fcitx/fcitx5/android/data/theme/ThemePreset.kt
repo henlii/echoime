@@ -6,6 +6,58 @@ package org.fcitx.fcitx5.android.data.theme
 
 object ThemePreset {
 
+    val EchoLight = Theme.Builtin(
+        name = "EchoLight",
+        isDark = false,
+        backgroundColor = 0xffe6e9ee,
+        barColor = 0xffeef0f4,
+        keyboardColor = 0xffe6e9ee,
+        keyBackgroundColor = 0xffffffff,
+        keyTextColor = 0xff18191c,
+        candidateTextColor = 0xff18191c,
+        candidateLabelColor = 0xff576b95,
+        candidateCommentColor = 0xff9fa5af,
+        altKeyBackgroundColor = 0xffcfd4dc,
+        altKeyTextColor = 0xff1f2329,
+        accentKeyBackgroundColor = 0xff07c160,
+        accentKeyTextColor = 0xffffffff,
+        keyPressHighlightColor = 0x16000000,
+        keyShadowColor = 0xffb8bec8,
+        popupBackgroundColor = 0xffffffff,
+        popupTextColor = 0xff18191c,
+        spaceBarColor = 0xffffffff,
+        dividerColor = 0x18000000,
+        clipboardEntryColor = 0xffffffff,
+        genericActiveBackgroundColor = 0xff07c160,
+        genericActiveForegroundColor = 0xffffffff
+    )
+
+    val EchoDark = Theme.Builtin(
+        name = "EchoDark",
+        isDark = true,
+        backgroundColor = 0xff191919,
+        barColor = 0xff202020,
+        keyboardColor = 0xff191919,
+        keyBackgroundColor = 0xff363636,
+        keyTextColor = 0xfff0f0f0,
+        candidateTextColor = 0xfff0f0f0,
+        candidateLabelColor = 0xff88c9a1,
+        candidateCommentColor = 0xff8d939e,
+        altKeyBackgroundColor = 0xff2b2d31,
+        altKeyTextColor = 0xffe0e2e6,
+        accentKeyBackgroundColor = 0xff07c160,
+        accentKeyTextColor = 0xffffffff,
+        keyPressHighlightColor = 0x28ffffff,
+        keyShadowColor = 0xff101010,
+        popupBackgroundColor = 0xff424242,
+        popupTextColor = 0xfff0f0f0,
+        spaceBarColor = 0xff363636,
+        dividerColor = 0x1fffffff,
+        clipboardEntryColor = 0xff363636,
+        genericActiveBackgroundColor = 0xff07c160,
+        genericActiveForegroundColor = 0xffffffff
+    )
+
     val MaterialLight = Theme.Builtin(
         name = "MaterialLight",
         isDark = false,

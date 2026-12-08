@@ -1,0 +1,52 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="140dp"
+    android:viewportWidth="320"
+    android:viewportHeight="140">
+    <path
+        android:fillColor="@color/echo_illus_bg"
+        android:pathData="M14,0 H306 A14,14 0 0 1 320,14 V126 A14,14 0 0 1 306,140 H14 A14,14 0 0 1 0,126 V14 A14,14 0 0 1 14,0 Z" />
+
+    <!-- 左侧手机 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_illus_stroke"
+        android:strokeWidth="1.8"
+        android:pathData="M30,28 H76 A8,8 0 0 1 84,36 V106 A8,8 0 0 1 76,114 H30 A8,8 0 0 1 22,106 V36 A8,8 0 0 1 30,28 Z" />
+    <path android:fillColor="@color/echo_brand_soft" android:pathData="M31,42 H75 V90 H31 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M43,99 H63 A3,3 0 0 1 63,105 H43 A3,3 0 0 1 43,99 Z" />
+
+    <!-- 中间同步云 + 10MB 盾牌 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_brand"
+        android:strokeWidth="1.8"
+        android:pathData="M132,36 H188 A12,12 0 0 1 200,48 V92 A12,12 0 0 1 188,104 H132 A12,12 0 0 1 120,92 V48 A12,12 0 0 1 132,36 Z" />
+    <!-- 剪贴板夹子与勾 -->
+    <path android:fillColor="@color/echo_brand_soft" android:pathData="M148,46 H172 A4,4 0 0 1 176,50 V54 A4,4 0 0 1 172,58 H148 A4,4 0 0 1 144,54 V50 A4,4 0 0 1 148,46 Z" />
+    <path
+        android:strokeColor="@color/echo_brand"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M148,77 L157,86 L174,67" />
+
+    <!-- 双向连接箭头 -->
+    <path android:fillColor="@color/echo_brand" android:pathData="M90,62 H108 V57 L116,64 L108,71 V66 H90 Z" />
+    <path android:fillColor="@color/echo_illus_accent_blue" android:pathData="M116,78 H98 V73 L90,80 L98,87 V82 H116 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M204,62 H222 V57 L230,64 L222,71 V66 H204 Z" />
+    <path android:fillColor="@color/echo_illus_accent_blue" android:pathData="M230,78 H212 V73 L204,80 L212,87 V82 H230 Z" />
+
+    <!-- 右侧电脑 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_illus_stroke"
+        android:strokeWidth="1.8"
+        android:pathData="M242,36 H294 A6,6 0 0 1 300,42 V88 A6,6 0 0 1 294,94 H242 A6,6 0 0 1 236,88 V42 A6,6 0 0 1 242,36 Z" />
+    <path android:fillColor="@color/echo_brand_soft" android:pathData="M244,44 H292 V84 H244 Z" />
+    <path android:fillColor="@color/echo_illus_stroke" android:pathData="M230,98 H306 A4,4 0 0 1 302,106 H234 A4,4 0 0 1 230,98 Z" />
+
+    <!-- 底部安全标记点：左绿(≤10MB) / 右橙(密码拦截) -->
+    <path android:fillColor="@color/echo_brand" android:pathData="M140,118 A4,4 0 1 0 140,126 A4,4 0 1 0 140,118" />
+    <path android:fillColor="@color/echo_illus_accent_amber" android:pathData="M180,118 A4,4 0 1 0 180,126 A4,4 0 1 0 180,118" />
+</vector>

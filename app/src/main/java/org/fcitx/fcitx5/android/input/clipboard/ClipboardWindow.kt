@@ -10,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.PopupMenu
+import android.widget.Toast
 import androidx.annotation.Keep
 import androidx.core.text.bold
 import androidx.core.text.buildSpannedString
@@ -32,6 +33,8 @@ import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.echoime.sync.EchoFileTransferEngine
+import org.fcitx.fcitx5.android.echoime.sync.SyncClipboardCoordinator
 import org.fcitx.fcitx5.android.input.FcitxInputMethodService
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardStateMachine.BooleanKey.ClipboardDbEmpty
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardStateMachine.BooleanKey.ClipboardListeningEnabled
@@ -163,6 +166,9 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
             enableUi.enableButton.setOnClickListener {
                 clipboardEnabledPref.setValue(true)
             }
+            transferButton.setOnClickListener {
+                handleTransferButtonClick()
+            }
             deleteAllButton.setOnClickListener {
                 service.lifecycleScope.launch {
                     promptDeleteAll(ClipboardManager.haveUnpinned())
@@ -174,6 +180,53 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
     override fun onCreateView(): View = ui.root
 
     private var promptMenu: PopupMenu? = null
+
+    private fun handleTransferButtonClick() {
+        val latest = SyncClipboardCoordinator.getLatestAttachment()
+        if (latest != null && latest.isImage && latest.localFile.isFile) {
+            promptMenu?.dismiss()
+            promptMenu = PopupMenu(context, ui.transferButton).apply {
+                menu.add(context.getString(R.string.echo_send_latest_image_item, latest.fileName))
+                    .setOnMenuItemClickListener {
+                        if (!latest.localFile.isFile) {
+                            Toast.makeText(
+                                context,
+                                R.string.echo_transfer_sc_empty,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            AppUtil.launchMainToEchoTransfer(context)
+                            return@setOnMenuItemClickListener true
+                        }
+                        val committed = runCatching {
+                            val uri = EchoFileTransferEngine.getShareableUri(context, latest.localFile)
+                            service.commitMediaContent(uri, latest.mimeType, latest.fileName)
+                        }.getOrDefault(false)
+                        if (committed) {
+                            if (clipboardReturnAfterPaste) windowManager.attachWindow(KeyboardWindow)
+                        } else {
+                            Toast.makeText(
+                                context,
+                                R.string.echo_commit_image_unsupported,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            AppUtil.launchMainToEchoTransfer(context)
+                        }
+                        true
+                    }
+                menu.add(R.string.echo_open_transfer_page)
+                    .setOnMenuItemClickListener {
+                        AppUtil.launchMainToEchoTransfer(context)
+                        true
+                    }
+                setOnDismissListener {
+                    if (it === promptMenu) promptMenu = null
+                }
+                show()
+            }
+        } else {
+            AppUtil.launchMainToEchoTransfer(context)
+        }
+    }
 
     private fun promptDeleteAll(skipPinned: Boolean) {
         promptMenu?.dismiss()

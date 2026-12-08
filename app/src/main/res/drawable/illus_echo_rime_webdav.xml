@@ -1,0 +1,35 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="140dp"
+    android:viewportWidth="320"
+    android:viewportHeight="140">
+    <path
+        android:fillColor="@color/echo_illus_bg"
+        android:pathData="M14,0 H306 A14,14 0 0 1 320,14 V126 A14,14 0 0 1 306,140 H14 A14,14 0 0 1 0,126 V14 A14,14 0 0 1 14,0 Z" />
+
+    <!-- 中间 WebDAV 分目录容器 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_illus_stroke"
+        android:strokeWidth="1.6"
+        android:pathData="M98,16 H222 A10,10 0 0 1 232,26 V114 A10,10 0 0 1 222,124 H98 A10,10 0 0 1 88,114 V26 A10,10 0 0 1 98,16 Z" />
+    <!-- 设备 A 独立目录（手机） -->
+    <path android:fillColor="@color/echo_brand_soft" android:strokeColor="@color/echo_brand" android:strokeWidth="1.2" android:pathData="M104,28 H216 A6,6 0 0 1 222,34 V54 A6,6 0 0 1 216,60 H104 A6,6 0 0 1 98,54 V34 A6,6 0 0 1 104,28 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M110,38 H138 A4,4 0 0 1 142,42 V46 A4,4 0 0 1 138,50 H110 A4,4 0 0 1 106,46 V42 A4,4 0 0 1 110,38 Z" />
+    <path android:fillColor="@color/echo_illus_stroke" android:pathData="M150,41 H208 V47 H150 Z" />
+
+    <!-- 设备 B 独立目录（电脑） -->
+    <path android:fillColor="@color/echo_surface_subtle" android:strokeColor="@color/echo_illus_accent_blue" android:strokeWidth="1.2" android:pathData="M104,70 H216 A6,6 0 0 1 222,76 V96 A6,6 0 0 1 216,102 H104 A6,6 0 0 1 98,96 V76 A6,6 0 0 1 104,70 Z" />
+    <path android:fillColor="@color/echo_illus_accent_blue" android:pathData="M110,80 H138 A4,4 0 0 1 142,84 V88 A4,4 0 0 1 138,92 H110 A4,4 0 0 1 106,88 V84 A4,4 0 0 1 110,80 Z" />
+    <path android:fillColor="@color/echo_border" android:pathData="M150,83 H208 V89 H150 Z" />
+
+    <!-- 左侧手机词典上传/合并箭头 -->
+    <path android:fillColor="@color/echo_illus_card" android:strokeColor="@color/echo_brand" android:strokeWidth="1.6" android:pathData="M24,34 H56 A6,6 0 0 1 62,40 V98 A6,6 0 0 1 56,104 H24 A6,6 0 0 1 18,98 V40 A6,6 0 0 1 24,34 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M67,43 H79 V39 L86,45 L79,51 V47 H67 Z" />
+    <path android:fillColor="@color/echo_illus_accent_blue" android:pathData="M86,84 H74 V80 L67,86 L74,92 V88 H86 Z" />
+
+    <!-- 右侧电脑词典上传/合并箭头 -->
+    <path android:fillColor="@color/echo_illus_card" android:strokeColor="@color/echo_illus_accent_blue" android:strokeWidth="1.6" android:pathData="M262,42 H296 A6,6 0 0 1 302,48 V92 A6,6 0 0 1 296,98 H262 A6,6 0 0 1 256,92 V48 A6,6 0 0 1 262,42 Z" />
+    <path android:fillColor="@color/echo_illus_accent_blue" android:pathData="M251,84 H239 V80 L232,86 L239,92 V88 H251 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M232,43 H244 V39 L251,45 L244,51 V47 H232 Z" />
+</vector>

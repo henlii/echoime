@@ -42,6 +42,12 @@ object AppUtil {
     fun launchMainToThemeList(context: Context) =
         launchMainToDest(context, SettingsRoute.Theme)
 
+    fun launchMainToEchoTransfer(context: Context) =
+        launchMainToDest(context, SettingsRoute.EchoTransfer)
+
+    fun launchMainToEchoSync(context: Context) =
+        launchMainToDest(context, SettingsRoute.EchoSync)
+
     fun launchMainToInputMethodConfig(context: Context, uniqueName: String, displayName: String) =
         launchMainToDest(context, SettingsRoute.InputMethodConfig(displayName, uniqueName))
 

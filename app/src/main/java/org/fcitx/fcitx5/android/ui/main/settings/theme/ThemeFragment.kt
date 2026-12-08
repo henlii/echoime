@@ -7,11 +7,19 @@ package org.fcitx.fcitx5.android.ui.main.settings.theme
 import android.os.Build
 import android.os.Bundle
 import android.view.LayoutInflater
+import android.view.Menu
+import android.view.MenuInflater
+import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import androidx.annotation.Keep
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.DrawableCompat
+import androidx.core.view.MenuItemCompat
+import androidx.core.view.MenuProvider
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.viewpager2.adapter.FragmentStateAdapter
 import androidx.viewpager2.widget.ViewPager2
@@ -20,6 +28,8 @@ import com.google.android.material.tabs.TabLayoutMediator
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.echoime.ui.EchoHelpCatalog
+import org.fcitx.fcitx5.android.echoime.ui.EchoHelpDialog
 import splitties.dimensions.dp
 import splitties.resources.styledColor
 import splitties.views.backgroundColor
@@ -112,6 +122,41 @@ class ThemeFragment : Fragment() {
                 bottomOfParent()
             })
         }
+    }
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        requireActivity().addMenuProvider(
+            object : MenuProvider {
+                override fun onCreateMenu(menu: Menu, menuInflater: MenuInflater) {
+                    val item = menu.add(R.string.echo_section_help_desc)
+                    val icon = ContextCompat.getDrawable(
+                        requireContext(),
+                        R.drawable.ic_echo_help_exclamation_24
+                    )?.mutate()
+                    if (icon != null) {
+                        DrawableCompat.setTint(
+                            icon,
+                            ContextCompat.getColor(requireContext(), R.color.echo_brand)
+                        )
+                        item.icon = icon
+                    }
+                    item.setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    MenuItemCompat.setContentDescription(
+                        item,
+                        getString(R.string.echo_section_help_desc)
+                    )
+                    item.setOnMenuItemClickListener {
+                        EchoHelpDialog.show(requireContext(), EchoHelpCatalog.THEME)
+                        true
+                    }
+                }
+
+                override fun onMenuItemSelected(menuItem: MenuItem): Boolean = false
+            },
+            viewLifecycleOwner,
+            Lifecycle.State.STARTED
+        )
     }
 
     override fun onStop() {

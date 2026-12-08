@@ -8,9 +8,11 @@ package org.fcitx.fcitx5.android.input.keyboard
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
+import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.FcitxAPI
 import org.fcitx.fcitx5.android.daemon.launchOnReady
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
+import org.fcitx.fcitx5.android.echoime.voice.EchoVoiceController
 import org.fcitx.fcitx5.android.input.broadcast.PreeditEmptyStateComponent
 import org.fcitx.fcitx5.android.input.candidates.horizontal.HorizontalCandidateComponent
 import org.fcitx.fcitx5.android.input.dependency.context
@@ -21,6 +23,7 @@ import org.fcitx.fcitx5.android.input.dialog.InputMethodPickerDialog
 import org.fcitx.fcitx5.android.input.keyboard.CommonKeyActionListener.BackspaceSwipeState.Reset
 import org.fcitx.fcitx5.android.input.keyboard.CommonKeyActionListener.BackspaceSwipeState.Selection
 import org.fcitx.fcitx5.android.input.keyboard.CommonKeyActionListener.BackspaceSwipeState.Stopped
+import org.fcitx.fcitx5.android.input.keyboard.KeyAction.ClearBeforeCursorAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.CommitAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.DeleteSelectionAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.FcitxKeyAction
@@ -32,9 +35,14 @@ import org.fcitx.fcitx5.android.input.keyboard.KeyAction.ShowInputMethodPickerAc
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.SpaceLongPressAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.SymAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.UnicodeAction
+import org.fcitx.fcitx5.android.input.keyboard.KeyAction.VoiceHoldEndAction
+import org.fcitx.fcitx5.android.input.keyboard.KeyAction.VoiceHoldMoveAction
+import org.fcitx.fcitx5.android.input.keyboard.KeyAction.VoiceHoldStartAction
 import org.fcitx.fcitx5.android.input.picker.PickerWindow
 import org.fcitx.fcitx5.android.input.wm.InputWindowManager
+import org.fcitx.fcitx5.android.utils.InputMethodUtil
 import org.fcitx.fcitx5.android.utils.switchToNextIME
+import org.fcitx.fcitx5.android.utils.toast
 import org.mechdancer.dependency.Dependent
 import org.mechdancer.dependency.UniqueComponent
 import org.mechdancer.dependency.manager.ManagedHandler
@@ -54,6 +62,7 @@ class CommonKeyActionListener :
     private val preeditState: PreeditEmptyStateComponent by manager.must()
     private val horizontalCandidate: HorizontalCandidateComponent by manager.must()
     private val windowManager: InputWindowManager by manager.must()
+    private val echoVoice: EchoVoiceController by manager.must()
 
     private var lastPickerType by AppPrefs.getInstance().internal.lastPickerType
 
@@ -161,6 +170,15 @@ class CommonKeyActionListener :
                     }
                     backspaceSwipeState = Stopped
                 }
+                is ClearBeforeCursorAction -> {
+                    backspaceSwipeState = Stopped
+                    service.postFcitxJob {
+                        reset()
+                        service.lifecycleScope.launch {
+                            service.clearBeforeCursor()
+                        }
+                    }
+                }
                 is PickerSwitchAction -> {
                     // update lastSymbolType only when specified explicitly
                     val key = action.key?.also { k -> lastPickerType = k.name }
@@ -180,8 +198,19 @@ class CommonKeyActionListener :
                             toggleIme()
                         }
                         SpaceLongPressBehavior.ShowPicker -> showInputMethodPicker()
+                        SpaceLongPressBehavior.VoiceInput -> {
+                            val voice = InputMethodUtil.findVoiceSubtype(kbdPrefs.preferredVoiceInput.getValue())
+                            if (voice != null) {
+                                InputMethodUtil.switchInputMethod(service, voice.first, voice.second)
+                            } else {
+                                service.applicationContext.toast(R.string.voice_input_not_available)
+                            }
+                        }
                     }
                 }
+                is VoiceHoldStartAction -> echoVoice.onVoiceHoldStart()
+                is VoiceHoldMoveAction -> echoVoice.onVoiceHoldMove(action.inCancelZone)
+                is VoiceHoldEndAction -> echoVoice.onVoiceHoldEnd(action.cancel)
                 else -> {}
             }
         }

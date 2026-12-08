@@ -5,7 +5,12 @@
 package org.fcitx.fcitx5.android.input.bar.ui.idle
 
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.text.TextUtils
+import androidx.annotation.DrawableRes
+import androidx.core.graphics.ColorUtils
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.input.keyboard.CustomGestureView
@@ -41,9 +46,15 @@ class ClipboardSuggestionUi(override val ctx: Context, private val theme: Theme)
 
     val text = textView {
         isSingleLine = true
-        maxWidth = dp(120)
+        maxWidth = dp(180)
         ellipsize = TextUtils.TruncateAt.END
         setTextColor(theme.altKeyTextColor)
+    }
+
+    fun setIcon(@DrawableRes res: Int) {
+        icon.imageDrawable = ctx.drawable(res)!!.apply {
+            setTint(theme.altKeyTextColor)
+        }
     }
 
     private val layout = constraintLayout {
@@ -61,8 +72,19 @@ class ClipboardSuggestionUi(override val ctx: Context, private val theme: Theme)
     }
 
     val suggestionView = CustomGestureView(ctx).apply {
+        setPadding(dp(6), 0, dp(6), 0)
         add(layout, lParams(wrapContent, matchParent))
-        background = rippleDrawable(theme.keyPressHighlightColor)
+        val pillShape = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(14f)
+            setColor(ColorUtils.setAlphaComponent(theme.keyBackgroundColor, 0xCC))
+            setStroke(dp(1), ColorUtils.setAlphaComponent(theme.altKeyTextColor, 0x26))
+        }
+        background = RippleDrawable(
+            ColorStateList.valueOf(theme.keyPressHighlightColor),
+            pillShape,
+            pillShape
+        )
     }
 
     override val root = constraintLayout {

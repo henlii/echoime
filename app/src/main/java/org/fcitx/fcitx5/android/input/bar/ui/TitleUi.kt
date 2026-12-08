@@ -7,9 +7,12 @@ package org.fcitx.fcitx5.android.input.bar.ui
 import android.content.Context
 import android.graphics.Typeface
 import android.view.View
+import androidx.annotation.DrawableRes
 import androidx.core.view.isVisible
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.theme.Theme
+import org.fcitx.fcitx5.android.echoime.ui.EchoToolbarCatalog
+import org.fcitx.fcitx5.android.utils.alpha
 import splitties.dimensions.dp
 import splitties.views.dsl.constraintlayout.after
 import splitties.views.dsl.constraintlayout.bottomOfParent
@@ -27,7 +30,7 @@ import splitties.views.dsl.core.textView
 import splitties.views.dsl.core.wrapContent
 import splitties.views.gravityVerticalCenter
 
-class TitleUi(override val ctx: Context, theme: Theme) : Ui {
+class TitleUi(override val ctx: Context, private val theme: Theme) : Ui {
 
     private val backButton = ToolButton(ctx, R.drawable.ic_baseline_arrow_back_24, theme).apply {
         contentDescription = ctx.getString(R.string.back_to_keyboard)
@@ -43,9 +46,9 @@ class TitleUi(override val ctx: Context, theme: Theme) : Ui {
     private var extension: View? = null
 
     override val root = constraintLayout {
-        add(backButton, lParams(dp(40), dp(40)) {
+        add(backButton, lParams(dp(30), dp(30)) {
             topOfParent()
-            startOfParent()
+            startOfParent(dp(6))
             bottomOfParent()
         })
         add(titleText, lParams(wrapContent, dp(40)) {
@@ -53,6 +56,29 @@ class TitleUi(override val ctx: Context, theme: Theme) : Ui {
             after(backButton, dp(8))
             bottomOfParent()
         })
+    }
+
+    fun setReturnButtonIcon(@DrawableRes icon: Int, asCapsule: Boolean = false) {
+        backButton.setIcon(icon)
+        if (asCapsule) {
+            val accent = theme.accentKeyBackgroundColor
+            backButton.setIconTint(accent)
+            backButton.background = EchoToolbarCatalog.createCapsuleBackground(
+                ctx,
+                fillColor = EchoToolbarCatalog.blendColor(
+                    theme.keyBackgroundColor,
+                    accent,
+                    if (theme.isDark) 0.18f else 0.10f
+                ),
+                strokeColor = accent.alpha(0.35f),
+                rippleColor = theme.keyPressHighlightColor
+            )
+            backButton.contentDescription = ctx.getString(R.string.echo_toolbar_collapse)
+        } else {
+            backButton.setIconTint(theme.altKeyTextColor)
+            backButton.setPressHighlightColor(theme.keyPressHighlightColor)
+            backButton.contentDescription = ctx.getString(R.string.back_to_keyboard)
+        }
     }
 
     fun setReturnButtonOnClickListener(block: () -> Unit) {

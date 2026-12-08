@@ -37,7 +37,7 @@ data class PluginDescriptor(
     val name = packageName.removePrefix(pluginPackagePrefix).removeSuffix(pluginPackageSuffix)
 
     companion object {
-        const val pluginPackagePrefix = "org.fcitx.fcitx5.android.plugin."
+        const val pluginPackagePrefix = "io.github.henlii.echoime.plugin."
         const val pluginPackageSuffix = ".${BuildConfig.BUILD_TYPE}"
         const val pluginAPI = "0.1"
     }

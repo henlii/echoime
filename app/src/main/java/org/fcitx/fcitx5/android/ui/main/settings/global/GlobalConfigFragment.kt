@@ -7,9 +7,11 @@ package org.fcitx.fcitx5.android.ui.main.settings.global
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.FcitxAPI
 import org.fcitx.fcitx5.android.core.RawConfig
+import org.fcitx.fcitx5.android.echoime.ui.EchoHelpCatalog
 import org.fcitx.fcitx5.android.ui.main.settings.FcitxPreferenceFragment
 
 class GlobalConfigFragment : FcitxPreferenceFragment() {
+    override fun sectionHelp() = EchoHelpCatalog.GLOBAL_CONFIG
     override fun getPageTitle(): String =
         requireContext().resources.getString(R.string.global_options)
 

@@ -9,6 +9,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.fragment.app.Fragment
+import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.databinding.FragmentSetupBinding
 import org.fcitx.fcitx5.android.utils.serializable
 
@@ -32,11 +33,16 @@ class SetupFragment : Fragment() {
     fun sync() {
         val done = page.isDone()
         with(binding) {
+            stepBadge.text = getString(
+                R.string.echo_setup_step_indicator,
+                page.ordinal + 1,
+                SetupPage.entries.size
+            )
             hintText.text = page.getHintText(requireContext())
             actionButton.visibility = if (done) View.GONE else View.VISIBLE
             actionButton.text = page.getButtonText(requireContext())
             actionButton.setOnClickListener { page.getButtonAction(requireContext()) }
-            doneText.visibility = if (done) View.VISIBLE else View.GONE
+            doneContainer.visibility = if (done) View.VISIBLE else View.GONE
         }
     }
 

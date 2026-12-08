@@ -7,6 +7,7 @@ package org.fcitx.fcitx5.android.input.keyboard
 import android.content.Context
 import android.graphics.Rect
 import android.view.MotionEvent
+import android.view.View
 import androidx.annotation.CallSuper
 import androidx.annotation.DrawableRes
 import androidx.constraintlayout.widget.ConstraintLayout
@@ -56,12 +57,39 @@ abstract class BaseKeyboard(
     private val swipeSymbolDirection by prefs.keyboard.swipeSymbolDirection
 
     private val spaceSwipeMoveCursor = prefs.keyboard.spaceSwipeMoveCursor
+    private val keyboardSwipeMoveCursor = prefs.keyboard.keyboardSwipeMoveCursor
+    private val spaceKeyLongPressBehavior by prefs.keyboard.spaceKeyLongPressBehavior
+    private val useBuiltInVoice by prefs.echoVoice.useBuiltInVoice
     private val spaceKeys = mutableListOf<KeyView>()
-    private val spaceSwipeChangeListener = ManagedPreference.OnChangeListener<Boolean> { _, v ->
+    private val spaceSwipeChangeListener = ManagedPreference.OnChangeListener<Boolean> { _, _ ->
+        updateSpaceSwipeEnabled()
+    }
+    private val keyboardSwipeChangeListener = ManagedPreference.OnChangeListener<Boolean> { _, _ ->
+        updateSpaceSwipeEnabled()
+    }
+
+    private fun updateSpaceSwipeEnabled() {
+        val enableOnSpace = !keyboardSwipeMoveCursor.getValue() && spaceSwipeMoveCursor.getValue()
         spaceKeys.forEach {
-            it.swipeEnabled = v
+            it.swipeEnabled = enableOnSpace
         }
     }
+
+    private var voiceHoldActive = false
+    private var voiceCancelZone = false
+    private val voiceCancelThresholdY = dp(56f)
+
+    // 全键盘区水平滑动移动光标状态（单指、避开退格键与字母上下滑、避开双手连打）
+    private val cursorActivateSlop = dp(28f)
+    private val cursorVerticalBlockSlop = dp(24f)
+    private val cursorStepPx = dp(12f)
+    private var cursorPointerId = MotionEvent.INVALID_POINTER_ID
+    private var cursorDownX = 0f
+    private var cursorDownY = 0f
+    private var cursorLastX = 0f
+    private var cursorUnconsumedX = 0f
+    private var cursorSliding = false
+    private var cursorBlockedForGesture = false
 
     private val vivoKeypressWorkaround by prefs.advanced.vivoKeypressWorkaround
 
@@ -135,6 +163,7 @@ abstract class BaseKeyboard(
             })
         }
         spaceSwipeMoveCursor.registerOnChangeListener(spaceSwipeChangeListener)
+        keyboardSwipeMoveCursor.registerOnChangeListener(keyboardSwipeChangeListener)
     }
 
     private fun createKeyView(def: KeyDef): KeyView {
@@ -153,51 +182,84 @@ abstract class BaseKeyboard(
             }
             if (def is SpaceKey) {
                 spaceKeys.add(this)
-                swipeEnabled = spaceSwipeMoveCursor.getValue()
+                trackPointerAfterLongPress = true
+                swipeEnabled = !keyboardSwipeMoveCursor.getValue() && spaceSwipeMoveCursor.getValue()
                 swipeRepeatEnabled = true
                 swipeThresholdX = selectionSwipeThreshold
                 swipeThresholdY = disabledSwipeThreshold
                 onGestureListener = OnGestureListener { view, event ->
-                    when (event.type) {
-                        GestureType.Move -> when (val count = event.countX) {
-                            0 -> false
-                            else -> {
-                                val sym =
-                                    if (count > 0) FcitxKeyMapping.FcitxKey_Right else FcitxKeyMapping.FcitxKey_Left
-                                val action = KeyAction.SymAction(KeySym(sym), KeyStates.Virtual)
-                                repeat(count.absoluteValue) {
-                                    onAction(action)
-                                    if (hapticOnRepeat) InputFeedbacks.hapticFeedback(view)
+                    if (voiceHoldActive) {
+                        when (event.type) {
+                            GestureType.Move -> {
+                                val inCancel = event.y < -voiceCancelThresholdY
+                                if (inCancel != voiceCancelZone) {
+                                    voiceCancelZone = inCancel
+                                    onAction(KeyAction.VoiceHoldMoveAction(inCancel))
                                 }
                                 true
                             }
+                            GestureType.Up -> {
+                                val cancel = event.isCancel || voiceCancelZone
+                                voiceHoldActive = false
+                                voiceCancelZone = false
+                                onAction(KeyAction.VoiceHoldEndAction(cancel))
+                                true
+                            }
+                            else -> true
                         }
-                        else -> false
+                    } else {
+                        when (event.type) {
+                            GestureType.Move -> when (val count = event.countX) {
+                                0 -> false
+                                else -> {
+                                    val sym =
+                                        if (count > 0) FcitxKeyMapping.FcitxKey_Right else FcitxKeyMapping.FcitxKey_Left
+                                    val action = KeyAction.SymAction(KeySym(sym), KeyStates.Virtual)
+                                    repeat(count.absoluteValue) {
+                                        onAction(action)
+                                        if (hapticOnRepeat) InputFeedbacks.hapticFeedback(view)
+                                    }
+                                    true
+                                }
+                            }
+                            else -> false
+                        }
                     }
                 }
             } else if (def is BackspaceKey) {
                 swipeEnabled = true
                 swipeRepeatEnabled = true
                 swipeThresholdX = selectionSwipeThreshold
-                swipeThresholdY = disabledSwipeThreshold
+                swipeThresholdY = inputSwipeThreshold
                 onGestureListener = OnGestureListener { view, event ->
                     when (event.type) {
                         GestureType.Move -> {
-                            val count = event.countX
-                            if (count != 0) {
-                                onAction(KeyAction.MoveSelectionAction(count))
-                                if (hapticOnRepeat) InputFeedbacks.hapticFeedback(view)
+                            if (event.totalY < 0) {
                                 true
-                            } else false
+                            } else {
+                                val count = event.countX
+                                if (count != 0) {
+                                    onAction(KeyAction.MoveSelectionAction(count))
+                                    if (hapticOnRepeat) InputFeedbacks.hapticFeedback(view)
+                                    true
+                                } else false
+                            }
                         }
                         GestureType.Up -> {
-                            onAction(KeyAction.DeleteSelectionAction(event.totalX))
-                            false
+                            if (!event.isCancel && event.totalY < 0 && event.totalX.absoluteValue <= 2) {
+                                onAction(KeyAction.ClearBeforeCursorAction)
+                                InputFeedbacks.hapticFeedback(view)
+                                true
+                            } else {
+                                onAction(KeyAction.DeleteSelectionAction(event.totalX))
+                                false
+                            }
                         }
                         else -> false
                     }
                 }
             }
+            val hasSwipeBehavior = def.behaviors.any { it is KeyDef.Behavior.Swipe }
             def.behaviors.forEach {
                 when (it) {
                     is KeyDef.Behavior.Press -> {
@@ -207,7 +269,17 @@ abstract class BaseKeyboard(
                     }
                     is KeyDef.Behavior.LongPress -> {
                         setOnLongClickListener { _ ->
-                            onAction(it.action)
+                            cursorBlockedForGesture = true
+                            if (def is SpaceKey &&
+                                spaceKeyLongPressBehavior == SpaceLongPressBehavior.VoiceInput &&
+                                useBuiltInVoice
+                            ) {
+                                voiceHoldActive = true
+                                voiceCancelZone = false
+                                onAction(KeyAction.VoiceHoldStartAction)
+                            } else {
+                                onAction(it.action)
+                            }
                             true
                         }
                     }
@@ -227,6 +299,48 @@ abstract class BaseKeyboard(
                             when (event.type) {
                                 GestureType.Up -> {
                                     if (!event.consumed && swipeSymbolDirection.checkY(event.totalY)) {
+                                        onAction(it.action)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                else -> false
+                            } || oldOnGestureListener.onGesture(view, event)
+                        }
+                    }
+                    is KeyDef.Behavior.SwipeUp -> {
+                        swipeEnabled = true
+                        swipeThresholdX = disabledSwipeThreshold
+                        swipeThresholdY = inputSwipeThreshold
+                        val oldOnGestureListener = onGestureListener ?: OnGestureListener.Empty
+                        onGestureListener = OnGestureListener { view, event ->
+                            when (event.type) {
+                                GestureType.Up -> {
+                                    val allowSwipeUp =
+                                        !hasSwipeBehavior || swipeSymbolDirection != SwipeSymbolDirection.Up
+                                    if (!event.consumed && allowSwipeUp && event.totalY < 0) {
+                                        onAction(it.action)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                else -> false
+                            } || oldOnGestureListener.onGesture(view, event)
+                        }
+                    }
+                    is KeyDef.Behavior.SwipeDown -> {
+                        swipeEnabled = true
+                        swipeThresholdX = disabledSwipeThreshold
+                        swipeThresholdY = inputSwipeThreshold
+                        val oldOnGestureListener = onGestureListener ?: OnGestureListener.Empty
+                        onGestureListener = OnGestureListener { view, event ->
+                            when (event.type) {
+                                GestureType.Up -> {
+                                    val allowSwipeDown =
+                                        !hasSwipeBehavior || swipeSymbolDirection != SwipeSymbolDirection.Down
+                                    if (!event.consumed && allowSwipeDown && event.totalY > 0) {
                                         onAction(it.action)
                                         true
                                     } else {
@@ -302,11 +416,40 @@ abstract class BaseKeyboard(
                                         PopupAction.PreviewAction(view.id, it.content, view.bounds)
                                     )
                                     GestureType.Move -> {
-                                        val triggered = swipeSymbolDirection.checkY(event.totalY)
-                                        val text = if (triggered) it.alternative else it.content
-                                        onPopupAction(
-                                            PopupAction.PreviewUpdateAction(view.id, text)
-                                        )
+                                        val isSwipeAlt =
+                                            hasSwipeBehavior && swipeSymbolDirection.checkY(event.totalY)
+                                        val allowSwipeUp =
+                                            !hasSwipeBehavior || swipeSymbolDirection != SwipeSymbolDirection.Up
+                                        val allowSwipeDown =
+                                            !hasSwipeBehavior || swipeSymbolDirection != SwipeSymbolDirection.Down
+                                        val swipeUpText = it.swipeUpContent
+                                        val swipeDownText = it.swipeDownContent
+                                        val isSwipeUp =
+                                            swipeUpText != null && allowSwipeUp && event.totalY < 0
+                                        val isSwipeDown =
+                                            swipeDownText != null && allowSwipeDown && event.totalY > 0
+                                        when {
+                                            isSwipeAlt -> onPopupAction(
+                                                PopupAction.PreviewUpdateAction(view.id, it.alternative)
+                                            )
+                                            isSwipeUp -> onPopupAction(
+                                                PopupAction.PreviewUpdateAction(
+                                                    view.id,
+                                                    swipeUpText,
+                                                    transform = it.transformSwipeUp
+                                                )
+                                            )
+                                            isSwipeDown -> onPopupAction(
+                                                PopupAction.PreviewUpdateAction(
+                                                    view.id,
+                                                    swipeDownText,
+                                                    transform = it.transformSwipeDown
+                                                )
+                                            )
+                                            else -> onPopupAction(
+                                                PopupAction.PreviewUpdateAction(view.id, it.content)
+                                            )
+                                        }
                                     }
                                     GestureType.Up -> {
                                         onPopupAction(PopupAction.DismissAction(view.id))
@@ -348,6 +491,7 @@ abstract class BaseKeyboard(
      * for custom touch event dispatching
      */
     private val touchTargets = hashMapOf<Int, TouchTarget>()
+    private var fallbackTarget: TouchTarget? = null
 
     private fun releaseAllTouchTargets() {
         touchTargets.forEach {
@@ -356,6 +500,11 @@ abstract class BaseKeyboard(
             onPopupAction(PopupAction.DismissAction(keyView.id))
         }
         touchTargets.clear()
+        fallbackTarget?.let {
+            it.view.cancelGestures()
+            onPopupAction(PopupAction.DismissAction(it.view.id))
+        }
+        fallbackTarget = null
     }
 
     private fun findTouchTarget(event: MotionEvent, pointerIndex: Int): TouchTarget? {
@@ -365,14 +514,29 @@ abstract class BaseKeyboard(
         val row = keyRows.find {
             it.getHitRect(rowHitRect)
             rowHitRect.contains(x0, y0)
-        } ?: return null
+        } ?: keyRows.minByOrNull {
+            it.getHitRect(rowHitRect)
+            when {
+                y0 < rowHitRect.top -> rowHitRect.top - y0
+                y0 > rowHitRect.bottom -> y0 - rowHitRect.bottom
+                else -> 0
+            }
+        }?.also { it.getHitRect(rowHitRect) } ?: return null
         val x1 = x0 - rowHitRect.left
         val y1 = y0 - rowHitRect.top
         val keyHitRect = Rect()
-        val key = row.children.filterIsInstance<KeyView>().find {
+        val visibleKeys = row.children.filterIsInstance<KeyView>().filter { it.visibility == View.VISIBLE }.toList()
+        val key = visibleKeys.find {
             it.getHitRect(keyHitRect)
             keyHitRect.contains(x1, y1)
-        } ?: return null
+        } ?: visibleKeys.minByOrNull {
+            it.getHitRect(keyHitRect)
+            when {
+                x1 < keyHitRect.left -> keyHitRect.left - x1
+                x1 > keyHitRect.right -> x1 - keyHitRect.right
+                else -> 0
+            }
+        }?.also { it.getHitRect(keyHitRect) } ?: return null
         keyHitRect.offset(rowHitRect.left, rowHitRect.top)
         return TouchTarget(key, keyHitRect)
     }
@@ -394,24 +558,136 @@ abstract class BaseKeyboard(
         target.view.dispatchTouchEvent(e)
     }
 
+    private fun resetCursorSlideState() {
+        cursorSliding = false
+        cursorBlockedForGesture = false
+        cursorPointerId = MotionEvent.INVALID_POINTER_ID
+        cursorUnconsumedX = 0f
+    }
+
+    private fun emitCursorSteps(steps: Int) {
+        if (steps == 0) return
+        val sym = if (steps > 0) FcitxKeyMapping.FcitxKey_Right else FcitxKeyMapping.FcitxKey_Left
+        val action = KeyAction.SymAction(KeySym(sym), KeyStates.Virtual)
+        repeat(steps.absoluteValue) {
+            onAction(action)
+            if (hapticOnRepeat) InputFeedbacks.hapticFeedback(this)
+        }
+    }
+
+    private fun checkEnterCursorSlide(ev: MotionEvent): Boolean {
+        if (!keyboardSwipeMoveCursor.getValue() || cursorBlockedForGesture || voiceHoldActive) {
+            return false
+        }
+        if (ev.pointerCount != 1 || cursorPointerId == MotionEvent.INVALID_POINTER_ID) {
+            cursorBlockedForGesture = true
+            return false
+        }
+        val idx = ev.findPointerIndex(cursorPointerId)
+        if (idx < 0) return false
+        val dx = ev.getX(idx) - cursorDownX
+        val dy = ev.getY(idx) - cursorDownY
+        if (dy.absoluteValue >= cursorVerticalBlockSlop && dy.absoluteValue >= dx.absoluteValue) {
+            cursorBlockedForGesture = true
+            return false
+        }
+        if (dx.absoluteValue >= cursorActivateSlop && dx.absoluteValue > dy.absoluteValue * 1.45f) {
+            cursorSliding = true
+            cursorLastX = ev.getX(idx)
+            cursorUnconsumedX = 0f
+            InputFeedbacks.hapticFeedback(this)
+            emitCursorSteps(if (dx > 0f) 1 else -1)
+            return true
+        }
+        return false
+    }
+
+    private fun handleCursorSlideMove(ev: MotionEvent) {
+        val idx = ev.findPointerIndex(cursorPointerId)
+        if (idx < 0) return
+        val curX = ev.getX(idx)
+        val delta = curX - cursorLastX + cursorUnconsumedX
+        val steps = (delta / cursorStepPx).toInt()
+        cursorUnconsumedX = delta % cursorStepPx
+        cursorLastX = curX
+        emitCursorSteps(steps)
+    }
+
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-        // intercept ACTION_DOWN and all following events will go to parent's onTouchEvent
-        return if (vivoKeypressWorkaround && ev.actionMasked == MotionEvent.ACTION_DOWN) true
-        else super.onInterceptTouchEvent(ev)
+        if (vivoKeypressWorkaround && ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            return true
+        }
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                resetCursorSlideState()
+                if (keyboardSwipeMoveCursor.getValue() && ev.pointerCount == 1) {
+                    val hit = findTouchTarget(ev, 0)?.view
+                    if (hit?.id == org.fcitx.fcitx5.android.R.id.button_backspace) {
+                        cursorBlockedForGesture = true
+                    } else {
+                        cursorPointerId = ev.getPointerId(0)
+                        cursorDownX = ev.x
+                        cursorDownY = ev.y
+                    }
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (!cursorSliding) {
+                    cursorBlockedForGesture = true
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (cursorSliding) return true
+                if (checkEnterCursorSlide(ev)) {
+                    fallbackTarget?.let {
+                        it.view.cancelGestures()
+                        onPopupAction(PopupAction.DismissAction(it.view.id))
+                    }
+                    fallbackTarget = null
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                resetCursorSlideState()
+            }
+        }
+        return super.onInterceptTouchEvent(ev)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (cursorSliding) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    handleCursorSlideMove(event)
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    resetCursorSlideState()
+                    return true
+                }
+            }
+            return true
+        }
         if (vivoKeypressWorkaround) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    resetCursorSlideState()
                     releaseAllTouchTargets()
                     val pid = event.getPointerId(0)
                     val target = findTouchTarget(event, 0) ?: return false
+                    if (keyboardSwipeMoveCursor.getValue() && target.view.id != org.fcitx.fcitx5.android.R.id.button_backspace) {
+                        cursorPointerId = pid
+                        cursorDownX = event.x
+                        cursorDownY = event.y
+                    } else {
+                        cursorBlockedForGesture = true
+                    }
                     touchTargets[pid] = target
                     dispatchMotionEventToTarget(event, MotionEvent.ACTION_DOWN, 0, target)
                     return true
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
+                    cursorBlockedForGesture = true
                     val i = event.actionIndex
                     val pid = event.getPointerId(i)
                     val target = findTouchTarget(event, i) ?: return true
@@ -420,6 +696,10 @@ abstract class BaseKeyboard(
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (checkEnterCursorSlide(event)) {
+                        releaseAllTouchTargets()
+                        return true
+                    }
                     for (i in 0 until event.pointerCount) {
                         val pid = event.getPointerId(i)
                         val target = touchTargets[pid] ?: continue
@@ -436,6 +716,7 @@ abstract class BaseKeyboard(
                     return true
                 }
                 MotionEvent.ACTION_UP -> {
+                    resetCursorSlideState()
                     val pid = event.getPointerId(0)
                     val target = touchTargets[pid]
                     if (target == null) {
@@ -447,8 +728,51 @@ abstract class BaseKeyboard(
                     return true
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    resetCursorSlideState()
                     releaseAllTouchTargets()
                     return true
+                }
+            }
+        }
+        if (!vivoKeypressWorkaround) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val target = findTouchTarget(event, 0) ?: return super.onTouchEvent(event)
+                    fallbackTarget = target
+                    dispatchMotionEventToTarget(event, MotionEvent.ACTION_DOWN, 0, target)
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val target = fallbackTarget
+                    if (target != null) {
+                        if (checkEnterCursorSlide(event)) {
+                            target.view.cancelGestures()
+                            onPopupAction(PopupAction.DismissAction(target.view.id))
+                            fallbackTarget = null
+                            return true
+                        }
+                        dispatchMotionEventToTarget(event, MotionEvent.ACTION_MOVE, 0, target)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    val target = fallbackTarget
+                    if (target != null) {
+                        resetCursorSlideState()
+                        dispatchMotionEventToTarget(event, MotionEvent.ACTION_UP, 0, target)
+                        fallbackTarget = null
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    val target = fallbackTarget
+                    if (target != null) {
+                        resetCursorSlideState()
+                        target.view.cancelGestures()
+                        onPopupAction(PopupAction.DismissAction(target.view.id))
+                        fallbackTarget = null
+                        return true
+                    }
                 }
             }
         }
@@ -501,6 +825,12 @@ abstract class BaseKeyboard(
     }
 
     open fun onDetach() {
+        if (voiceHoldActive) {
+            voiceHoldActive = false
+            voiceCancelZone = false
+            onAction(KeyAction.VoiceHoldEndAction(cancel = true))
+        }
+        resetCursorSlideState()
         releaseAllTouchTargets()
     }
 

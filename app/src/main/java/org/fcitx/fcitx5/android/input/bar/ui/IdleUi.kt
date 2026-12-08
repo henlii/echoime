@@ -18,6 +18,7 @@ import android.widget.ViewAnimator
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.theme.Theme
+import org.fcitx.fcitx5.android.echoime.ui.EchoToolbarCatalog
 import org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent
 import org.fcitx.fcitx5.android.input.bar.ui.idle.ButtonsBarUi
 import org.fcitx.fcitx5.android.input.bar.ui.idle.ClipboardSuggestionUi
@@ -25,6 +26,7 @@ import org.fcitx.fcitx5.android.input.bar.ui.idle.InlineSuggestionsUi
 import org.fcitx.fcitx5.android.input.bar.ui.idle.NumberRow
 import org.fcitx.fcitx5.android.input.keyboard.CommonKeyActionListener
 import org.fcitx.fcitx5.android.input.popup.PopupComponent
+import org.fcitx.fcitx5.android.utils.alpha
 import splitties.dimensions.dp
 import splitties.views.dsl.constraintlayout.after
 import splitties.views.dsl.constraintlayout.before
@@ -71,11 +73,36 @@ class IdleUi(
             else -> -90f * translateDirection
         }
 
-    val menuButton = ToolButton(ctx, R.drawable.ic_baseline_expand_more_24, theme).apply {
-        iconRotation = menuButtonRotation
+    val menuButton = ToolButton(ctx, R.drawable.ic_echo_logo_24, theme).apply {
+        val accent = theme.genericActiveBackgroundColor
+        setIconTint(accent)
+        background = EchoToolbarCatalog.createCapsuleBackground(
+            ctx,
+            fillColor = EchoToolbarCatalog.blendColor(
+                theme.keyBackgroundColor,
+                accent,
+                if (theme.isDark) 0.20f else 0.13f
+            ),
+            strokeColor = accent.alpha(0.38f),
+            rippleColor = theme.keyPressHighlightColor
+        )
+        contentDescription = ctx.getString(R.string.echo_toolbar_panel_title)
     }
 
-    val hideKeyboardButton = ToolButton(ctx, R.drawable.ic_baseline_arrow_drop_down_24, theme)
+    val hideKeyboardButton = ToolButton(ctx, R.drawable.ic_baseline_arrow_drop_down_24, theme).apply {
+        val accent = theme.accentKeyBackgroundColor
+        setIconTint(accent)
+        background = EchoToolbarCatalog.createCapsuleBackground(
+            ctx,
+            fillColor = EchoToolbarCatalog.blendColor(
+                theme.keyBackgroundColor,
+                accent,
+                if (theme.isDark) 0.16f else 0.08f
+            ),
+            strokeColor = accent.alpha(0.28f),
+            rippleColor = theme.keyPressHighlightColor
+        )
+    }
 
     val emptyBar = Space(ctx)
 
@@ -114,18 +141,18 @@ class IdleUi(
     }
 
     private val idleBody = constraintLayout {
-        val size = dp(KawaiiBarComponent.HEIGHT)
-        add(menuButton, lParams(size, size) {
-            startOfParent()
+        val pillSize = dp(30)
+        add(menuButton, lParams(pillSize, pillSize) {
+            startOfParent(dp(6))
             centerVertically()
         })
-        add(hideKeyboardButton, lParams(size, size) {
-            endOfParent()
+        add(hideKeyboardButton, lParams(pillSize, pillSize) {
+            endOfParent(dp(6))
             centerVertically()
         })
         add(animator, lParams(matchConstraints, matchParent) {
-            after(menuButton)
-            before(hideKeyboardButton)
+            after(menuButton, dp(4))
+            before(hideKeyboardButton, dp(4))
             centerVertically()
         })
     }
@@ -144,31 +171,25 @@ class IdleUi(
     }
 
     private fun updateMenuButtonIcon() {
-        menuButton.setIcon(
-            if (inPrivate) R.drawable.ic_view_private
-            else R.drawable.ic_baseline_expand_more_24
-        )
+        if (inPrivate) {
+            menuButton.setIcon(R.drawable.ic_view_private)
+            menuButton.setIconTint(theme.altKeyTextColor)
+        } else {
+            menuButton.setIcon(R.drawable.ic_echo_logo_24)
+            menuButton.setIconTint(theme.genericActiveBackgroundColor)
+        }
     }
 
     private fun updateMenuButtonContentDescription() {
-        menuButton.contentDescription = when {
-            inPrivate -> ctx.getString(R.string.private_mode)
-            currentState == State.Toolbar -> ctx.getString(R.string.hide_toolbar)
-            else -> ctx.getString(R.string.expand_toolbar)
+        menuButton.contentDescription = if (inPrivate) {
+            ctx.getString(R.string.private_mode)
+        } else {
+            ctx.getString(R.string.echo_toolbar_panel_title)
         }
     }
 
     private fun updateMenuButtonRotation(instant: Boolean = false) {
-        val targetRotation = menuButtonRotation
-        menuButton.apply {
-            if (targetRotation == iconRotation) return
-            iconAnimate().cancel()
-            if (!instant && !disableAnimation) {
-                iconAnimate().setDuration(200L).rotation(targetRotation)
-            } else {
-                iconRotation = targetRotation
-            }
-        }
+        menuButton.iconRotation = 0f
     }
 
     fun setHideKeyboardIsVoiceInput(isVoiceInput: Boolean, callback: View.OnClickListener) {

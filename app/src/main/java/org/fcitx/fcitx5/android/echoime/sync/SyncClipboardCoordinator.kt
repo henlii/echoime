@@ -1,0 +1,694 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
+ */
+package org.fcitx.fcitx5.android.echoime.sync
+
+import android.content.ClipData
+import android.content.Context
+import androidx.annotation.Keep
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
+import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
+import org.fcitx.fcitx5.android.data.prefs.AppPrefs
+import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
+import org.fcitx.fcitx5.android.utils.WeakHashSet
+import org.fcitx.fcitx5.android.utils.appContext
+import org.fcitx.fcitx5.android.utils.clipboardManager
+import timber.log.Timber
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * SyncClipboard 前台协调器：
+ * - 强引用监听 ClipboardManager，通过 CONFLATED 通道保序推送最新非敏感文本；
+ * - 写入远端拉取内容前设置防回环窗口（3,000 ms），阻断双端循环；
+ * - 自动轮询不会用已拉取过的旧文本覆盖用户刚复制的敏感剪贴板项；
+ * - 输入法窗口弹出时触发轻量 ETag 拉取并在窗口活跃期间按间隔轮询。
+ */
+object SyncClipboardCoordinator {
+
+    internal const val LOOP_GUARD_WINDOW_MS = 3_000L
+    internal const val PUSH_DEDUP_WINDOW_MS = 1_500L
+
+    data class RemoteAttachment(
+        val fileName: String,
+        val localFile: File,
+        val mimeType: String,
+        val size: Long,
+        val isImage: Boolean,
+        val hash: String,
+        val updatedAtMs: Long,
+        val fromBackup: Boolean = false
+    )
+
+    /**
+     * 远端 SyncClipboard 存在超过 10 MB 自动同步上限的附件时，仅保存元数据提示，不自动下载。
+     */
+    data class PendingLargeAttachment(
+        val fileName: String,
+        val sizeBytes: Long,
+        val isImage: Boolean,
+        val hash: String,
+        val detectedAtMs: Long
+    )
+
+    fun interface OnAttachmentUpdateListener {
+        fun onAttachmentUpdate(attachment: RemoteAttachment?)
+    }
+
+    fun interface OnPendingLargeUpdateListener {
+        fun onPendingLargeUpdate(pending: PendingLargeAttachment?)
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pullMutex = Mutex()
+    private val stateLock = Any()
+    private val pushQueue = Channel<String>(Channel.CONFLATED)
+    private val attachmentListeners = WeakHashSet<OnAttachmentUpdateListener>()
+    private val pendingLargeListeners = WeakHashSet<OnPendingLargeUpdateListener>()
+
+    @Volatile
+    private var initialized = false
+
+    @Volatile
+    private var imeWindowVisible = false
+
+    private var pollingJob: Job? = null
+    private var cachedConfig: EndpointConfig? = null
+    private var cachedClient: SyncClipboardClient? = null
+
+    private var lastEtag: String? = null
+    private var lastPulledHash: String? = null
+    private var lastPulledAtMs: Long = 0L
+    private var lastPushedHash: String? = null
+    private var lastPushedAtMs: Long = 0L
+    private var lastPulledAttachmentHash: String? = null
+    private var latestAttachment: RemoteAttachment? = null
+    private var pendingLargeAttachment: PendingLargeAttachment? = null
+
+    private val echoPrefs get() = AppPrefs.getInstance().echoSync
+
+    @Keep
+    private val clipboardListener = ClipboardManager.OnClipboardUpdateListener { entry ->
+        onLocalClipboardUpdate(entry)
+    }
+
+    @Keep
+    private val configChangeListener = ManagedPreference.OnChangeListener<Any> { _, _ ->
+        resetClientState()
+        if (imeWindowVisible && echoPrefs.scEnabled.getValue()) {
+            startPolling()
+        } else if (!echoPrefs.scEnabled.getValue()) {
+            stopPolling()
+        }
+    }
+
+    fun init(context: Context) {
+        synchronized(stateLock) {
+            if (initialized) return
+            initialized = true
+        }
+        ClipboardManager.addOnUpdateListener(clipboardListener)
+        listOf(
+            echoPrefs.scEnabled,
+            echoPrefs.scPrimaryUrl,
+            echoPrefs.scBackupUrl,
+            echoPrefs.scUsername,
+            echoPrefs.scPassword,
+            echoPrefs.scPollIntervalSec
+        ).forEach { pref ->
+            @Suppress("UNCHECKED_CAST")
+            (pref as ManagedPreference<Any>).registerOnChangeListener(configChangeListener)
+        }
+        startPushConsumer()
+        Timber.i("SyncClipboardCoordinator initialized for ${context.packageName}")
+    }
+
+    fun onImeWindowShown() {
+        imeWindowVisible = true
+        if (EchoFileTransferEngine.isWebDavConfigured()) {
+            scope.launch {
+                EchoFileTransferEngine.announceSelfNode(force = false)
+            }
+        }
+        if (!echoPrefs.scEnabled.getValue()) return
+        scope.launch {
+            pullOnceInternal(forceResetEtag = false)
+        }
+        startPolling()
+    }
+
+    fun onImeWindowHidden() {
+        imeWindowVisible = false
+        stopPolling()
+    }
+
+    suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
+        val config = currentConfig()
+        if (!config.isConfigured()) {
+            return@withContext Result.failure(IllegalStateException("请先配置主服务器地址"))
+        }
+        val client = SyncClipboardClient(config)
+        client.testConnection().map { res ->
+            val route = if (res.usedBackup) "备用地址" else "主地址"
+            val detail = if (res.hasExistingClipboard) "HTTP ${res.httpCode}" else "已连通（远端暂无剪贴板内容）"
+            val msg = "连接成功（$route：${res.endpoint}，$detail）"
+            recordStatus(msg)
+            msg
+        }.onFailure { err ->
+            recordStatus("连接失败：${err.message ?: err.javaClass.simpleName}")
+        }
+    }
+
+    suspend fun pullNow(): Result<String> = withContext(Dispatchers.IO) {
+        pullOnceInternal(forceResetEtag = true, forceDownloadAttachment = false, allowOversizeManual = false)
+    }
+
+    suspend fun pullLatestAttachment(allowOversizeManual: Boolean = false): Result<Pair<String, RemoteAttachment?>> =
+        withContext(Dispatchers.IO) {
+            pullOnceInternal(
+                forceResetEtag = true,
+                forceDownloadAttachment = true,
+                allowOversizeManual = allowOversizeManual
+            ).map { msg ->
+                msg to getLatestAttachment()
+            }
+        }
+
+    fun addAttachmentListener(listener: OnAttachmentUpdateListener) {
+        synchronized(stateLock) {
+            attachmentListeners.add(listener)
+        }
+    }
+
+    fun removeAttachmentListener(listener: OnAttachmentUpdateListener) {
+        synchronized(stateLock) {
+            attachmentListeners.remove(listener)
+        }
+    }
+
+    fun addPendingLargeListener(listener: OnPendingLargeUpdateListener) {
+        synchronized(stateLock) {
+            pendingLargeListeners.add(listener)
+        }
+    }
+
+    fun removePendingLargeListener(listener: OnPendingLargeUpdateListener) {
+        synchronized(stateLock) {
+            pendingLargeListeners.remove(listener)
+        }
+    }
+
+    fun getPendingLargeAttachment(): PendingLargeAttachment? {
+        synchronized(stateLock) {
+            return pendingLargeAttachment
+        }
+    }
+
+    fun getLatestAttachment(): RemoteAttachment? {
+        synchronized(stateLock) {
+            val cached = latestAttachment
+            if (cached != null && cached.localFile.isFile) {
+                return cached
+            }
+            val restored = restoreLatestAttachmentFromDisk()
+            latestAttachment = restored
+            return restored
+        }
+    }
+
+    fun clearLatestAttachment() {
+        val dir = attachmentCacheDir()
+        if (dir.isDirectory) {
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile && !file.name.startsWith(SyncClipboardClient.TEMP_FILE_PREFIX)) {
+                    file.delete()
+                }
+            }
+        }
+        synchronized(stateLock) {
+            latestAttachment = null
+            lastPulledAttachmentHash = null
+        }
+        notifyAttachmentListeners(null)
+    }
+
+    fun notifyLocalTextPushed(hash: String) {
+        synchronized(stateLock) {
+            lastPushedHash = hash
+            lastPushedAtMs = System.currentTimeMillis()
+            lastEtag = null
+        }
+    }
+
+    fun notifyLocalAttachmentPushed(hash: String) {
+        synchronized(stateLock) {
+            lastPushedHash = hash
+            lastPushedAtMs = System.currentTimeMillis()
+            lastEtag = null
+        }
+    }
+
+    internal fun shouldPushEntry(
+        entry: ClipboardEntry,
+        lastPulledHash: String?,
+        lastPulledAtMs: Long,
+        lastPushedHash: String?,
+        lastPushedAtMs: Long,
+        nowMs: Long
+    ): Boolean {
+        // 敏感剪贴板项硬过滤：密码、验证码等绝不上传
+        if (entry.sensitive) return false
+        if (entry.text.isEmpty()) return false
+        // 超过 10 MB 自动同步上限时静默跳过，不打扰用户（大文件改走分享或手动选节点）
+        val maxBytes = SyncClipboardClient.AUTO_SYNC_MAX_ATTACHMENT_BYTES
+        if (entry.text.length > maxBytes ||
+            (entry.text.length > maxBytes / 3 && entry.text.toByteArray(Charsets.UTF_8).size.toLong() > maxBytes)
+        ) {
+            return false
+        }
+        val hash = SyncClipboardHash.hashText(entry.text)
+        if (hash == lastPulledHash && (nowMs - lastPulledAtMs) <= LOOP_GUARD_WINDOW_MS) {
+            return false
+        }
+        if (hash == lastPushedHash && (nowMs - lastPushedAtMs) <= PUSH_DEDUP_WINDOW_MS) {
+            return false
+        }
+        return true
+    }
+
+    internal fun shouldSkipAutoApplyPulledText(
+        textHash: String,
+        forceManualPull: Boolean,
+        lastPulledHash: String?,
+        lastPushedHash: String?,
+        currentLocalText: String?,
+        pulledText: String
+    ): Boolean {
+        val alreadySeen = textHash == lastPulledHash || textHash == lastPushedHash
+        if (!alreadySeen) return false
+        // 自动轮询时若该远端文本已被处理过，绝不再写回剪贴板，避免覆盖用户刚复制的敏感密码
+        if (!forceManualPull) return true
+        return currentLocalText == pulledText
+    }
+
+    private fun startPushConsumer() {
+        scope.launch {
+            for (text in pushQueue) {
+                if (!echoPrefs.scEnabled.getValue() || !echoPrefs.scAutoPush.getValue()) continue
+                val client = getOrCreateClient() ?: continue
+                client.pushText(text)
+                    .onSuccess { res ->
+                        synchronized(stateLock) {
+                            lastPushedHash = res.hash
+                            lastPushedAtMs = System.currentTimeMillis()
+                            lastEtag = null
+                        }
+                        val route = if (res.usedBackup) "备用" else "主"
+                        recordStatus("已推送文本（${route}端点，${text.length} 字）")
+                    }
+                    .onFailure { err ->
+                        Timber.w(err, "SyncClipboard push failed")
+                        recordStatus("推送失败：${err.message ?: err.javaClass.simpleName}")
+                    }
+            }
+        }
+    }
+
+    private fun startPolling() {
+        synchronized(stateLock) {
+            pollingJob?.cancel()
+            val intervalSec = echoPrefs.scPollIntervalSec.getValue().coerceIn(2, 300)
+            pollingJob = scope.launch {
+                while (isActive && imeWindowVisible && echoPrefs.scEnabled.getValue()) {
+                    delay(intervalSec * 1_000L)
+                    if (!imeWindowVisible || !echoPrefs.scEnabled.getValue()) break
+                    pullOnceInternal(forceResetEtag = false)
+                }
+            }
+        }
+    }
+
+    private fun stopPolling() {
+        synchronized(stateLock) {
+            pollingJob?.cancel()
+            pollingJob = null
+        }
+    }
+
+    private fun onLocalClipboardUpdate(entry: ClipboardEntry) {
+        if (entry.sensitive) {
+            Timber.d("SyncClipboard skipped sensitive clipboard entry")
+            return
+        }
+        if (!echoPrefs.scEnabled.getValue() || !echoPrefs.scAutoPush.getValue()) return
+
+        val now = System.currentTimeMillis()
+        val allowed = synchronized(stateLock) {
+            shouldPushEntry(entry, lastPulledHash, lastPulledAtMs, lastPushedHash, lastPushedAtMs, now)
+        }
+        if (!allowed) {
+            Timber.d("SyncClipboard loop/dedup guard suppressed push")
+            return
+        }
+        pushQueue.trySend(entry.text)
+    }
+
+    private suspend fun pullOnceInternal(
+        forceResetEtag: Boolean,
+        forceDownloadAttachment: Boolean = false,
+        allowOversizeManual: Boolean = false
+    ): Result<String> {
+        return pullMutex.withLock {
+            val client = getOrCreateClient()
+                ?: return@withLock Result.failure(IllegalStateException("请先配置主服务器地址"))
+            val etagToUse = if (forceResetEtag) null else synchronized(stateLock) { lastEtag }
+            val skipHashes = if (forceResetEtag) {
+                emptySet()
+            } else {
+                synchronized(stateLock) {
+                    buildSet {
+                        lastPushedHash?.takeIf { it.isNotBlank() }?.let { add(it.uppercase(Locale.ROOT)) }
+                        pendingLargeAttachment?.hash?.takeIf { it.isNotBlank() }?.let { add(it.uppercase(Locale.ROOT)) }
+                        if (latestAttachment?.localFile?.isFile == true) {
+                            lastPulledAttachmentHash?.takeIf { it.isNotBlank() }?.let { add(it.uppercase(Locale.ROOT)) }
+                        }
+                    }
+                }
+            }
+            val downloadAttachment = forceDownloadAttachment || echoPrefs.scDownloadFiles.getValue()
+            val maxBytes = if (allowOversizeManual) {
+                SyncClipboardClient.MANUAL_MAX_ATTACHMENT_BYTES
+            } else {
+                SyncClipboardClient.AUTO_SYNC_MAX_ATTACHMENT_BYTES
+            }
+            client.pull(
+                lastEtag = etagToUse,
+                downloadAttachment = downloadAttachment,
+                attachmentOutputDir = attachmentCacheDir(),
+                skipAttachmentHashes = skipHashes,
+                maxDownloadBytes = maxBytes,
+                skipOversizeAttachment = !allowOversizeManual
+            ).mapCatching { result ->
+                when (result) {
+                    is SyncClipboardClient.PullResult.NotModified -> {
+                        "远端无变化"
+                    }
+                    is SyncClipboardClient.PullResult.Empty -> {
+                        synchronized(stateLock) { lastEtag = null }
+                        clearPendingLargeIfPresent()
+                        "远端暂无内容"
+                    }
+                    is SyncClipboardClient.PullResult.Updated -> {
+                        synchronized(stateLock) { lastEtag = result.etag }
+                        applyPulledResult(result, forceManualPull = forceResetEtag)
+                    }
+                }
+            }.onFailure { err ->
+                Timber.w(err, "SyncClipboard pull failed")
+                recordStatus("拉取失败：${err.message ?: err.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private suspend fun applyPulledResult(
+        result: SyncClipboardClient.PullResult.Updated,
+        forceManualPull: Boolean
+    ): String {
+        val route = if (result.usedBackup) "备用" else "主"
+        val text = result.resolvedText
+        if (text != null) {
+            clearPendingLargeIfPresent()
+            val textHash = SyncClipboardHash.hashText(text)
+            val currentLocalText = ClipboardManager.lastEntry?.text
+            val skip = synchronized(stateLock) {
+                shouldSkipAutoApplyPulledText(
+                    textHash = textHash,
+                    forceManualPull = forceManualPull,
+                    lastPulledHash = lastPulledHash,
+                    lastPushedHash = lastPushedHash,
+                    currentLocalText = currentLocalText,
+                    pulledText = text
+                )
+            }
+            if (skip) {
+                return "本地剪贴板已是最新"
+            }
+            // 先落防回环记录，再写回系统剪贴板；捕获 Android 1 MB Binder 事务超限避免崩溃
+            synchronized(stateLock) {
+                lastPulledHash = textHash
+                lastPulledAtMs = System.currentTimeMillis()
+            }
+            val clipWriteResult = withContext(Dispatchers.Main) {
+                runCatching {
+                    val clip = ClipData.newPlainText("EchoIME SyncClipboard", text)
+                    appContext.clipboardManager.setPrimaryClip(clip)
+                }
+            }
+            if (clipWriteResult.isFailure) {
+                Timber.w(clipWriteResult.exceptionOrNull(), "Failed to write pulled text to system clipboard")
+                val msg = "远端文本超出系统剪贴板单次写入上限，已跳过"
+                recordStatus(msg)
+                return msg
+            }
+            val msg = "已拉取文本（${route}端点，${text.length} 字）"
+            recordStatus(msg)
+            return msg
+        }
+
+        if (result.attachmentSkippedByHash) {
+            return "远端附件已是最新"
+        }
+
+        if (result.attachmentSkippedOversize) {
+            if (result.payload.isTextType()) {
+                clearPendingLargeIfPresent()
+                val msg = "远端文本超过 10 MB 自动上限，已静默跳过"
+                recordStatus(msg)
+                return msg
+            }
+            val fileName = result.payload.dataName.ifBlank { result.payload.text.ifBlank { "未命名文件" } }
+            val declaredImage = result.payload.type.equals(SyncClipboardPayload.TYPE_IMAGE, ignoreCase = true)
+            val isImg = declaredImage || EchoFileTransferEngine.isImageMimeOrName(null, fileName)
+            val pending = PendingLargeAttachment(
+                fileName = fileName,
+                sizeBytes = result.skippedOversizeBytes,
+                isImage = isImg,
+                hash = result.effectiveHash,
+                detectedAtMs = System.currentTimeMillis()
+            )
+            val changed = synchronized(stateLock) {
+                val prev = pendingLargeAttachment
+                pendingLargeAttachment = pending
+                prev?.hash != pending.hash || prev?.fileName != pending.fileName
+            }
+            if (changed || forceManualPull) {
+                notifyPendingLargeListeners(pending)
+                val sizeText = EchoFileTransferEngine.formatFileSize(result.skippedOversizeBytes)
+                val msg = "远端文件超过 10 MB 未自动下载：$fileName（$sizeText，可在文件传输页按需拉取）"
+                recordStatus(msg)
+                return msg
+            }
+            return "远端大文件等待按需拉取"
+        }
+
+        val streamedFile = result.attachmentFile
+        val bytes = result.attachmentBytes
+        val fileName = result.payload.dataName
+        val savedFile = when {
+            streamedFile != null && streamedFile.isFile -> {
+                pruneOtherCachedAttachments(keepFile = streamedFile)
+                streamedFile
+            }
+            bytes != null && fileName.isNotBlank() -> {
+                saveAttachmentToCache(fileName, bytes)
+            }
+            else -> null
+        }
+
+        if (savedFile != null) {
+            clearPendingLargeIfPresent()
+            val declaredImage = result.payload.type.equals(SyncClipboardPayload.TYPE_IMAGE, ignoreCase = true)
+            val (mimeType, isImage) = EchoFileTransferEngine.resolveEffectiveMimeAndIsImage(
+                file = savedFile,
+                fileName = savedFile.name,
+                declaredImage = declaredImage
+            )
+            val attachment = RemoteAttachment(
+                fileName = savedFile.name,
+                localFile = savedFile,
+                mimeType = mimeType,
+                size = savedFile.length(),
+                isImage = isImage,
+                hash = result.effectiveHash,
+                updatedAtMs = System.currentTimeMillis(),
+                fromBackup = result.usedBackup
+            )
+            val shouldNotify = synchronized(stateLock) {
+                val alreadySeen = result.effectiveHash == lastPulledAttachmentHash ||
+                    result.effectiveHash == lastPushedHash
+                latestAttachment = attachment
+                lastPulledAttachmentHash = result.effectiveHash
+                forceManualPull || !alreadySeen
+            }
+            if (shouldNotify) {
+                notifyAttachmentListeners(attachment)
+            }
+            val sizeText = EchoFileTransferEngine.formatFileSize(savedFile.length())
+            val msg = "已缓存远端附件：${savedFile.name}（$sizeText，${route}端点）"
+            recordStatus(msg)
+            return msg
+        }
+
+        val msg = "远端类型为 ${result.payload.type}（未下载附件）"
+        recordStatus(msg)
+        return msg
+    }
+
+    private fun attachmentCacheDir(): File = File(appContext.cacheDir, EchoFileTransferEngine.SYNCCLIPBOARD_CACHE_DIR)
+
+    private fun saveAttachmentToCache(fileName: String, bytes: ByteArray): File {
+        val cacheDir = attachmentCacheDir()
+        if (!cacheDir.exists()) cacheDir.mkdirs()
+        val safeName = SyncClipboardClient.sanitizeDataName(fileName)
+        val localFileName = EchoFileTransferEngine.sanitizeTransferFileName(safeName)
+            .let { if (it.startsWith(SyncClipboardClient.TEMP_FILE_PREFIX)) "file_$it" else it }
+        val outFile = File(cacheDir, localFileName)
+        val tmpFile = File(cacheDir, "${SyncClipboardClient.TEMP_FILE_PREFIX}${java.util.UUID.randomUUID()}")
+        try {
+            tmpFile.writeBytes(bytes)
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+        } catch (e: Exception) {
+            tmpFile.delete()
+            throw e
+        }
+        pruneOtherCachedAttachments(keepFile = outFile)
+        return outFile
+    }
+
+    /**
+     * 本地仅保留最新一条 SyncClipboard 附件，不保留历史副本。
+     */
+    private fun pruneOtherCachedAttachments(keepFile: File) {
+        val cacheDir = attachmentCacheDir()
+        if (!cacheDir.isDirectory) return
+        val keepCanonical = runCatching { keepFile.canonicalFile }.getOrDefault(keepFile)
+        cacheDir.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val fileCanonical = runCatching { file.canonicalFile }.getOrDefault(file)
+            if (fileCanonical != keepCanonical && !file.name.startsWith(SyncClipboardClient.TEMP_FILE_PREFIX)) {
+                file.delete()
+            }
+        }
+    }
+
+    private fun restoreLatestAttachmentFromDisk(): RemoteAttachment? {
+        val cacheDir = attachmentCacheDir()
+        if (!cacheDir.isDirectory) return null
+        val newest = cacheDir.listFiles()
+            ?.filter { it.isFile && !it.name.startsWith(SyncClipboardClient.TEMP_FILE_PREFIX) }
+            ?.maxByOrNull { it.lastModified() }
+            ?: return null
+        val (mimeType, isImage) = EchoFileTransferEngine.resolveEffectiveMimeAndIsImage(
+            file = newest,
+            fileName = newest.name,
+            declaredImage = false
+        )
+        return RemoteAttachment(
+            fileName = newest.name,
+            localFile = newest,
+            mimeType = mimeType,
+            size = newest.length(),
+            isImage = isImage,
+            hash = "",
+            updatedAtMs = newest.lastModified(),
+            fromBackup = false
+        )
+    }
+
+    private fun notifyAttachmentListeners(attachment: RemoteAttachment?) {
+        val snapshot = synchronized(stateLock) {
+            if (attachmentListeners.isEmpty()) emptyList() else attachmentListeners.toList()
+        }
+        if (snapshot.isEmpty()) return
+        scope.launch(Dispatchers.Main) {
+            for (listener in snapshot) {
+                runCatching { listener.onAttachmentUpdate(attachment) }
+                    .onFailure { Timber.w(it, "Attachment update listener failed") }
+            }
+        }
+    }
+
+    private fun clearPendingLargeIfPresent() {
+        val had = synchronized(stateLock) {
+            val prev = pendingLargeAttachment
+            pendingLargeAttachment = null
+            prev != null
+        }
+        if (had) {
+            notifyPendingLargeListeners(null)
+        }
+    }
+
+    private fun notifyPendingLargeListeners(pending: PendingLargeAttachment?) {
+        val snapshot = synchronized(stateLock) {
+            if (pendingLargeListeners.isEmpty()) emptyList() else pendingLargeListeners.toList()
+        }
+        if (snapshot.isEmpty()) return
+        scope.launch(Dispatchers.Main) {
+            for (listener in snapshot) {
+                runCatching { listener.onPendingLargeUpdate(pending) }
+                    .onFailure { Timber.w(it, "PendingLarge update listener failed") }
+            }
+        }
+    }
+
+    private fun currentConfig(): EndpointConfig = EndpointConfig(
+        primaryUrl = echoPrefs.scPrimaryUrl.getValue(),
+        backupUrl = echoPrefs.scBackupUrl.getValue(),
+        username = echoPrefs.scUsername.getValue(),
+        password = echoPrefs.scPassword.getValue()
+    )
+
+    private fun getOrCreateClient(): SyncClipboardClient? {
+        val config = currentConfig()
+        if (!config.isConfigured()) return null
+        synchronized(stateLock) {
+            if (cachedConfig != config || cachedClient == null) {
+                cachedConfig = config
+                cachedClient = SyncClipboardClient(config, EchoHttpClients.transfer)
+                lastEtag = null
+            }
+            return cachedClient
+        }
+    }
+
+    private fun resetClientState() {
+        synchronized(stateLock) {
+            cachedConfig = null
+            cachedClient = null
+            lastEtag = null
+        }
+    }
+
+    private fun recordStatus(message: String) {
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        echoPrefs.scLastStatus.setValue("[$ts] $message")
+    }
+}

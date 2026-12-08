@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="syncclipboard"
+        path="echoime_syncclipboard/" />
+    <cache-path
+        name="transfer"
+        path="echoime_transfer/" />
+    <external-files-path
+        name="saved_pictures"
+        path="Pictures/EchoIME/" />
+    <external-files-path
+        name="saved_downloads"
+        path="Download/EchoIME/" />
+</paths>

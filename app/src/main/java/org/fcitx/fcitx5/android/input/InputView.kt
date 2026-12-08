@@ -25,6 +25,7 @@ import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceProvider
 import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.echoime.voice.EchoVoiceController
 import org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent
 import org.fcitx.fcitx5.android.input.broadcast.InputBroadcaster
 import org.fcitx.fcitx5.android.input.broadcast.PreeditEmptyStateComponent
@@ -103,6 +104,7 @@ class InputView(
     private val preeditEmptyState = PreeditEmptyStateComponent()
     private val preedit = PreeditComponent()
     private val commonKeyActionListener = CommonKeyActionListener()
+    private val echoVoice = EchoVoiceController()
     private val windowManager = InputWindowManager()
     private val kawaiiBar = KawaiiBarComponent()
     private val horizontalCandidate = HorizontalCandidateComponent()
@@ -124,6 +126,7 @@ class InputView(
         scope += preeditEmptyState
         scope += preedit
         scope += commonKeyActionListener
+        scope += echoVoice
         scope += windowManager
         scope += kawaiiBar
         scope += horizontalCandidate
@@ -254,6 +257,12 @@ class InputView(
                  * set start and end constrain in [updateKeyboardSize]
                  */
             })
+            add(echoVoice.overlayUi.root, lParams {
+                below(kawaiiBar.view)
+                above(bottomPaddingSpace)
+                startOfParent()
+                endOfParent()
+            })
             add(bottomPaddingSpace, lParams {
                 startToEndOf(leftPaddingSpace)
                 endToStartOf(rightPaddingSpace)
@@ -383,6 +392,7 @@ class InputView(
     }
 
     override fun onDetachedFromWindow() {
+        echoVoice.release()
         advancedPrefs.unregisterOnChangeListener(onKeyboardSizeChangeListener)
         keyboardPrefs.unregisterOnChangeListener(onKeyboardSizeChangeListener)
         // clear DynamicScope, implies that InputView should not be attached again after detached.

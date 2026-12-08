@@ -6,5 +6,8 @@ package org.fcitx.fcitx5.android.ui.main.settings.behavior
 
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceFragment
+import org.fcitx.fcitx5.android.echoime.ui.EchoHelpCatalog
 
-class ClipboardSettingsFragment: ManagedPreferenceFragment(AppPrefs.getInstance().clipboard)
+class ClipboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance().clipboard) {
+    override fun sectionHelp() = EchoHelpCatalog.CLIPBOARD
+}

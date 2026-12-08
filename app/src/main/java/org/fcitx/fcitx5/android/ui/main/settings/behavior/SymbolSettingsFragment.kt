@@ -7,5 +7,8 @@ package org.fcitx.fcitx5.android.ui.main.settings.behavior
 
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceFragment
+import org.fcitx.fcitx5.android.echoime.ui.EchoHelpCatalog
 
-class SymbolSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance().symbols)
+class SymbolSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance().symbols) {
+    override fun sectionHelp() = EchoHelpCatalog.SYMBOLS
+}

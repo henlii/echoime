@@ -1,0 +1,58 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
+ */
+#![cfg(not(windows))]
+
+use crate::state::AppState;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum ClipboardContent {
+    Text(String),
+    PngImage(Vec<u8>),
+    SingleFile(PathBuf),
+}
+
+#[allow(dead_code)]
+pub enum TrayAction {
+    OpenUi,
+    SyncRime,
+    PullClipboard,
+    OpenDownloads,
+    TogglePause,
+    ClipboardChanged,
+    Exit,
+}
+
+pub struct SingleInstanceGuard;
+
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard)
+}
+
+pub fn open_ui_window(_port: u16, _token: &str) {}
+pub fn open_folder(_path: &Path) {}
+pub fn show_balloon(_title: &str, _body: &str) {}
+pub fn request_tray_quit() {}
+
+pub fn read_clipboard_content(_max_bytes: u64) -> Option<ClipboardContent> {
+    None
+}
+pub fn write_clipboard_text(_text: &str) -> bool {
+    false
+}
+pub fn write_clipboard_image_file(_path: &Path) -> bool {
+    false
+}
+
+pub fn run_tray_and_clipboard_loop(
+    state: Arc<AppState>,
+    _action_tx: std::sync::mpsc::Sender<TrayAction>,
+) {
+    while !state.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}

@@ -4,6 +4,7 @@
     xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:background="@color/echo_canvas"
     tools:context=".ui.setup.SetupActivity">
 
     <androidx.viewpager2.widget.ViewPager2
@@ -20,7 +21,14 @@
         android:id="@+id/skip_button"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:layout_marginEnd="12dp"
         android:background="?android:attr/selectableItemBackground"
+        android:minWidth="64dp"
+        android:paddingHorizontal="14dp"
+        android:textAllCaps="false"
+        android:textColor="@color/echo_text_secondary"
+        android:textSize="14sp"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
@@ -28,7 +36,15 @@
         android:id="@+id/next_button"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginEnd="16dp"
+        android:layout_marginBottom="16dp"
         android:background="?android:attr/selectableItemBackground"
+        android:minWidth="72dp"
+        android:paddingHorizontal="16dp"
+        android:textAllCaps="false"
+        android:textColor="@color/echo_brand"
+        android:textSize="15sp"
+        android:textStyle="bold"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
@@ -36,7 +52,14 @@
         android:id="@+id/prev_button"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginStart="16dp"
+        android:layout_marginBottom="16dp"
         android:background="?android:attr/selectableItemBackground"
+        android:minWidth="72dp"
+        android:paddingHorizontal="16dp"
+        android:textAllCaps="false"
+        android:textColor="@color/echo_text_secondary"
+        android:textSize="15sp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintStart_toStartOf="parent" />
 </androidx.constraintlayout.widget.ConstraintLayout>

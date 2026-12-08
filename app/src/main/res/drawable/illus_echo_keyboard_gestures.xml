@@ -1,0 +1,61 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="140dp"
+    android:viewportWidth="320"
+    android:viewportHeight="140">
+    <!-- 背景画布 -->
+    <path
+        android:fillColor="@color/echo_illus_bg"
+        android:pathData="M14,0 H306 A14,14 0 0 1 320,14 V126 A14,14 0 0 1 306,140 H14 A14,14 0 0 1 0,126 V14 A14,14 0 0 1 14,0 Z" />
+
+    <!-- 左侧：单个字母键双向滑动示意 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_illus_stroke"
+        android:strokeWidth="1.5"
+        android:pathData="M34,38 H90 A10,10 0 0 1 100,48 V94 A10,10 0 0 1 90,104 H34 A10,10 0 0 1 24,94 V48 A10,10 0 0 1 34,38 Z" />
+    <!-- 上滑绿色箭头（出大写） -->
+    <path
+        android:fillColor="@color/echo_brand"
+        android:pathData="M62,14 L71,26 H65.5 V34 H58.5 V26 H53 Z" />
+    <!-- 下滑蓝色箭头（出数字/符号） -->
+    <path
+        android:fillColor="@color/echo_illus_accent_blue"
+        android:pathData="M62,126 L53,114 H58.5 V106 H65.5 V114 H71 Z" />
+    <!-- 键帽内主字母示意圆环（Q）与底部数字块 -->
+    <path
+        android:strokeColor="@color/echo_text_primary"
+        android:strokeWidth="2.4"
+        android:pathData="M62,53 A11,11 0 1 0 62,75 A11,11 0 1 0 62,53 M67,70 L73,76" />
+    <path
+        android:fillColor="@color/echo_illus_accent_blue"
+        android:pathData="M56,85 H68 A3,3 0 0 1 71,88 V92 A3,3 0 0 1 68,95 H56 A3,3 0 0 1 53,92 V88 A3,3 0 0 1 56,85 Z" />
+
+    <!-- 右侧：底栏 6 键微信风排布示意 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_illus_stroke"
+        android:strokeWidth="1.5"
+        android:pathData="M126,24 H296 A10,10 0 0 1 306,34 V106 A10,10 0 0 1 296,116 H126 A10,10 0 0 1 116,106 V34 A10,10 0 0 1 126,24 Z" />
+    <!-- 顶部模拟候选栏 -->
+    <path
+        android:fillColor="@color/echo_brand_soft"
+        android:pathData="M130,34 H176 A6,6 0 0 1 182,40 V48 A6,6 0 0 1 176,54 H130 A6,6 0 0 1 124,48 V40 A6,6 0 0 1 130,34 Z" />
+    <path
+        android:fillColor="@color/echo_divider"
+        android:pathData="M192,37 H232 A5,5 0 0 1 237,42 V46 A5,5 0 0 1 232,51 H192 A5,5 0 0 1 187,46 V42 A5,5 0 0 1 192,37 Z" />
+    <path
+        android:fillColor="@color/echo_divider"
+        android:pathData="M247,37 H288 A5,5 0 0 1 293,42 V46 A5,5 0 0 1 288,51 H247 A5,5 0 0 1 242,46 V42 A5,5 0 0 1 247,37 Z" />
+    <!-- 底部 6 键：符 / 123 / 中英 / 空格 / ，。 / 绿发送 -->
+    <path android:fillColor="@color/echo_border" android:pathData="M127,72 H147 A4,4 0 0 1 151,76 V100 A4,4 0 0 1 147,104 H127 A4,4 0 0 1 123,100 V76 A4,4 0 0 1 127,72 Z" />
+    <path android:fillColor="@color/echo_border" android:pathData="M157,72 H177 A4,4 0 0 1 181,76 V100 A4,4 0 0 1 177,104 H157 A4,4 0 0 1 153,100 V76 A4,4 0 0 1 157,72 Z" />
+    <path android:fillColor="@color/echo_brand_soft" android:strokeColor="@color/echo_brand" android:strokeWidth="1.2" android:pathData="M187,72 H207 A4,4 0 0 1 211,76 V100 A4,4 0 0 1 207,104 H187 A4,4 0 0 1 183,100 V76 A4,4 0 0 1 187,72 Z" />
+    <path android:fillColor="@color/echo_illus_bg" android:strokeColor="@color/echo_illus_stroke" android:strokeWidth="1.2" android:pathData="M217,72 H251 A4,4 0 0 1 255,76 V100 A4,4 0 0 1 251,104 H217 A4,4 0 0 1 213,100 V76 A4,4 0 0 1 217,72 Z" />
+    <!-- 空格左右移光标双箭头 -->
+    <path android:fillColor="@color/echo_brand" android:pathData="M220,88 L226,84 V86.8 H242 V84 L248,88 L242,92 V89.2 H226 V92 Z" />
+    <!-- 逗号/句号键 -->
+    <path android:fillColor="@color/echo_border" android:pathData="M261,72 H273 A4,4 0 0 1 277,76 V100 A4,4 0 0 1 273,104 H261 A4,4 0 0 1 257,100 V76 A4,4 0 0 1 261,72 Z" />
+    <!-- 绿色发送键 -->
+    <path android:fillColor="@color/echo_brand" android:pathData="M283,72 H297 A4,4 0 0 1 301,76 V100 A4,4 0 0 1 297,104 H283 A4,4 0 0 1 279,100 V76 A4,4 0 0 1 283,72 Z" />
+</vector>

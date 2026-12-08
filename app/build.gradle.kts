@@ -13,7 +13,7 @@ android {
     namespace = "org.fcitx.fcitx5.android"
 
     defaultConfig {
-        applicationId = "org.fcitx.fcitx5.android"
+        applicationId = "io.github.henlii.echoime"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         @Suppress("UnstableApiUsage")
@@ -27,7 +27,9 @@ android {
                     // android specific modules
                     "androidfrontend",
                     "androidkeyboard",
-                    "androidnotification"
+                    "androidnotification",
+                    // embedded rime addon
+                    "rime"
                 )
             }
         }
@@ -72,6 +74,11 @@ fcitxComponent {
     installPrebuiltAssets = true
 }
 
+generateDataDescriptor {
+    excludes.add("echoime/rime-ice.zip")
+    symlinks.put("usr/share/rime-data/opencc", "usr/share/opencc")
+}
+
 ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
@@ -107,6 +114,8 @@ dependencies {
     implementation(libs.androidx.room.paging)
     implementation(libs.androidx.startup)
     implementation(libs.androidx.viewpager2)
+    implementation(libs.androidx.work.runtime)
+    implementation(libs.okhttp)
     implementation(libs.material)
     implementation(libs.arrow.core)
     implementation(libs.arrow.functions)
@@ -125,6 +134,7 @@ dependencies {
     implementation(libs.splitties.views.recyclerview)
     implementation(libs.aboutlibraries.core)
     testImplementation(libs.junit)
+    testImplementation(libs.okhttp.mockwebserver)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.rules)
     androidTestImplementation(libs.androidx.lifecycle.testing)

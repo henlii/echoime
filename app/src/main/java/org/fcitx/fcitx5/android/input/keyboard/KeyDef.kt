@@ -42,7 +42,9 @@ open class KeyDef(
             border: Border = Border.Default,
             margin: Boolean = true,
             viewId: Int = -1,
-            soundEffect: InputFeedbacks.SoundEffect = InputFeedbacks.SoundEffect.Standard
+            soundEffect: InputFeedbacks.SoundEffect = InputFeedbacks.SoundEffect.Standard,
+            @DrawableRes
+            val centerIconRes: Int = 0
         ) : Appearance(percentWidth, variant, border, margin, viewId, soundEffect)
 
         class AltText(
@@ -59,6 +61,9 @@ open class KeyDef(
             border: Border = Border.Default,
             margin: Boolean = true,
             viewId: Int = -1,
+            val altOnTop: Boolean = false,
+            val altTopCentered: Boolean = false,
+            val altDiagonal: Boolean = false
         ) : Text(displayText, textSize, textStyle, percentWidth, variant, border, margin, viewId)
 
         class Image(
@@ -107,6 +112,14 @@ open class KeyDef(
             val action: KeyAction
         ) : Behavior()
 
+        class SwipeUp(
+            val action: KeyAction
+        ) : Behavior()
+
+        class SwipeDown(
+            val action: KeyAction
+        ) : Behavior()
+
         class DoubleTap(
             val action: KeyAction
         ) : Behavior()
@@ -115,7 +128,14 @@ open class KeyDef(
     sealed class Popup {
         open class Preview(val content: String) : Popup()
 
-        class AltPreview(content: String, val alternative: String) : Preview(content)
+        class AltPreview(
+            content: String,
+            val alternative: String,
+            val swipeUpContent: String? = null,
+            val transformSwipeUp: Boolean = true,
+            val swipeDownContent: String? = null,
+            val transformSwipeDown: Boolean = true
+        ) : Preview(content)
 
         sealed class Keyboard : Popup() {
             data class Preset(val label: String, val transformPunctuation: Boolean = true) :

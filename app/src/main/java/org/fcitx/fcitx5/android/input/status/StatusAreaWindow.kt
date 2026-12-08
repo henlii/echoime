@@ -1,49 +1,46 @@
 /*
  * SPDX-License-Identifier: LGPL-2.1-or-later
- * SPDX-FileCopyrightText: Copyright 2021-2025 Fcitx5 for Android Contributors
+ * SPDX-FileCopyrightText: Copyright 2021-2026 Fcitx5 for Android Contributors
  */
 package org.fcitx.fcitx5.android.input.status
 
-import android.os.Build
+import android.annotation.SuppressLint
+import android.content.res.ColorStateList
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.PopupMenu
-import android.widget.Toast
-import androidx.core.text.buildSpannedString
-import androidx.core.text.color
+import android.widget.TextView
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.ItemTouchHelper
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.Action
-import org.fcitx.fcitx5.android.core.SubtypeManager
 import org.fcitx.fcitx5.android.daemon.FcitxConnection
 import org.fcitx.fcitx5.android.daemon.launchOnReady
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.echoime.ui.EchoToolbarCatalog
+import org.fcitx.fcitx5.android.echoime.voice.EchoVoiceController
 import org.fcitx.fcitx5.android.input.FcitxInputMethodService
-import org.fcitx.fcitx5.android.input.bar.ui.ToolButton
 import org.fcitx.fcitx5.android.input.broadcast.InputBroadcastReceiver
 import org.fcitx.fcitx5.android.input.dependency.fcitx
 import org.fcitx.fcitx5.android.input.dependency.inputMethodService
 import org.fcitx.fcitx5.android.input.dependency.theme
-import org.fcitx.fcitx5.android.input.editorinfo.EditorInfoWindow
-import org.fcitx.fcitx5.android.input.status.StatusAreaEntry.Android.Type.InputMethod
-import org.fcitx.fcitx5.android.input.status.StatusAreaEntry.Android.Type.Keyboard
-import org.fcitx.fcitx5.android.input.status.StatusAreaEntry.Android.Type.ReloadConfig
-import org.fcitx.fcitx5.android.input.status.StatusAreaEntry.Android.Type.ThemeList
 import org.fcitx.fcitx5.android.input.wm.InputWindow
 import org.fcitx.fcitx5.android.input.wm.InputWindowManager
-import org.fcitx.fcitx5.android.utils.AppUtil
-import org.fcitx.fcitx5.android.utils.DeviceUtil
 import org.fcitx.fcitx5.android.utils.alpha
 import org.mechdancer.dependency.manager.must
 import splitties.dimensions.dp
-import splitties.resources.styledColor
 import splitties.views.backgroundColor
-import splitties.views.dsl.core.add
-import splitties.views.dsl.core.horizontalLayout
-import splitties.views.dsl.core.lParams
-import splitties.views.dsl.recyclerview.recyclerView
-import splitties.views.recyclerview.gridLayoutManager
 
 class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     InputBroadcastReceiver {
@@ -52,161 +49,330 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     private val fcitx: FcitxConnection by manager.fcitx()
     private val theme by manager.theme()
     private val windowManager: InputWindowManager by manager.must()
+    private val echoVoice: EchoVoiceController by manager.must()
 
-    private val editorInfoInspector by AppPrefs.getInstance().internal.editorInfoInspector
-
-    private val staticEntries by lazy {
-        arrayOf(
-            StatusAreaEntry.Android(
-                context.getString(R.string.theme),
-                R.drawable.ic_baseline_palette_24,
-                ThemeList
-            ),
-            StatusAreaEntry.Android(
-                context.getString(R.string.input_method_options),
-                R.drawable.ic_baseline_language_24,
-                InputMethod
-            ),
-            StatusAreaEntry.Android(
-                context.getString(R.string.reload_config),
-                R.drawable.ic_baseline_sync_24,
-                ReloadConfig
-            ),
-            StatusAreaEntry.Android(
-                context.getString(R.string.virtual_keyboard),
-                R.drawable.ic_baseline_keyboard_24,
-                Keyboard
-            )
-        )
-    }
-
-    private fun activateAction(action: Action) {
-        fcitx.launchOnReady {
-            it.activateAction(action.id)
-        }
-    }
-
-    var popupMenu: PopupMenu? = null
-
-    private val adapter: StatusAreaAdapter by lazy {
-        object : StatusAreaAdapter() {
-            override fun onItemClick(view: View, entry: StatusAreaEntry) {
-                when (entry) {
-                    is StatusAreaEntry.Fcitx -> {
-                        val actions = entry.action.menu
-                        if (actions.isNullOrEmpty()) {
-                            activateAction(entry.action)
-                            return
-                        }
-                        val popup = PopupMenu(context, view)
-                        val menu = popup.menu
-                        val hasDivider =
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !DeviceUtil.isHMOS && !DeviceUtil.isHonorMagicOS) {
-                                menu.setGroupDividerEnabled(true)
-                                true
-                            } else {
-                                false
-                            }
-                        var groupId = 0 // Menu.NONE; ungrouped
-                        actions.forEach {
-                            if (it.isSeparator) {
-                                if (hasDivider) {
-                                    groupId++
-                                } else {
-                                    val dividerString = buildSpannedString {
-                                        color(context.styledColor(android.R.attr.colorForeground).alpha(0.4f)) {
-                                            append("──────────")
-                                        }
-                                    }
-                                    menu.add(groupId, 0, 0, dividerString).apply {
-                                        isEnabled = false
-                                    }
-                                }
-                            } else {
-                                menu.add(groupId, 0, 0, it.shortText).apply {
-                                    setOnMenuItemClickListener { _ ->
-                                        activateAction(it)
-                                        true
-                                    }
-                                }
-                            }
-                        }
-                        popupMenu?.dismiss()
-                        popupMenu = popup
-                        popup.show()
-                    }
-                    is StatusAreaEntry.Android -> when (entry.type) {
-                        InputMethod -> fcitx.runImmediately { inputMethodEntryCached }.let {
-                            AppUtil.launchMainToInputMethodConfig(
-                                context, it.uniqueName, it.displayName
-                            )
-                        }
-                        ReloadConfig -> fcitx.launchOnReady { f ->
-                            f.reloadConfig()
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                                SubtypeManager.syncWith(f.enabledIme())
-                            }
-                            service.lifecycleScope.launch {
-                                Toast.makeText(service, R.string.done, Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                        Keyboard -> AppUtil.launchMainToKeyboard(context)
-                        ThemeList -> AppUtil.launchMainToThemeList(context)
-                    }
-                }
-            }
-
-            override val theme = this@StatusAreaWindow.theme
-        }
-    }
-
+    private val prefs = AppPrefs.getInstance()
+    private val editorInfoInspector by prefs.internal.editorInfoInspector
+    private val toolbarPinnedIds = prefs.internal.toolbarPinnedIds
     private val keyBorder by ThemeManager.prefs.keyBorder
 
-    val view by lazy {
-        context.recyclerView {
+    override val title: String
+        get() = context.getString(R.string.echo_toolbar_panel_title)
+
+    override val returnButtonIcon: Int
+        get() = R.drawable.ic_baseline_expand_less_24
+
+    private var cachedActions: Array<Action> = emptyArray()
+    private var allItems: List<EchoToolbarCatalog.ToolbarItem> = emptyList()
+    private var pinnedIds: List<String> = emptyList()
+    private var editMode: Boolean = false
+    var popupMenu: PopupMenu? = null
+
+    private fun savePinnedIds(newIds: List<String>) {
+        pinnedIds = newIds
+        toolbarPinnedIds.setValue(EchoToolbarCatalog.serializePinnedIds(newIds))
+        refreshEditLists()
+    }
+
+    private val normalGridAdapter = object : RecyclerView.Adapter<NormalTileHolder>() {
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): NormalTileHolder {
+            return NormalTileHolder(createTileView(showBadge = false))
+        }
+
+        override fun onBindViewHolder(holder: NormalTileHolder, position: Int) {
+            val item = allItems[position]
+            holder.bind(item, isPinned = false, showBadge = false)
+            holder.itemView.setOnClickListener { anchor ->
+                EchoToolbarCatalog.executeItem(
+                    item = item,
+                    anchor = anchor,
+                    context = context,
+                    service = service,
+                    fcitx = fcitx,
+                    windowManager = windowManager,
+                    voiceController = echoVoice,
+                    onPopupCreated = { menu ->
+                        popupMenu?.dismiss()
+                        popupMenu = menu
+                    }
+                )
+            }
+            holder.itemView.setOnLongClickListener {
+                EchoToolbarCatalog.executeLongClick(item, service)
+            }
+        }
+
+        override fun getItemCount(): Int = allItems.size
+    }
+
+    private var pinnedItems: List<EchoToolbarCatalog.ToolbarItem> = emptyList()
+
+    private val pinnedStripAdapter = object : RecyclerView.Adapter<PinnedCapsuleHolder>() {
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PinnedCapsuleHolder {
+            return PinnedCapsuleHolder(createPinnedCapsuleView())
+        }
+
+        override fun onBindViewHolder(holder: PinnedCapsuleHolder, position: Int) {
+            val item = pinnedItems[position]
+            holder.bind(item)
+            holder.itemView.setOnClickListener {
+                savePinnedIds(EchoToolbarCatalog.togglePinnedId(pinnedIds, item.id))
+            }
+        }
+
+        override fun getItemCount(): Int = pinnedItems.size
+    }
+
+    private val editAllGridAdapter = object : RecyclerView.Adapter<NormalTileHolder>() {
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): NormalTileHolder {
+            return NormalTileHolder(createTileView(showBadge = true))
+        }
+
+        override fun onBindViewHolder(holder: NormalTileHolder, position: Int) {
+            val item = allItems[position]
+            val pinned = item.id in pinnedIds
+            holder.bind(item, isPinned = pinned, showBadge = true)
+            holder.itemView.setOnClickListener {
+                savePinnedIds(EchoToolbarCatalog.togglePinnedId(pinnedIds, item.id))
+            }
+        }
+
+        override fun getItemCount(): Int = allItems.size
+    }
+
+    private val normalGridView by lazy {
+        RecyclerView(context).apply {
+            layoutManager = GridLayoutManager(context, 4)
+            adapter = normalGridAdapter
+            setPadding(context.dp(6), context.dp(6), context.dp(6), context.dp(6))
+            clipToPadding = false
+        }
+    }
+
+    private val pinnedEmptyHint by lazy {
+        TextView(context).apply {
+            text = context.getString(R.string.echo_toolbar_pinned_empty)
+            textSize = 12f
+            setTextColor(theme.candidateCommentColor)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dp(12), context.dp(6), context.dp(12), context.dp(6))
+            visibility = View.GONE
+        }
+    }
+
+    private val pinnedStripRecycler by lazy {
+        RecyclerView(context).apply {
+            layoutManager = LinearLayoutManager(context, LinearLayoutManager.HORIZONTAL, false)
+            adapter = pinnedStripAdapter
+            setPadding(context.dp(8), context.dp(4), context.dp(8), context.dp(4))
+            clipToPadding = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
+                ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT,
+                0
+            ) {
+                override fun onMove(
+                    recyclerView: RecyclerView,
+                    viewHolder: RecyclerView.ViewHolder,
+                    target: RecyclerView.ViewHolder
+                ): Boolean {
+                    val from = viewHolder.bindingAdapterPosition
+                    val to = target.bindingAdapterPosition
+                    if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION) return false
+                    if (from !in pinnedItems.indices || to !in pinnedItems.indices) return false
+                    val fromIdIndex = pinnedIds.indexOf(pinnedItems[from].id)
+                    val toIdIndex = pinnedIds.indexOf(pinnedItems[to].id)
+                    if (fromIdIndex < 0 || toIdIndex < 0) return false
+                    pinnedIds = EchoToolbarCatalog.movePinnedId(pinnedIds, fromIdIndex, toIdIndex)
+                    pinnedItems = EchoToolbarCatalog.resolvePinnedItems(allItems, pinnedIds)
+                    pinnedStripAdapter.notifyItemMoved(from, to)
+                    toolbarPinnedIds.setValue(EchoToolbarCatalog.serializePinnedIds(pinnedIds))
+                    return true
+                }
+
+                override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {}
+            }).attachToRecyclerView(this)
+        }
+    }
+
+    private val editAllGridView by lazy {
+        RecyclerView(context).apply {
+            layoutManager = GridLayoutManager(context, 4)
+            adapter = editAllGridAdapter
+            setPadding(context.dp(6), context.dp(2), context.dp(6), context.dp(6))
+            clipToPadding = false
+        }
+    }
+
+    private val editContainer by lazy {
+        LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(createSectionHeader(context.getString(R.string.echo_toolbar_pinned_hint)))
+            addView(
+                FrameLayout(context).apply {
+                    addView(
+                        pinnedStripRecycler,
+                        FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            context.dp(42)
+                        )
+                    )
+                    addView(
+                        pinnedEmptyHint,
+                        FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            context.dp(42)
+                        )
+                    )
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    context.dp(42)
+                )
+            )
+            addView(createSectionHeader(context.getString(R.string.echo_toolbar_all_hint)))
+            addView(
+                editAllGridView,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
+            )
+        }
+    }
+
+    val view: FrameLayout by lazy {
+        FrameLayout(context).apply {
             if (!keyBorder) {
                 backgroundColor = theme.barColor
             }
-            layoutManager = gridLayoutManager(4)
-            adapter = this@StatusAreaWindow.adapter
+            addView(
+                normalGridView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            addView(
+                editContainer,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
         }
     }
 
-    override fun onStatusAreaUpdate(actions: Array<Action>) {
-        adapter.entries = arrayOf(
-            *staticEntries,
-            *Array(actions.size) { StatusAreaEntry.fromAction(actions[it]) }
-        )
-    }
-
-    override fun onCreateView() = view
-
-    private val editorInfoButton by lazy {
-        ToolButton(context, R.drawable.ic_baseline_info_24, theme).apply {
-            contentDescription = context.getString(R.string.editor_info_inspector)
-            setOnClickListener { windowManager.attachWindow(EditorInfoWindow()) }
+    private val editModeButton by lazy {
+        createBarCapsuleButton(
+            text = context.getString(R.string.echo_toolbar_edit),
+            iconRes = R.drawable.ic_baseline_edit_24,
+            accent = false
+        ) {
+            setEditMode(true)
         }
     }
 
-    private val settingsButton by lazy {
-        ToolButton(context, R.drawable.ic_baseline_settings_24, theme).apply {
-            contentDescription = context.getString(R.string.open_input_method_settings)
-            setOnClickListener { AppUtil.launchMain(context) }
+    private val resetButton by lazy {
+        createBarCapsuleButton(
+            text = context.getString(R.string.echo_toolbar_reset),
+            iconRes = 0,
+            accent = false
+        ) {
+            savePinnedIds(EchoToolbarCatalog.parsePinnedIds(EchoToolbarCatalog.DEFAULT_PINNED_IDS))
+        }.apply {
+            visibility = View.GONE
+        }
+    }
+
+    private val doneButton by lazy {
+        createBarCapsuleButton(
+            text = context.getString(R.string.echo_toolbar_done),
+            iconRes = R.drawable.ic_baseline_done_24,
+            accent = true
+        ) {
+            setEditMode(false)
+        }.apply {
+            visibility = View.GONE
         }
     }
 
     private val barExtension by lazy {
-        context.horizontalLayout {
-            if (editorInfoInspector) {
-                add(editorInfoButton, lParams(dp(40), dp(40)))
-            }
-            add(settingsButton, lParams(dp(40), dp(40)))
+        LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                resetButton,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    context.dp(32)
+                ).apply { marginEnd = context.dp(6) }
+            )
+            addView(
+                editModeButton,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    context.dp(32)
+                )
+            )
+            addView(
+                doneButton,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    context.dp(32)
+                )
+            )
         }
     }
+
+    private fun setEditMode(enabled: Boolean) {
+        editMode = enabled
+        normalGridView.visibility = if (enabled) View.GONE else View.VISIBLE
+        editContainer.visibility = if (enabled) View.VISIBLE else View.GONE
+        editModeButton.visibility = if (enabled) View.GONE else View.VISIBLE
+        resetButton.visibility = if (enabled) View.VISIBLE else View.GONE
+        doneButton.visibility = if (enabled) View.VISIBLE else View.GONE
+        if (enabled) {
+            pinnedIds = EchoToolbarCatalog.parsePinnedIds(toolbarPinnedIds.getValue())
+            refreshEditLists()
+        }
+    }
+
+    @SuppressLint("NotifyDataSetChanged")
+    private fun refreshAllLists() {
+        allItems = EchoToolbarCatalog.buildAllItems(
+            context,
+            cachedActions,
+            includeEditorInfo = editorInfoInspector
+        )
+        pinnedIds = EchoToolbarCatalog.parsePinnedIds(toolbarPinnedIds.getValue())
+        normalGridAdapter.notifyDataSetChanged()
+        refreshEditLists()
+    }
+
+    @SuppressLint("NotifyDataSetChanged")
+    private fun refreshEditLists() {
+        pinnedItems = EchoToolbarCatalog.resolvePinnedItems(allItems, pinnedIds)
+        pinnedStripAdapter.notifyDataSetChanged()
+        pinnedEmptyHint.visibility = if (pinnedItems.isEmpty()) View.VISIBLE else View.GONE
+        pinnedStripRecycler.visibility = if (pinnedItems.isEmpty()) View.INVISIBLE else View.VISIBLE
+        editAllGridAdapter.notifyDataSetChanged()
+    }
+
+    override fun onStatusAreaUpdate(actions: Array<Action>) {
+        cachedActions = actions
+        refreshAllLists()
+    }
+
+    override fun onCreateView() = view
 
     override fun onCreateBarExtension() = barExtension
 
     override fun onAttached() {
+        setEditMode(false)
+        refreshAllLists()
         fcitx.launchOnReady {
             val data = it.statusArea()
             service.lifecycleScope.launch {
@@ -218,5 +384,265 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     override fun onDetached() {
         popupMenu?.dismiss()
         popupMenu = null
+    }
+
+    private fun createSectionHeader(text: String): TextView = TextView(context).apply {
+        this.text = text
+        textSize = 11.5f
+        setTextColor(theme.candidateCommentColor)
+        setPadding(context.dp(12), context.dp(6), context.dp(12), context.dp(2))
+    }
+
+    private fun createBarCapsuleButton(
+        text: String,
+        iconRes: Int,
+        accent: Boolean,
+        onClick: () -> Unit
+    ): View {
+        val themeAccent = theme.accentKeyBackgroundColor
+        val fill = if (accent) {
+            theme.genericActiveBackgroundColor
+        } else {
+            EchoToolbarCatalog.blendColor(
+                theme.keyBackgroundColor,
+                themeAccent,
+                if (theme.isDark) 0.18f else 0.10f
+            )
+        }
+        val iconFg = if (accent) theme.genericActiveForegroundColor else themeAccent
+        val textFg = if (accent) theme.genericActiveForegroundColor else theme.keyTextColor
+        val stroke = if (accent) theme.genericActiveBackgroundColor else themeAccent.alpha(0.32f)
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            setPadding(context.dp(10), 0, context.dp(10), 0)
+            background = EchoToolbarCatalog.createCapsuleBackground(
+                context,
+                fillColor = fill,
+                strokeColor = stroke,
+                rippleColor = theme.keyPressHighlightColor
+            )
+            if (iconRes != 0) {
+                addView(
+                    ImageView(context).apply {
+                        setImageResource(iconRes)
+                        imageTintList = ColorStateList.valueOf(iconFg)
+                    },
+                    LinearLayout.LayoutParams(context.dp(15), context.dp(15)).apply {
+                        marginEnd = context.dp(4)
+                    }
+                )
+            }
+            addView(TextView(context).apply {
+                this.text = text
+                textSize = 12f
+                setTextColor(textFg)
+                setTypeface(typeface, if (accent) Typeface.BOLD else Typeface.NORMAL)
+            })
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun createTileView(showBadge: Boolean): TileViews {
+        val root = FrameLayout(context).apply {
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(80))
+            setPadding(context.dp(4), context.dp(4), context.dp(4), context.dp(4))
+        }
+        val iconCircle = FrameLayout(context).apply {
+            background = EchoToolbarCatalog.createCapsuleBackground(
+                context,
+                fillColor = theme.keyBackgroundColor,
+                strokeColor = theme.dividerColor,
+                rippleColor = theme.keyPressHighlightColor
+            )
+        }
+        val iconView = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+        }
+        val textIconView = TextView(context).apply {
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        iconCircle.addView(
+            iconView,
+            FrameLayout.LayoutParams(context.dp(22), context.dp(22), Gravity.CENTER)
+        )
+        iconCircle.addView(
+            textIconView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+        val badgeView = TextView(context).apply {
+            textSize = 10f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            visibility = if (showBadge) View.VISIBLE else View.GONE
+        }
+        val iconHolder = FrameLayout(context).apply {
+            addView(
+                iconCircle,
+                FrameLayout.LayoutParams(context.dp(44), context.dp(44), Gravity.CENTER)
+            )
+            addView(
+                badgeView,
+                FrameLayout.LayoutParams(context.dp(18), context.dp(18), Gravity.TOP or Gravity.END)
+            )
+        }
+        val labelView = TextView(context).apply {
+            textSize = 11.5f
+            maxLines = 1
+            gravity = Gravity.CENTER
+            setTextColor(theme.keyTextColor)
+        }
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            addView(iconHolder, LinearLayout.LayoutParams(context.dp(52), context.dp(48)))
+            addView(
+                labelView,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = context.dp(3) }
+            )
+        }
+        root.addView(
+            col,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        return TileViews(root, iconCircle, iconView, textIconView, badgeView, labelView)
+    }
+
+    private data class TileViews(
+        val root: FrameLayout,
+        val iconCircle: FrameLayout,
+        val iconView: ImageView,
+        val textIconView: TextView,
+        val badgeView: TextView,
+        val labelView: TextView
+    )
+
+    private inner class NormalTileHolder(private val views: TileViews) :
+        RecyclerView.ViewHolder(views.root) {
+        fun bind(item: EchoToolbarCatalog.ToolbarItem, isPinned: Boolean, showBadge: Boolean) {
+            val active = if (showBadge) isPinned else item.active
+            val themeAccent = theme.accentKeyBackgroundColor
+            val fill = if (active) {
+                theme.genericActiveBackgroundColor
+            } else {
+                EchoToolbarCatalog.blendColor(
+                    theme.keyBackgroundColor,
+                    themeAccent,
+                    if (theme.isDark) 0.16f else 0.09f
+                )
+            }
+            val fg = if (active) theme.genericActiveForegroundColor else themeAccent
+            val stroke = if (active) theme.genericActiveBackgroundColor else themeAccent.alpha(0.28f)
+            views.iconCircle.background = EchoToolbarCatalog.createCapsuleBackground(
+                context,
+                fillColor = fill,
+                strokeColor = stroke,
+                rippleColor = theme.keyPressHighlightColor
+            )
+            if (item.icon != 0) {
+                views.iconView.visibility = View.VISIBLE
+                views.textIconView.visibility = View.GONE
+                views.iconView.setImageResource(item.icon)
+                views.iconView.imageTintList = ColorStateList.valueOf(fg)
+            } else {
+                views.iconView.visibility = View.GONE
+                views.textIconView.visibility = View.VISIBLE
+                views.textIconView.text = item.label.take(1)
+                views.textIconView.setTextColor(fg)
+            }
+            views.labelView.text = item.label
+            if (showBadge) {
+                views.badgeView.visibility = View.VISIBLE
+                views.badgeView.text = if (isPinned) "✓" else "+"
+                views.badgeView.setTextColor(
+                    if (isPinned) theme.genericActiveForegroundColor else theme.altKeyTextColor
+                )
+                views.badgeView.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(
+                        if (isPinned) theme.genericActiveBackgroundColor else theme.altKeyBackgroundColor
+                    )
+                }
+            } else {
+                views.badgeView.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun createPinnedCapsuleView(): PinnedCapsuleViews {
+        val pill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            setPadding(context.dp(10), 0, context.dp(8), 0)
+            layoutParams = RecyclerView.LayoutParams(
+                RecyclerView.LayoutParams.WRAP_CONTENT,
+                context.dp(32)
+            ).apply {
+                marginEnd = context.dp(6)
+            }
+            background = EchoToolbarCatalog.createCapsuleBackground(
+                context,
+                fillColor = theme.keyBackgroundColor,
+                strokeColor = theme.dividerColor,
+                rippleColor = theme.keyPressHighlightColor
+            )
+        }
+        val icon = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val label = TextView(context).apply {
+            textSize = 12f
+            maxLines = 1
+            setTextColor(theme.keyTextColor)
+        }
+        val remove = TextView(context).apply {
+            text = "×"
+            textSize = 14f
+            setTextColor(theme.candidateCommentColor)
+            setPadding(context.dp(5), 0, context.dp(2), 0)
+        }
+        pill.addView(icon, LinearLayout.LayoutParams(context.dp(15), context.dp(15)).apply {
+            marginEnd = context.dp(4)
+        })
+        pill.addView(label)
+        pill.addView(remove)
+        return PinnedCapsuleViews(pill, icon, label)
+    }
+
+    private data class PinnedCapsuleViews(
+        val root: LinearLayout,
+        val icon: ImageView,
+        val label: TextView
+    )
+
+    private inner class PinnedCapsuleHolder(private val views: PinnedCapsuleViews) :
+        RecyclerView.ViewHolder(views.root) {
+        fun bind(item: EchoToolbarCatalog.ToolbarItem) {
+            if (item.icon != 0) {
+                views.icon.visibility = View.VISIBLE
+                views.icon.setImageResource(item.icon)
+                views.icon.imageTintList = ColorStateList.valueOf(theme.keyTextColor)
+            } else {
+                views.icon.visibility = View.GONE
+            }
+            views.label.text = item.label
+        }
     }
 }

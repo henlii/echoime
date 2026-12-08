@@ -31,6 +31,7 @@ import org.fcitx.fcitx5.android.data.theme.ThemePrefs.PunctuationPosition
 import org.fcitx.fcitx5.android.input.AutoScaleTextView
 import org.fcitx.fcitx5.android.input.keyboard.KeyDef.Appearance.Border
 import org.fcitx.fcitx5.android.input.keyboard.KeyDef.Appearance.Variant
+import org.fcitx.fcitx5.android.utils.alpha
 import org.fcitx.fcitx5.android.utils.styledFloat
 import org.fcitx.fcitx5.android.utils.unset
 import splitties.dimensions.dp
@@ -119,20 +120,7 @@ abstract class KeyView(ctx: Context, val theme: Theme, val def: KeyDef.Appearanc
         }
         // key border
         if ((bordered && def.border != Border.Off) || def.border == Border.On) {
-            val bkgColor = when (def.variant) {
-                Variant.Normal, Variant.AltForeground -> theme.keyBackgroundColor
-                Variant.Alternative -> theme.altKeyBackgroundColor
-                Variant.Accent -> theme.accentKeyBackgroundColor
-            }
-            val borderOrShadowWidth = dp(1)
-            // background: key border
-            appearanceView.background = if (borderStroke) borderedKeyBackgroundDrawable(
-                bkgColor, theme.keyShadowColor,
-                radius, borderOrShadowWidth, hMargin, vMargin
-            ) else shadowedKeyBackgroundDrawable(
-                bkgColor, theme.keyShadowColor,
-                radius, borderOrShadowWidth, hMargin, vMargin
-            )
+            applyKeyBackground(def.variant)
             // foreground: press highlight or ripple
             setupPressHighlight()
         } else {
@@ -143,6 +131,23 @@ abstract class KeyView(ctx: Context, val theme: Theme, val def: KeyDef.Appearanc
             }
         }
         add(appearanceView, lParams(matchParent, matchParent))
+    }
+
+    fun applyKeyBackground(variant: Variant) {
+        if (!((bordered && def.border != Border.Off) || def.border == Border.On)) return
+        val bkgColor = when (variant) {
+            Variant.Normal, Variant.AltForeground -> theme.keyBackgroundColor
+            Variant.Alternative -> theme.altKeyBackgroundColor
+            Variant.Accent -> theme.accentKeyBackgroundColor
+        }
+        val borderOrShadowWidth = dp(1)
+        appearanceView.background = if (borderStroke) borderedKeyBackgroundDrawable(
+            bkgColor, theme.keyShadowColor,
+            radius, borderOrShadowWidth, hMargin, vMargin
+        ) else shadowedKeyBackgroundDrawable(
+            bkgColor, theme.keyShadowColor,
+            radius, borderOrShadowWidth, hMargin, vMargin
+        )
     }
 
     private fun setupPressHighlight(mask: Drawable? = null) {
@@ -195,10 +200,9 @@ abstract class KeyView(ctx: Context, val theme: Theme, val def: KeyDef.Appearanc
             val w = right - left
             val h = bottom - top
             val layoutWidth = (w * (1f - layoutMarginLeft - layoutMarginRight)).roundToInt()
-            appearanceView.updateLayoutParams<LayoutParams> {
-                leftMargin = (w * layoutMarginLeft).roundToInt()
-                rightMargin = (w * layoutMarginRight).roundToInt()
-            }
+            val lp = appearanceView.layoutParams as LayoutParams
+            lp.leftMargin = (w * layoutMarginLeft).roundToInt()
+            lp.rightMargin = (w * layoutMarginRight).roundToInt()
             // sets `measuredWidth` and `measuredHeight` of `AppearanceView`
             // https://developer.android.com/guide/topics/ui/how-android-draws#measure
             appearanceView.measure(
@@ -231,18 +235,34 @@ abstract class KeyView(ctx: Context, val theme: Theme, val def: KeyDef.Appearanc
                 )
             }
             R.id.button_return -> {
-                val drawableSize = min(min(w, h), dp(35))
-                val hInset = (w - drawableSize) / 2
-                val vInset = (h - drawableSize) / 2
-                appearanceView.background = insetOvalDrawable(
-                    hInset, vInset, theme.accentKeyBackgroundColor
-                )
-                appearanceView.padding = 0
-                setupPressHighlight(
-                    insetOvalDrawable(
-                        hInset, vInset, if (rippled) Color.WHITE else theme.keyPressHighlightColor
+                if (this is ImageKeyView) {
+                    val drawableSize = min(min(w, h), dp(35))
+                    val hInset = (w - drawableSize) / 2
+                    val vInset = (h - drawableSize) / 2
+                    appearanceView.background = insetOvalDrawable(
+                        hInset, vInset, theme.accentKeyBackgroundColor
                     )
-                )
+                    appearanceView.padding = 0
+                    setupPressHighlight(
+                        insetOvalDrawable(
+                            hInset, vInset, if (rippled) Color.WHITE else theme.keyPressHighlightColor
+                        )
+                    )
+                } else {
+                    val hInset = dp(4)
+                    val vInset = dp(6)
+                    val bkgRadius = dp(7f)
+                    appearanceView.background = insetRadiusDrawable(
+                        hInset, vInset, bkgRadius, theme.altKeyBackgroundColor
+                    )
+                    appearanceView.padding = 0
+                    setupPressHighlight(
+                        insetRadiusDrawable(
+                            hInset, vInset, bkgRadius,
+                            if (rippled) Color.WHITE else theme.keyPressHighlightColor
+                        )
+                    )
+                }
             }
         }
     }
@@ -269,12 +289,33 @@ open class TextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.Text) 
         )
     }
 
+    val centerIcon: ImageView? = if (def.centerIconRes != 0) {
+        imageView {
+            isClickable = false
+            isFocusable = false
+            imageTintList = ColorStateList.valueOf(theme.candidateCommentColor)
+            imageResource = def.centerIconRes
+        }
+    } else null
+
     init {
         appearanceView.apply {
             add(mainText, lParams(wrapContent, wrapContent) {
                 centerInParent()
             })
+            centerIcon?.let { icon ->
+                add(icon, lParams(dp(20), dp(20)) {
+                    centerInParent()
+                })
+                mainText.visibility = View.GONE
+            }
         }
+    }
+
+    fun showCenterIcon(show: Boolean) {
+        val icon = centerIcon ?: return
+        icon.visibility = if (show) View.VISIBLE else View.GONE
+        mainText.visibility = if (show) View.GONE else View.VISIBLE
     }
 }
 
@@ -304,6 +345,9 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
         applyLayout(resources.configuration.orientation)
     }
 
+    private fun softHintColor(): Int =
+        theme.keyTextColor.alpha(if (theme.isDark) 0.45f else 0.36f)
+
     private fun applyTopRightAltTextPosition() {
         mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
@@ -313,6 +357,7 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
             topToTop = parentId
             bottomToBottom = parentId
         }
+        altText.setTextColor(softHintColor())
         altText.visibility = View.VISIBLE
         altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
@@ -324,6 +369,55 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
         }
     }
 
+    private fun applyTopCenterAltTextPosition(isPunctuationKey: Boolean = false) {
+        altText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (isPunctuationKey) 12.5f else 10f)
+        altText.setTypeface(altText.typeface, Typeface.NORMAL)
+        altText.setTextColor(softHintColor())
+        altText.visibility = View.VISIBLE
+        altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
+            // reset
+            bottomToBottom = unset; bottomMargin = 0
+            leftMargin = 0; rightMargin = 0
+            // set
+            topToTop = parentId; topMargin = vMargin + dp(1)
+            leftToLeft = parentId
+            rightToRight = parentId
+        }
+        mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
+            // reset
+            topToTop = unset; topMargin = 0
+            bottomToTop = unset
+            leftMargin = 0; rightMargin = 0
+            // set
+            leftToLeft = parentId
+            rightToRight = parentId
+            topToBottom = altText.existingOrNewId
+            bottomToBottom = parentId; bottomMargin = vMargin + dp(1)
+        }
+    }
+
+    private fun applyDiagonalAltTextPosition() {
+        mainText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+        mainText.setTypeface(mainText.typeface, Typeface.BOLD)
+        mainText.setTextColor(theme.keyTextColor)
+        mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
+            bottomToBottom = unset; bottomToTop = unset
+            rightToRight = unset; rightMargin = 0
+            topToTop = parentId; topMargin = vMargin + dp(6)
+            leftToLeft = parentId; leftMargin = hMargin + dp(7)
+        }
+        altText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+        altText.setTypeface(altText.typeface, Typeface.NORMAL)
+        altText.setTextColor(theme.candidateCommentColor)
+        altText.visibility = View.VISIBLE
+        altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
+            topToTop = unset; topMargin = 0
+            leftToLeft = unset; leftMargin = 0
+            bottomToBottom = parentId; bottomMargin = vMargin + dp(6)
+            rightToRight = parentId; rightMargin = hMargin + dp(7)
+        }
+    }
+
     private fun applyBottomAltTextPosition() {
         mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
@@ -332,6 +426,7 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
             topToTop = parentId; topMargin = vMargin
             bottomToTop = altText.existingOrNewId
         }
+        altText.setTextColor(softHintColor())
         altText.visibility = View.VISIBLE
         altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
@@ -357,7 +452,21 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
     }
 
     private fun applyLayout(orientation: Int) {
+        val altDef = def as KeyDef.Appearance.AltText
+        if (altDef.altDiagonal) {
+            applyDiagonalAltTextPosition()
+            return
+        }
+        if (altDef.altTopCentered) {
+            applyTopCenterAltTextPosition(isPunctuationKey = true)
+            return
+        }
+        if (altDef.altOnTop) {
+            applyTopRightAltTextPosition()
+            return
+        }
         when (ThemeManager.prefs.punctuationPosition.getValue()) {
+            PunctuationPosition.TopCenter -> applyTopCenterAltTextPosition(isPunctuationKey = false)
             PunctuationPosition.Bottom -> when (orientation) {
                 Configuration.ORIENTATION_LANDSCAPE -> applyTopRightAltTextPosition()
                 else -> applyBottomAltTextPosition()

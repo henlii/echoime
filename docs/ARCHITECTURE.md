@@ -109,7 +109,34 @@ Kotlin 层无需改动 `native-lib.cpp`，直接调用 `fcitx.setAddonSubConfig(
 3. 执行 `PROPFIND <base>/`（`Depth: 1`）枚举远端设备子目录，跳过 `<selfId>/`；对每个他机目录执行 `PROPFIND` + `GET`，仅下载变更或新增文件到本地 `<extData>/data/rime/sync/<otherId>/`。
 4. 再次调用 `fcitx.setAddonSubConfig("rime", "sync", RawConfig())`，让 `librime` 将他机 `.userdb.txt` 合并进本机用户词典。
 
-调度方式：通过 `androidx.work:work-runtime-ktx` 注册周期性同步任务（仅在有网络连接时运行，周期可配），并在设置页提供「立即同步」按钮与最近一次同步时间/结果回显。
+调度方式：通过 `androidx.work:work-runtime-ktx` 注册周期性同步任务（仅在有网络连接时运行，周期可配），并在设置页提供「立即同步」按钮与最近一次同步时间/结果回显。为兼容锁屏 Direct Boot 模式，`AndroidManifest.xml` 移除了 `WorkManagerInitializer` 自动初始化，改由 `FcitxApplication` 实现 `Configuration.Provider`，仅在设备解锁后的常规模式下按需初始化 WorkManager。
+
+### 3.4 默认交互与键盘外观
+
+EchoIME 面向中文日常输入内置了两套随系统日夜切换的主题（`EchoLight` / `EchoDark`），默认开启圆角独立键帽、顶部居中次级符号（微信输入法风格）与顶部常驻工具栏，并对 26 键全键盘做了快捷交互适配：
+
+- **4 行键位排布与零死区热区**：默认竖屏键盘高度 `28%`、顶部工具栏 `40dp`；第 1–3 行字母键全大写显示于下方、顶部居中浅灰色显示数字与常用符号（上滑输入数字符号、下滑输入大写字母；大写键第 1 次点击单次大写、第 2 次点击锁定全部大写、第 3 次取消；退格键上滑清空光标前全部字符）；第 4 行左起 `123`（数字九宫格）、`😊`（表情/符号面板，长按弹快捷菜单）、`，/。`（白键帽，按出逗号、上滑出句号）、`空格`（白键帽居中麦克风图标，按住录音、上滑取消、松开转文字，支持设置页开启分段实时上屏预览）、`中/英`（白键帽双语切换矢量图标，点击即时切换中英文，长按弹输入法选择器）、`换行/发送`（跟随主题强调色键帽）。默认开启 `expandKeypressArea` 与最近键兜底，所有按键四周间隙及第二行 `A`/`L` 两侧留白均计入可点击热区，同时视觉上保持独立分割。
+- **单一系统键盘**：在 Android 14+ 上清空动态多语言 subtype，仅向系统暴露 `res/xml/input_method.xml` 中的唯一统一键盘（`isAsciiCapable=true`），系统设置与切换器只显示 1 个 EchoIME，中英文切换完全在键盘内完成。
+- **候选栏横向滚动**：`HorizontalCandidateComponent` 使用横向 `LinearLayoutManager`，候选词以空白分隔、支持流畅左右滑动并按需通过 `fcitx.getCandidates(offset, limit)` 动态分页加载更多候选词，同时保留右侧展开网格按钮。
+- **全键盘区左右滑移光标**：单指在键盘按键区水平滑动即可连续移动输入光标；自动避开退格键滑动删除、字母键上下滑与双手快速连打。
+- **可自定义胶囊快捷栏与功能区**：顶部左侧为 EchoIME Logo 胶囊按钮，点击展开功能区；展开后左上角变为折叠按钮，右上角为「编辑」按钮，点击进入编辑模式可增删与拖拽排序快捷栏项目（可选集合与功能区全部功能同源），快捷栏按钮采用跟随主题配色的胶囊样式。
+
+### 3.5 跨设备文件传输与同步网络节点
+
+EchoIME 区分「10 MB 以内自动剪贴板同步」与「超 10 MB / 多文件按需选节点传输」，复用既有 SyncClipboard 与 WebDAV 同步网络，本地不维护历史数据库：
+
+- **剪贴板自动同步上限（10 MB）**：
+  - SyncClipboard 自动推送与自动轮询仅处理不大于 10 MB 的文本或附件；复制超过 10 MB 的本地内容静默不同步，远端推来大于 10 MB 的附件时自动轮询静默跳过不下载（不打扰输入），仅在「文件传输」页保留文件名与体积提示，由用户按需点击手动拉取。
+- **同步网络设备节点协议（WebDAV `echoime-transfer/`）**：
+  - 所有接入同一同步网络的设备共用 `echoime-transfer/` 命名空间（`RimeWebDavSyncEngine` 显式跳过该目录，且禁止将本机 `installation_id` 设为 `echoime-transfer`）：
+    - `echoime-transfer/_nodes/<nodeId>.json`：EchoIME 与桌面同步端上报的设备节点元信息（`nodeId`、`displayName`、`platform`、`app`、`lastSeenMs`）。
+    - `echoime-transfer/inbox/<nodeId>/`：发给指定目标节点的专属收件箱。
+    - `echoime-transfer/shared/`：公共中转目录（所有接入同步网络的设备均可访问）。
+  - 节点发现同时合并 `_nodes/<nodeId>.json` 注册节点与 WebDAV 根下既有的 Rime 同步设备目录，因此已接入同步网络的电脑端无需额外部署新服务即可作为目标节点被选中。
+- **三个统一入口**：
+  1. **键盘内一键发图**：SyncClipboard 自动拉取到不大于 10 MB 的远端图片或文件时，流式缓存到本地私有目录（仅保留最新 1 条，新到即淘汰旧缓存），在键盘顶部建议条弹出快捷芯片，并在剪贴板面板提供快捷入口。点击后通过已注册的 `FileProvider`（`${applicationId}.echoime.fileprovider`）配合 `InputConnectionCompat.commitContent()` 直接向微信、QQ、Telegram 等聊天框发图；不支持图片直插的输入框自动提示并跳转文件传输页。
+  2. **应用内「文件传输」页（`EchoTransferFragment`）**：支持修改本机节点显示名称、按需选择目标节点发送文件、手动拉取超过 10 MB 的远端剪贴板大文件、查看并操作最新 1 条 SyncClipboard 缓存（保存至 `Pictures/EchoIME` 或 `Download/EchoIME`、打开、转发、清除）、点击在线/已知节点直传，以及实时读取、下载与删除「发给本机」收件箱与「公共中转」文件。
+  3. **系统分享接收页（`ShareTransferActivity`）**：接收外部应用的 `ACTION_SEND` 与 `ACTION_SEND_MULTIPLE`，严格校验 `content://` 协议并剥离 `userId@` 前缀拦截归属本应用自身的私有 `ContentProvider`；单文件不大于 10 MB 且已配 SyncClipboard 时快捷推送，大于 10 MB 或多文件则弹窗列出同步网络内所有节点由用户手动点选后再流式传输。
 
 ## 4. M2：全可配置语音识别与大模型辅助
 
@@ -140,9 +167,13 @@ EchoIME 采用独立子进程与按需加载机制隔离风险：
 3. **空闲自动回收**：录音结束且超过空闲阈值（默认 30 秒）无新请求时，主进程解绑服务且 `:voice` 子进程主动退出并释放全部模型内存；下一次触发离线语音时按需拉起。
 4. **自动回退**：用户启用了在线/局域网主 ASR 且本机已下载离线模型时，若主 ASR 建连超时或无网络，语音调度器自动降级到 `:voice` 本地模型继续完成转写。
 
-## 6. 桌面端伴侣规划（Windows / Linux）
+## 6. 桌面端架构（Windows：C++ 小狼毫 + Rust 伴侣）
 
-桌面端输入法内核（Windows 小狼毫 Weasel / Linux Fcitx5 + fcitx5-rime）本身已足够成熟，强行魔改 Windows TSF DLL 会引入极高的稳定性与签名维护成本。桌面端后续采用外挂伴侣形态：
+Windows 输入法天然分为「注入各应用的 TSF 输入外壳」与「后台同步/传文件/界面/AI 大脑」两层，与 Android 端的「C++ 引擎 + Kotlin 业务与界面」保持对称：
 
-- **不侵入内核**：保留原版 Weasel 与 Fcitx5-Rime，仅通过统一安装引导自动部署雾凇拼音与一致的默认配置。
-- **轻量托盘伴侣**：跨平台系统托盘进程，统一承载 SyncClipboard 同步、Rime WebDAV 定时词库同步、全局快捷键语音转写（复用同一套可配置 ASR / LLM Profile 格式）与剪贴板历史，并将文本注入当前活动窗口。
+- **底层打字外壳（C++，复用原版小狼毫 Weasel）**：保留原版 Weasel 的 TSF 模块与 `librime.dll`，确保全屏游戏、浏览器、UWP 沙箱应用与管理员窗口的打字稳定性，不自行重写 TSF 外壳。
+- **核心伴侣进程（Rust，`desktop/echoime-companion`）**：编译为单文件原生 Windows GUI 可执行程序（无黑框、零外部运行库依赖、约 2–3 MB），在交互式用户桌面会话（Console Session 1）常驻运行：
+  - **系统托盘与原生剪贴板监听**：专用 Win32 消息循环线程通过 `AddClipboardFormatListener` 监听 `WM_CLIPBOARDUPDATE`，支持文本（`CF_UNICODETEXT`）、图片（`PNG` / `CF_DIB`）与单文件（`CF_HDROP`），并自动识别 `ExcludeClipboardContentFromMonitorProcessing` 等敏感标记跳过密码管理器内容。
+  - **100% 协议互通**：复用与 Android 端完全一致的主备端点故障转移（60 秒粘滞、401/403 不误切）、SyncClipboard（`<= 10 MB` 自动同步、`> 10 MB` 静默跳过并支持按需手动下载）、Rime WebDAV 按设备分目录同步（静默调用 `WeaselDeployer.exe /sync` 并显式跳过 `echoime-transfer/`）以及同步网络设备节点协议（`echoime-transfer/_nodes/<nodeId>.json` 心跳、`inbox/<nodeId>/` 到达气泡通知与 `shared/` 公共中转）。
+  - **本地管理面板**：仅绑定 `127.0.0.1:<port>` 并强制每次启动随机 32 字节会话令牌 + `HttpOnly; SameSite=Strict` Cookie + 回环 `Origin` 校验，密码绝不回显；内嵌与 Android 端风格一致的圆角白卡日夜界面与分块带图 `!` 说明弹窗，支持右键「发送到」快捷选节点传文件。
+  - **演进路径**：Rust 核心层可直接复用于 Linux 桌面伴侣；后续需要把剪贴板发图芯片或边写边译嵌入桌面候选栏时，再在二期按需通过 Rust Direct2D 扩展候选窗或与小狼毫服务端联动。

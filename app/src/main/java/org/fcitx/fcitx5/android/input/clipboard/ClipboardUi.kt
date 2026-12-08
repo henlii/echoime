@@ -53,11 +53,16 @@ class ClipboardUi(override val ctx: Context, private val theme: Theme) : Ui {
         add(viewAnimator, defaultLParams(matchParent, matchParent))
     }
 
+    val transferButton = ToolButton(ctx, R.drawable.ic_baseline_send_24, theme).apply {
+        contentDescription = ctx.getString(R.string.echo_transfer)
+    }
+
     val deleteAllButton = ToolButton(ctx, R.drawable.ic_baseline_delete_sweep_24, theme).apply {
         contentDescription = ctx.getString(R.string.delete_all)
     }
 
     val extension = horizontalLayout {
+        add(transferButton, lParams(dp(40), dp(40)))
         add(deleteAllButton, lParams(dp(40), dp(40)))
     }
 

@@ -6,6 +6,7 @@ package org.fcitx.fcitx5.android.input.keyboard
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.ColorStateList
 import android.view.View
 import androidx.annotation.Keep
 import androidx.core.view.allViews
@@ -30,6 +31,20 @@ class TextKeyboard(
     companion object {
         const val Name = "Text"
 
+        fun nextCapsState(current: CapsState, lock: Boolean): CapsState =
+            if (lock) {
+                when (current) {
+                    CapsState.Lock -> CapsState.None
+                    else -> CapsState.Lock
+                }
+            } else {
+                when (current) {
+                    CapsState.None -> CapsState.Once
+                    CapsState.Once -> CapsState.Lock
+                    CapsState.Lock -> CapsState.None
+                }
+            }
+
         val Layout: List<List<KeyDef>> = listOf(
             listOf(
                 AlphabetKey("Q", "1"),
@@ -44,34 +59,34 @@ class TextKeyboard(
                 AlphabetKey("P", "0")
             ),
             listOf(
-                AlphabetKey("A", "@"),
-                AlphabetKey("S", "*"),
-                AlphabetKey("D", "+"),
-                AlphabetKey("F", "-"),
-                AlphabetKey("G", "="),
-                AlphabetKey("H", "/"),
-                AlphabetKey("J", "#"),
-                AlphabetKey("K", "("),
-                AlphabetKey("L", ")")
+                AlphabetKey("A", "-"),
+                AlphabetKey("S", "/"),
+                AlphabetKey("D", ":"),
+                AlphabetKey("F", ";"),
+                AlphabetKey("G", "("),
+                AlphabetKey("H", ")"),
+                AlphabetKey("J", "~"),
+                AlphabetKey("K", "“"),
+                AlphabetKey("L", "”")
             ),
             listOf(
                 CapsKey(),
-                AlphabetKey("Z", "'"),
-                AlphabetKey("X", ":"),
-                AlphabetKey("C", "\""),
-                AlphabetKey("V", "?"),
-                AlphabetKey("B", "!"),
-                AlphabetKey("N", "~"),
-                AlphabetKey("M", "\\"),
+                AlphabetKey("Z", "@"),
+                AlphabetKey("X", "."),
+                AlphabetKey("C", "#"),
+                AlphabetKey("V", "、"),
+                AlphabetKey("B", "?"),
+                AlphabetKey("N", "!"),
+                AlphabetKey("M", "…"),
                 BackspaceKey()
             ),
             listOf(
-                LayoutSwitchKey("?123", ""),
-                CommaKey(0.1f, KeyDef.Appearance.Variant.Alternative),
-                LanguageKey(),
+                LayoutSwitchKey("123", NumberKeyboard.Name, 0.14f),
+                EmojiSymbolKey(0.105f),
+                PeriodCommaKey(0.105f, KeyDef.Appearance.Variant.Normal),
                 SpaceKey(),
-                SymbolKey(".", 0.1f, KeyDef.Appearance.Variant.Alternative),
-                ReturnKey()
+                LanguageKey(0.12f, KeyDef.Appearance.Variant.Normal),
+                TextReturnKey(0.20f)
             )
         )
     }
@@ -81,13 +96,19 @@ class TextKeyboard(
     val quickphrase: ImageKeyView by lazy { findViewById(R.id.button_quickphrase) }
     val lang: ImageKeyView by lazy { findViewById(R.id.button_lang) }
     val space: TextKeyView by lazy { findViewById(R.id.button_space) }
-    val `return`: ImageKeyView by lazy { findViewById(R.id.button_return) }
+    val `return`: TextKeyView by lazy { findViewById(R.id.button_return) }
 
     private val showLangSwitchKey = AppPrefs.getInstance().keyboard.showLangSwitchKey
+    private val useBuiltInVoice = AppPrefs.getInstance().echoVoice.useBuiltInVoice
 
     @Keep
     private val showLangSwitchKeyListener = ManagedPreference.OnChangeListener<Boolean> { _, v ->
         updateLangSwitchKey(v)
+    }
+
+    @Keep
+    private val useBuiltInVoiceListener = ManagedPreference.OnChangeListener<Boolean> { _, _ ->
+        updateSpaceAppearance()
     }
 
     private val keepLettersUppercase by AppPrefs.getInstance().keyboard.keepLettersUppercase
@@ -95,6 +116,8 @@ class TextKeyboard(
     init {
         updateLangSwitchKey(showLangSwitchKey.getValue())
         showLangSwitchKey.registerOnChangeListener(showLangSwitchKeyListener)
+        updateSpaceAppearance()
+        useBuiltInVoice.registerOnChangeListener(useBuiltInVoiceListener)
     }
 
     private val textKeys: List<TextKeyView> by lazy {
@@ -118,28 +141,31 @@ class TextKeyboard(
         when (action) {
             is KeyAction.FcitxKeyAction -> when (source) {
                 KeyActionListener.Source.Keyboard -> {
-                    when (capsState) {
-                        CapsState.None -> {
-                            transformed = action.copy(act = action.act.lowercase())
-                        }
-                        CapsState.Once -> {
-                            transformed = action.copy(
-                                act = action.act.uppercase(),
-                                states = KeyStates(KeyState.Virtual, KeyState.Shift)
-                            )
-                            switchCapsState()
-                        }
-                        CapsState.Lock -> {
-                            transformed = action.copy(
-                                act = action.act.uppercase(),
-                                states = KeyStates(KeyState.Virtual, KeyState.CapsLock)
-                            )
+                    val explicitShift = action.states.has(KeyState.Shift) || action.states.has(KeyState.CapsLock)
+                    if (!explicitShift) {
+                        when (capsState) {
+                            CapsState.None -> {
+                                transformed = action.copy(act = action.act.lowercase())
+                            }
+                            CapsState.Once -> {
+                                transformed = action.copy(
+                                    act = action.act.uppercase(),
+                                    states = KeyStates(KeyState.Virtual, KeyState.Shift)
+                                )
+                                resetCapsState()
+                            }
+                            CapsState.Lock -> {
+                                transformed = action.copy(
+                                    act = action.act.uppercase(),
+                                    states = KeyStates(KeyState.Virtual, KeyState.CapsLock)
+                                )
+                            }
                         }
                     }
                 }
                 KeyActionListener.Source.Popup -> {
                     if (capsState == CapsState.Once) {
-                        switchCapsState()
+                        resetCapsState()
                     }
                 }
             }
@@ -156,7 +182,30 @@ class TextKeyboard(
     }
 
     override fun onReturnDrawableUpdate(returnDrawable: Int) {
-        `return`.img.imageResource = returnDrawable
+        val (labelRes, isAccent) = when (returnDrawable) {
+            R.drawable.ic_baseline_send_24 -> R.string.echo_return_send to true
+            R.drawable.ic_baseline_search_24 -> R.string.echo_return_search to true
+            R.drawable.ic_baseline_arrow_forward_24 -> R.string.echo_return_go to true
+            R.drawable.ic_baseline_done_24 -> R.string.echo_return_done to true
+            R.drawable.ic_baseline_keyboard_tab_24 -> R.string.echo_return_next to false
+            R.drawable.ic_baseline_keyboard_tab_reverse_24 -> R.string.echo_return_previous to false
+            else -> R.string.echo_return_newline to true
+        }
+        val variant = if (isAccent) {
+            KeyDef.Appearance.Variant.Accent
+        } else {
+            KeyDef.Appearance.Variant.Alternative
+        }
+        `return`.mainText.text = context.getString(labelRes)
+        `return`.mainText.setTextColor(
+            if (isAccent) theme.accentKeyTextColor else theme.altKeyTextColor
+        )
+        `return`.applyKeyBackground(variant)
+    }
+
+    private fun updateSpaceAppearance() {
+        space.mainText.text = if (isChineseMode) "空格" else "Space"
+        space.showCenterIcon(useBuiltInVoice.getValue())
     }
 
     override fun onPunctuationUpdate(mapping: Map<String, String>) {
@@ -164,26 +213,50 @@ class TextKeyboard(
         updatePunctuationKeys()
     }
 
+    private var isChineseMode: Boolean = true
+
     override fun onInputMethodUpdate(ime: InputMethodEntry) {
-        space.mainText.text = buildString {
-            append(ime.displayName)
-            ime.subMode.run { label.ifEmpty { name.ifEmpty { null } } }?.let { append(" ($it)") }
+        val isLatinSubMode = ime.subMode.label.equals("Latin", ignoreCase = true) ||
+            ime.subMode.name.equals("Latin", ignoreCase = true)
+        isChineseMode = (ime.languageCode.startsWith("zh") || ime.uniqueName == "rime") && !isLatinSubMode
+        updateSpaceAppearance()
+        lang.img.imageResource = if (isChineseMode) {
+            R.drawable.ic_echo_lang_zh_24
+        } else {
+            R.drawable.ic_echo_lang_en_24
         }
+        lang.img.imageTintList = ColorStateList.valueOf(theme.keyTextColor)
+        updatePeriodCommaKey()
         if (capsState != CapsState.None) {
-            switchCapsState()
+            resetCapsState()
+        } else {
+            updateAlphabetKeys()
         }
     }
 
-    private fun transformPopupPreview(c: String): String {
+    private fun updatePeriodCommaKey() {
+        textKeys.forEach { keyView ->
+            val altDef = keyView.def as? KeyDef.Appearance.AltText ?: return@forEach
+            if (keyView is AltTextKeyView && altDef.displayText == ",") {
+                keyView.mainText.text = if (isChineseMode) "，" else ","
+                keyView.mainText.setTextColor(theme.keyTextColor)
+                keyView.altText.text = if (isChineseMode) "。" else "."
+            }
+        }
+    }
+
+    private fun transformPopupPreview(c: String, transformLetter: Boolean = true): String {
         if (c.length != 1) return c
-        if (c[0].isLetter()) return transformAlphabet(c)
+        if (c[0].isLetter()) return if (transformLetter) transformAlphabet(c) else c
         return transformPunctuation(c)
     }
 
     override fun onPopupAction(action: PopupAction) {
         val newAction = when (action) {
             is PopupAction.PreviewAction -> action.copy(content = transformPopupPreview(action.content))
-            is PopupAction.PreviewUpdateAction -> action.copy(content = transformPopupPreview(action.content))
+            is PopupAction.PreviewUpdateAction -> action.copy(
+                content = transformPopupPreview(action.content, transformLetter = action.transform)
+            )
             is PopupAction.ShowKeyboardAction -> {
                 when (action.keyboard) {
                     is KeyDef.Popup.Keyboard.Preset -> {
@@ -203,29 +276,39 @@ class TextKeyboard(
     }
 
     private fun switchCapsState(lock: Boolean = false) {
-        capsState =
-            if (lock) {
-                when (capsState) {
-                    CapsState.Lock -> CapsState.None
-                    else -> CapsState.Lock
-                }
-            } else {
-                when (capsState) {
-                    CapsState.None -> CapsState.Once
-                    else -> CapsState.None
-                }
-            }
+        capsState = nextCapsState(capsState, lock)
+        updateCapsButtonIcon()
+        updateAlphabetKeys()
+    }
+
+    private fun resetCapsState() {
+        capsState = CapsState.None
         updateCapsButtonIcon()
         updateAlphabetKeys()
     }
 
     private fun updateCapsButtonIcon() {
+        val (iconRes, variant, tintColor) = when (capsState) {
+            CapsState.None -> Triple(
+                R.drawable.ic_capslock_none,
+                KeyDef.Appearance.Variant.Alternative,
+                theme.altKeyTextColor
+            )
+            CapsState.Once -> Triple(
+                R.drawable.ic_capslock_once,
+                KeyDef.Appearance.Variant.Normal,
+                theme.keyTextColor
+            )
+            CapsState.Lock -> Triple(
+                R.drawable.ic_capslock_lock,
+                KeyDef.Appearance.Variant.Accent,
+                theme.accentKeyTextColor
+            )
+        }
+        caps.applyKeyBackground(variant)
         caps.img.apply {
-            imageResource = when (capsState) {
-                CapsState.None -> R.drawable.ic_capslock_none
-                CapsState.Once -> R.drawable.ic_capslock_once
-                CapsState.Lock -> R.drawable.ic_capslock_lock
-            }
+            imageResource = iconRes
+            imageTintList = ColorStateList.valueOf(tintColor)
         }
     }
 
@@ -235,10 +318,10 @@ class TextKeyboard(
 
     private fun updateAlphabetKeys() {
         textKeys.forEach {
-            if (it.def !is KeyDef.Appearance.AltText) return
+            if (it.def !is KeyDef.Appearance.AltText) return@forEach
             it.mainText.text = it.def.displayText.let { str ->
                 if (str.length != 1 || !str[0].isLetter()) return@forEach
-                if (keepLettersUppercase) str.uppercase() else transformAlphabet(str)
+                if (isChineseMode || keepLettersUppercase) str.uppercase() else transformAlphabet(str)
             }
         }
     }
@@ -246,12 +329,18 @@ class TextKeyboard(
     private fun updatePunctuationKeys() {
         textKeys.forEach {
             if (it is AltTextKeyView) {
+                if (it.id == R.id.button_lang) return@forEach
                 it.def as KeyDef.Appearance.AltText
+                if (it.def.displayText == ",") {
+                    updatePeriodCommaKey()
+                    return@forEach
+                }
                 it.altText.text = transformPunctuation(it.def.altText)
             } else {
+                if (it.id == R.id.button_return || it.id == R.id.button_space) return@forEach
                 it.def as KeyDef.Appearance.Text
                 it.mainText.text = it.def.displayText.let { str ->
-                    if (str[0].run { isLetter() || isWhitespace() }) return@forEach
+                    if (str.isEmpty() || str[0].run { isLetter() || isWhitespace() }) return@forEach
                     transformPunctuation(str)
                 }
             }

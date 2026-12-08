@@ -1,0 +1,43 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="140dp"
+    android:viewportWidth="320"
+    android:viewportHeight="140">
+    <path
+        android:fillColor="@color/echo_illus_bg"
+        android:pathData="M14,0 H306 A14,14 0 0 1 320,14 V126 A14,14 0 0 1 306,140 H14 A14,14 0 0 1 0,126 V14 A14,14 0 0 1 14,0 Z" />
+
+    <!-- 左：发送文件卡片 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_illus_stroke"
+        android:strokeWidth="1.6"
+        android:pathData="M24,30 H80 A8,8 0 0 1 88,38 V102 A8,8 0 0 1 80,110 H24 A8,8 0 0 1 16,102 V38 A8,8 0 0 1 24,30 Z" />
+    <path android:fillColor="@color/echo_brand_soft" android:pathData="M28,44 H76 V76 H28 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M34,86 H70 A4,4 0 0 1 70,94 H34 A4,4 0 0 1 34,86 Z" />
+
+    <!-- 中：节点选择弹窗 -->
+    <path
+        android:fillColor="@color/echo_illus_card"
+        android:strokeColor="@color/echo_brand"
+        android:strokeWidth="1.8"
+        android:pathData="M118,18 H206 A10,10 0 0 1 216,28 V112 A10,10 0 0 1 206,122 H118 A10,10 0 0 1 108,112 V28 A10,10 0 0 1 118,18 Z" />
+    <!-- 选中节点高亮行 -->
+    <path android:fillColor="@color/echo_brand_soft" android:pathData="M120,30 H198 A6,6 0 0 1 204,36 V50 A6,6 0 0 1 198,56 H120 A6,6 0 0 1 114,50 V36 A6,6 0 0 1 120,30 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M126,39 A4,4 0 1 0 126,47 A4,4 0 1 0 126,39" />
+    <path android:fillColor="@color/echo_text_primary" android:pathData="M138,40 H190 V46 H138 Z" />
+    <!-- 第二节点行 -->
+    <path android:fillColor="@color/echo_divider" android:pathData="M120,64 H198 A6,6 0 0 1 204,70 V82 A6,6 0 0 1 198,88 H120 A6,6 0 0 1 114,82 V70 A6,6 0 0 1 120,64 Z" />
+    <!-- 公共中转行 -->
+    <path android:fillColor="@color/echo_divider" android:pathData="M120,94 H198 A6,6 0 0 1 204,100 V108 A6,6 0 0 1 198,114 H120 A6,6 0 0 1 114,108 V100 A6,6 0 0 1 120,94 Z" />
+
+    <!-- 连接箭头 -->
+    <path android:fillColor="@color/echo_brand" android:pathData="M91,67 H100 V62 L107,69 L100,76 V71 H91 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M219,40 H232 V35 L240,42 L232,49 V44 H219 Z" />
+
+    <!-- 右：多个目标设备收件箱 -->
+    <path android:fillColor="@color/echo_illus_card" android:strokeColor="@color/echo_brand" android:strokeWidth="1.6" android:pathData="M248,22 H296 A7,7 0 0 1 303,29 V57 A7,7 0 0 1 296,64 H248 A7,7 0 0 1 241,57 V29 A7,7 0 0 1 248,22 Z" />
+    <path android:fillColor="@color/echo_brand" android:pathData="M254,36 H290 A3,3 0 0 1 290,42 H254 A3,3 0 0 1 254,36 Z" />
+    <path android:fillColor="@color/echo_illus_card" android:strokeColor="@color/echo_illus_stroke" android:strokeWidth="1.5" android:pathData="M248,76 H296 A7,7 0 0 1 303,83 V111 A7,7 0 0 1 296,118 H248 A7,7 0 0 1 241,111 V83 A7,7 0 0 1 248,76 Z" />
+    <path android:fillColor="@color/echo_illus_muted" android:pathData="M254,90 H290 A3,3 0 0 1 290,96 H254 A3,3 0 0 1 254,90 Z" />
+</vector>

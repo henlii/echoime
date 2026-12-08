@@ -4,6 +4,8 @@
  */
 import com.android.build.api.dsl.ApplicationExtension
 import com.android.build.api.variant.ApplicationAndroidComponentsExtension
+import com.android.build.api.variant.FilterConfiguration
+import com.android.build.api.variant.impl.VariantOutputImpl
 import com.android.build.gradle.internal.tasks.CompileArtProfileTask
 import com.android.build.gradle.internal.tasks.ExpandArtProfileWildcardsTask
 import com.android.build.gradle.internal.tasks.MergeArtProfileTask
@@ -44,6 +46,7 @@ class AndroidAppConventionPlugin : AndroidBaseConventionPlugin() {
                     isMinifyEnabled = true
                     isShrinkResources = true
                     signingConfig = signingConfigs.fromProjectEnv(target)
+                        ?: signingConfigs.findByName("debug")
                     proguardFile(getDefaultProguardFile("proguard-android-optimize.txt"))
                 }
                 debug {
@@ -116,6 +119,12 @@ class AndroidAppConventionPlugin : AndroidBaseConventionPlugin() {
             // Add dependency relationships for data descriptor task
             onVariants { v ->
                 val variantName = v.name.capitalized()
+                v.outputs.filterIsInstance<VariantOutputImpl>().forEach { output ->
+                    val abi = output.filters
+                        .find { it.filterType == FilterConfiguration.FilterType.ABI }
+                        ?.identifier ?: "universal"
+                    output.outputFileName.set("echoime-$abi-${v.buildType}-${target.buildVersionName}.apk")
+                }
                 // Evaluation should be delayed as we need be able to see other tasks
                 target.afterEvaluate {
                     tasks.findByName(DataDescriptorPlugin.TASK)?.also {

@@ -15,6 +15,7 @@ import android.os.Process
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.preference.PreferenceManager
+import androidx.work.Configuration as WorkConfiguration
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.plus
@@ -22,6 +23,8 @@ import org.fcitx.fcitx5.android.daemon.FcitxDaemon
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.echoime.sync.RimeSyncWorker
+import org.fcitx.fcitx5.android.echoime.sync.SyncClipboardCoordinator
 import org.fcitx.fcitx5.android.ui.main.LogActivity
 import org.fcitx.fcitx5.android.utils.AppUtil
 import org.fcitx.fcitx5.android.utils.Locales
@@ -31,7 +34,10 @@ import org.fcitx.fcitx5.android.utils.userManager
 import timber.log.Timber
 import kotlin.system.exitProcess
 
-class FcitxApplication : Application() {
+class FcitxApplication : Application(), WorkConfiguration.Provider {
+
+    override val workManagerConfiguration: WorkConfiguration
+        get() = WorkConfiguration.Builder().build()
 
     val coroutineScope = MainScope() + CoroutineName("FcitxApplication")
 
@@ -140,6 +146,10 @@ class FcitxApplication : Application() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !isDirectBootMode) {
             AppPrefs.getInstance().syncToDeviceEncryptedStorage()
             ThemeManager.syncToDeviceEncryptedStorage()
+        }
+        if (!isDirectBootMode) {
+            SyncClipboardCoordinator.init(this)
+            RimeSyncWorker.syncScheduleFromPrefs(this)
         }
         ContextCompat.registerReceiver(
             this,

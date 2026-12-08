@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>EchoIME 伴侣</title>
+<style>
+  :root {
+    --brand: #07C160; --brand-hover: #06AD56; --brand-soft: #E7F8EE;
+    --canvas: #F4F5F7; --surface: #FFFFFF; --subtle: #F7F9FA;
+    --border: #E6E9ED; --divider: #ECEFF2;
+    --text: #1A1C1E; --muted: #6B7280; --danger: #EF4444;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --brand: #18C96E; --brand-hover: #22D97B; --brand-soft: #133223;
+      --canvas: #121316; --surface: #1C1E22; --subtle: #25282E;
+      --border: #2C3038; --divider: #2A2E35;
+      --text: #F1F3F5; --muted: #9BA3AF; --danger: #F87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: var(--canvas); color: var(--text); }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 18px 16px 40px; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo { width: 34px; height: 34px; border-radius: 10px; background: var(--brand); color: #fff; font-weight: 800; display: grid; place-items: center; font-size: 18px; }
+  .title { font-size: 19px; font-weight: 700; }
+  .subtitle { font-size: 12px; color: var(--muted); }
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pill { font-size: 12px; padding: 5px 10px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { background: var(--brand-soft); color: var(--brand); border-color: transparent; font-weight: 600; }
+  .sec-head { display: flex; align-items: center; justify-content: space-between; margin: 18px 4px 8px; }
+  .sec-title { font-size: 13px; font-weight: 700; color: var(--muted); letter-spacing: .3px; }
+  .help-btn { width: 28px; height: 28px; border-radius: 50%; border: none; background: var(--brand-soft); color: var(--brand); font-weight: 800; cursor: pointer; font-size: 14px; }
+  .help-btn:hover { opacity: .85; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--divider); }
+  .row:last-child { border-bottom: none; padding-bottom: 0; }
+  .row:first-child { padding-top: 0; }
+  .btn { border: none; border-radius: 999px; padding: 8px 16px; font-size: 13px; font-weight: 600; cursor: pointer; background: var(--brand); color: #fff; }
+  .btn:hover { background: var(--brand-hover); }
+  .btn.ghost { background: var(--subtle); color: var(--text); border: 1px solid var(--border); }
+  .btn.danger { background: transparent; color: var(--danger); border: 1px solid var(--border); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  input[type=text], input[type=password], input[type=number], select {
+    width: 100%; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--subtle); color: var(--text); font-size: 13px;
+  }
+  .dropzone { border: 2px dashed var(--border); border-radius: 12px; padding: 20px; text-align: center; background: var(--subtle); cursor: pointer; }
+  .dropzone.over { border-color: var(--brand); background: var(--brand-soft); }
+  .list-empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+  .logbox { font-family: ui-monospace, Consolas, monospace; font-size: 12px; background: var(--subtle); border-radius: 10px; padding: 10px; max-height: 180px; overflow: auto; white-space: pre-wrap; color: var(--muted); }
+  .toast { position: fixed; bottom: 20px; right: 20px; background: var(--text); color: var(--surface); padding: 10px 16px; border-radius: 10px; font-size: 13px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 99; }
+  .toast.show { opacity: 1; }
+  .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; place-items: center; z-index: 50; padding: 16px; }
+  .modal-bg.open { display: grid; }
+  .modal { background: var(--surface); border-radius: 20px; max-width: 520px; width: 100%; padding: 20px; border: 1px solid var(--border); max-height: 85vh; overflow: auto; }
+  .modal-illus { background: var(--brand-soft); border-radius: 14px; padding: 14px; margin: 12px 0; text-align: center; }
+  .modal-item { background: var(--subtle); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
+  .modal-item b { display: block; font-size: 14px; margin-bottom: 3px; }
+  .modal-item span { font-size: 13px; color: var(--muted); line-height: 1.45; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo">E</div>
+      <div>
+        <div class="title">EchoIME 桌面伴侣</div>
+        <div class="subtitle" id="selfInfo">正在连接本机服务…</div>
+      </div>
+    </div>
+    <div class="pills">
+      <span class="pill" id="scPill">剪贴板：检测中</span>
+      <span class="pill" id="wdPill">WebDAV：检测中</span>
+      <button class="btn ghost" onclick="togglePause()" id="pauseBtn">暂停同步</button>
+    </div>
+  </div>
+
+  <!-- 1. 跨设备文件传输 -->
+  <div class="sec-head">
+    <span class="sec-title">跨设备文件传输（同步网络节点）</span>
+    <button class="help-btn" title="查看说明" onclick="openHelp('transfer')">!</button>
+  </div>
+  <div class="card">
+    <div class="row" style="flex-wrap:wrap">
+      <div style="flex:1;min-width:200px">
+        <label>发送目标节点</label>
+        <select id="targetNode"></select>
+      </div>
+      <div style="display:flex;gap:8px;align-items:flex-end">
+        <button class="btn ghost" onclick="refreshNodes()">刷新节点</button>
+        <button class="btn ghost" onclick="openDownloads()">打开接收目录</button>
+      </div>
+    </div>
+    <div id="queuedBox" style="display:none;margin:10px 0;padding:10px;border-radius:10px;background:var(--brand-soft)">
+      <div style="font-size:13px;font-weight:600;margin-bottom:6px">右键「发送到」待发文件：</div>
+      <div id="queuedList" style="font-size:12px;margin-bottom:8px"></div>
+      <button class="btn" onclick="sendQueued()">立即发给所选节点</button>
+    </div>
+    <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
+      点击选择文件，或直接把文件拖到这里发送（支持大文件，流式上传）
+      <input type="file" id="fileInput" multiple style="display:none" onchange="uploadFiles(this.files)" />
+    </div>
+    <div style="margin-top:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <b style="font-size:13px">收件箱与公共中转</b>
+        <button class="btn ghost" style="padding:5px 12px" onclick="refreshInbox()">刷新列表</button>
+      </div>
+      <div id="inboxList" class="list-empty">暂无待接收文件</div>
+    </div>
+  </div>
+
+  <!-- 2. 剪贴板同步 -->
+  <div class="sec-head">
+    <span class="sec-title">剪贴板自动同步（10 MB 以内自动，超过静默跳过）</span>
+    <button class="help-btn" title="查看说明" onclick="openHelp('clipboard')">!</button>
+  </div>
+  <div class="card">
+    <div class="row">
+      <div>
+        <div style="font-weight:600;font-size:14px" id="scStatusText">等待同步</div>
+        <div style="font-size:12px;color:var(--muted)" id="scCacheText">暂无附件缓存</div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="btn ghost" onclick="apiPost('/api/sc/test')">测试连接</button>
+        <button class="btn" onclick="apiPost('/api/sc/pull')">立即拉取</button>
+      </div>
+    </div>
+    <div class="row" id="pendingLargeRow" style="display:none">
+      <div>
+        <div style="font-weight:600;font-size:13px;color:var(--brand)" id="pendingLargeTitle"></div>
+        <div style="font-size:12px;color:var(--muted)">超过 10 MB 自动同步上限，未自动下载</div>
+      </div>
+      <button class="btn" onclick="apiPost('/api/sc/pull-large')">按需手动下载</button>
+    </div>
+  </div>
+
+  <!-- 3. Rime 词库同步 -->
+  <div class="sec-head">
+    <span class="sec-title">Rime 词库同步（小狼毫 Weasel + WebDAV）</span>
+    <button class="help-btn" title="查看说明" onclick="openHelp('rime')">!</button>
+  </div>
+  <div class="card">
+    <div class="row">
+      <div>
+        <div style="font-weight:600;font-size:14px" id="rimeStatusText">等待同步</div>
+        <div style="font-size:12px;color:var(--muted)">自动调用 WeaselDeployer /sync，按设备分目录同步并跳过传输目录</div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="btn ghost" onclick="apiPost('/api/rime/test')">测试连接</button>
+        <button class="btn" onclick="apiPost('/api/rime/sync')">立即同步词库</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. 连接与参数设置 -->
+  <div class="sec-head">
+    <span class="sec-title">同步服务器与设备设置</span>
+    <button class="help-btn" title="查看说明" onclick="openHelp('config')">!</button>
+  </div>
+  <div class="card">
+    <div class="grid">
+      <div><label>本机节点显示名称</label><input type="text" id="c_displayName" /></div>
+      <div><label>Rime 设备 ID</label><input type="text" id="c_deviceId" /></div>
+      <div><label>SyncClipboard 主地址</label><input type="text" id="c_scPrimaryUrl" placeholder="http://192.168.1.10:5033" /></div>
+      <div><label>SyncClipboard 备用地址</label><input type="text" id="c_scBackupUrl" /></div>
+      <div><label>SyncClipboard 用户名</label><input type="text" id="c_scUsername" /></div>
+      <div><label>SyncClipboard 密码（留空不修改）</label><input type="password" id="c_scPassword" placeholder="已配置" /></div>
+      <div><label>WebDAV 主地址</label><input type="text" id="c_rimePrimaryUrl" placeholder="http://192.168.1.10:5034" /></div>
+      <div><label>WebDAV 备用地址</label><input type="text" id="c_rimeBackupUrl" /></div>
+      <div><label>WebDAV 用户名</label><input type="text" id="c_rimeUsername" /></div>
+      <div><label>WebDAV 密码（留空不修改）</label><input type="password" id="c_rimePassword" placeholder="已配置" /></div>
+      <div><label>词库自动同步间隔（分钟）</label><input type="number" id="c_rimeSyncIntervalMin" min="5" max="1440" /></div>
+      <div><label>文件接收目录</label><input type="text" id="c_downloadsDir" /></div>
+      <div style="display:flex;align-items:center;gap:8px;padding-top:6px"><input type="checkbox" id="c_scEnabled" /><label for="c_scEnabled" style="margin:0;color:var(--text)">启用剪贴板自动同步</label></div>
+      <div style="display:flex;align-items:center;gap:8px;padding-top:6px"><input type="checkbox" id="c_rimeEnabled" /><label for="c_rimeEnabled" style="margin:0;color:var(--text)">启用 Rime 词库定时同步</label></div>
+    </div>
+    <div style="margin-top:14px;display:flex;justify-content:flex-end">
+      <button class="btn" onclick="saveConfig()">保存配置</button>
+    </div>
+  </div>
+
+  <!-- 5. 运行日志 -->
+  <div class="sec-head"><span class="sec-title">运行日志</span></div>
+  <div class="card"><div class="logbox" id="logBox">加载中…</div></div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<div class="modal-bg" id="helpModal" onclick="if(event.target===this)closeHelp()">
+  <div class="modal">
+    <div style="display:flex;align-items:center;gap:10px">
+      <div class="help-btn" style="display:grid;place-items:center">!</div>
+      <div>
+        <div style="font-size:17px;font-weight:700" id="hTitle"></div>
+        <div style="font-size:12px;color:var(--muted)" id="hSub"></div>
+      </div>
+    </div>
+    <div class="modal-illus" id="hIllus"></div>
+    <div id="hItems"></div>
+    <button class="btn" style="width:100%;margin-top:10px;padding:11px" onclick="closeHelp()">我知道了</button>
+  </div>
+</div>
+
+<script>
+const HELP = {
+  transfer: {
+    title: "跨设备节点文件传输",
+    sub: "自动发现同一同步网络内的手机与电脑，支持大文件流式收发",
+    svg: `<svg width="260" height="82" viewBox="0 0 260 82" fill="none"><rect x="10" y="18" width="66" height="46" rx="10" fill="var(--surface)" stroke="var(--brand)" stroke-width="2"/><text x="43" y="45" text-anchor="middle" font-size="12" fill="var(--text)">电脑端</text><rect x="184" y="18" width="66" height="46" rx="10" fill="var(--surface)" stroke="var(--brand)" stroke-width="2"/><text x="217" y="45" text-anchor="middle" font-size="12" fill="var(--text)">手机端</text><path d="M84 34H176M176 34L168 28M176 34L168 40" stroke="var(--brand)" stroke-width="2.5" stroke-linecap="round"/><path d="M176 48H84M84 48L92 42M84 48L92 54" stroke="#3B82F6" stroke-width="2.5" stroke-linecap="round"/></svg>`,
+    items: [
+      ["自动发现设备节点", "本机会定时向 WebDAV 上报在线状态，同时识别手机 EchoIME 和其他已同步 Rime 的电脑。"],
+      ["发给指定设备 vs 公共中转", "选某台设备会直投对方专属收件箱并弹出到达提醒；选公共中转则所有接入设备都能下载。"],
+      ["右键「发送到」快捷发送", "在资源管理器右键任意文件 → 发送到 → EchoIME 传文件，即可自动加入本页待发队列。"]
+    ]
+  },
+  clipboard: {
+    title: "剪贴板 10 MB 自动同步",
+    sub: "文本、截图与小文件自动同步，超过 10 MB 静默跳过不打扰",
+    svg: `<svg width="260" height="82" viewBox="0 0 260 82" fill="none"><rect x="20" y="16" width="96" height="50" rx="10" fill="var(--surface)" stroke="var(--brand)" stroke-width="2"/><text x="68" y="38" text-anchor="middle" font-size="11" fill="var(--brand)" font-weight="700">≤ 10 MB</text><text x="68" y="54" text-anchor="middle" font-size="11" fill="var(--muted)">自动同步</text><rect x="144" y="16" width="96" height="50" rx="10" fill="var(--surface)" stroke="#F59E0B" stroke-width="2"/><text x="192" y="38" text-anchor="middle" font-size="11" fill="#F59E0B" font-weight="700">> 10 MB</text><text x="192" y="54" text-anchor="middle" font-size="11" fill="var(--muted)">静默跳过/按需下</text></svg>`,
+    items: [
+      ["10 MB 自动上限", "复制文本、截图或单文件不超过 10 MB 时自动推送；超过 10 MB 静默不同步，防止误传大文件卡网。"],
+      ["密码隐私保护", "自动识别 Windows 敏感剪贴板标记（密码管理器与系统隐私项），绝不上传密码。"],
+      ["远端大文件按需拉取", "若其他设备推送了超过 10 MB 的附件，本页会显示提示条，点「按需手动下载」才会下载。"]
+    ]
+  },
+  rime: {
+    title: "Rime 词库 WebDAV 同步",
+    sub: "配合原版小狼毫 Weasel，按设备分目录双向合并词频",
+    svg: `<svg width="260" height="82" viewBox="0 0 260 82" fill="none"><rect x="16" y="18" width="76" height="46" rx="10" fill="var(--surface)" stroke="var(--brand)" stroke-width="2"/><text x="54" y="45" text-anchor="middle" font-size="11" fill="var(--text)">Weasel 导出</text><rect x="168" y="18" width="76" height="46" rx="10" fill="var(--surface)" stroke="var(--brand)" stroke-width="2"/><text x="206" y="45" text-anchor="middle" font-size="11" fill="var(--text)">WebDAV 合并</text><path d="M98 41H162M162 41L154 35M162 41L154 47" stroke="var(--brand)" stroke-width="2.5" stroke-linecap="round"/></svg>`,
+    items: [
+      ["四步安全同步", "先静默调用 WeaselDeployer /sync 导出本机词频 → 上传本机目录 → 拉取他机目录 → 再次合并进小狼毫。"],
+      ["自动隔离传输目录", "同步词库时会自动跳过 echoime-transfer/ 目录，不污染本地 Rime sync 目录。"]
+    ]
+  },
+  config: {
+    title: "主备地址与本地安全",
+    sub: "支持双链路自动切换，本地接口仅监听本机回环并启用会话令牌",
+    svg: `<svg width="260" height="82" viewBox="0 0 260 82" fill="none"><rect x="18" y="14" width="100" height="24" rx="8" fill="var(--surface)" stroke="var(--brand)" stroke-width="2"/><text x="68" y="30" text-anchor="middle" font-size="11" fill="var(--text)">主地址优先</text><rect x="18" y="46" width="100" height="24" rx="8" fill="var(--surface)" stroke="#3B82F6" stroke-width="2"/><text x="68" y="62" text-anchor="middle" font-size="11" fill="var(--text)">故障自动切备用</text><rect x="150" y="24" width="92" height="36" rx="10" fill="var(--surface)" stroke="var(--brand)" stroke-width="2"/><text x="196" y="46" text-anchor="middle" font-size="11" fill="var(--text)">127.0.0.1 鉴权</text></svg>`,
+    items: [
+      ["主备自动切换", "可同时填 EasyTier 与 Tailscale 两个地址；主地址超时或 5xx 时自动切备用，60 秒内优先走通畅链路。"],
+      ["密码脱敏保存", "页面不会回显已保存密码；留空保存则保持原密码不变。"]
+    ]
+  }
+};
+
+function openHelp(k){
+  const h = HELP[k]; if(!h) return;
+  document.getElementById('hTitle').textContent = h.title;
+  document.getElementById('hSub').textContent = h.sub;
+  document.getElementById('hIllus').innerHTML = h.svg;
+  document.getElementById('hItems').innerHTML = h.items.map(i=>`<div class="modal-item"><b>${i[0]}</b><span>${i[1]}</span></div>`).join('');
+  document.getElementById('helpModal').classList.add('open');
+}
+function closeHelp(){ document.getElementById('helpModal').classList.remove('open'); }
+function toast(msg){
+  const t = document.getElementById('toast'); t.textContent = msg; t.classList.add('show');
+  setTimeout(()=>t.classList.remove('show'), 2800);
+}
+function fmtSize(b){
+  if(b < 0) return '未知大小';
+  if(b < 1024) return b + ' B';
+  if(b < 1048576) return (b/1024).toFixed(1) + ' KB';
+  return (b/1048576).toFixed(2) + ' MB';
+}
+async function apiPost(url, body){
+  try {
+    const r = await fetch(url, { method:'POST', headers: body ? {'Content-Type':'application/json'} : {}, body: body ? JSON.stringify(body) : undefined });
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    if(d.message) toast(d.message);
+    await refreshStatus();
+    return d;
+  } catch(e){ toast(e.message); }
+}
+async function refreshStatus(){
+  const r = await fetch('/api/status'); if(!r.ok) return;
+  const s = await r.json();
+  document.getElementById('selfInfo').textContent = `本机节点：${s.selfNode.displayName} (${s.selfNode.nodeId})`;
+  const scPill = document.getElementById('scPill');
+  scPill.textContent = s.scHealthy ? '剪贴板：已连通' : '剪贴板：待连接';
+  scPill.className = 'pill' + (s.scHealthy ? ' ok' : '');
+  const wdPill = document.getElementById('wdPill');
+  wdPill.textContent = s.webdavHealthy ? 'WebDAV：已连通' : 'WebDAV：待连接';
+  wdPill.className = 'pill' + (s.webdavHealthy ? ' ok' : '');
+  document.getElementById('pauseBtn').textContent = s.paused ? '恢复同步' : '暂停同步';
+  document.getElementById('scStatusText').textContent = s.scStatus;
+  document.getElementById('rimeStatusText').textContent = s.rimeStatus;
+  document.getElementById('scCacheText').textContent = s.cachedAttachment
+    ? `最新缓存：${s.cachedAttachment.fileName}（${fmtSize(s.cachedAttachment.size)}）`
+    : '暂无附件缓存';
+  const pl = document.getElementById('pendingLargeRow');
+  if(s.pendingLarge){
+    pl.style.display = 'flex';
+    document.getElementById('pendingLargeTitle').textContent = `远端大文件：${s.pendingLarge.dataName}（${fmtSize(s.pendingLarge.size)}）`;
+  } else { pl.style.display = 'none'; }
+
+  const sel = document.getElementById('targetNode');
+  const prev = sel.value;
+  sel.innerHTML = '';
+  for(const n of (s.nodes || [])){
+    const opt = document.createElement('option');
+    opt.value = n.nodeId;
+    opt.textContent = `${n.displayName} (${n.platform} · ${n.nodeId})`;
+    sel.appendChild(opt);
+  }
+  const sharedOpt = document.createElement('option');
+  sharedOpt.value = '__shared__';
+  sharedOpt.textContent = '公共中转目录（所有设备可见）';
+  sel.appendChild(sharedOpt);
+  if(prev && [...sel.options].some(o=>o.value===prev)) sel.value = prev;
+
+  const qBox = document.getElementById('queuedBox');
+  if(s.queuedSendFiles && s.queuedSendFiles.length){
+    qBox.style.display = 'block';
+    document.getElementById('queuedList').textContent = s.queuedSendFiles.join('，');
+  } else { qBox.style.display = 'none'; }
+
+  const ib = document.getElementById('inboxList');
+  ib.textContent = '';
+  if(!s.incoming || !s.incoming.length){
+    ib.className = 'list-empty';
+    ib.textContent = '暂无待接收文件';
+  } else {
+    ib.className = '';
+    for(const f of s.incoming){
+      const row = document.createElement('div');
+      row.className = 'row';
+      const left = document.createElement('div');
+      const title = document.createElement('div');
+      title.style.cssText = 'font-size:13px;font-weight:600';
+      title.textContent = `[${f.bucket==='inbox'?'发给本机':'公共中转'}] ${f.name}`;
+      const sub = document.createElement('div');
+      sub.style.cssText = 'font-size:12px;color:var(--muted)';
+      sub.textContent = fmtSize(f.size);
+      left.append(title, sub);
+      const right = document.createElement('div');
+      right.style.cssText = 'display:flex;gap:6px';
+      const dlBtn = document.createElement('button');
+      dlBtn.className = 'btn';
+      dlBtn.style.padding = '5px 12px';
+      dlBtn.textContent = '下载';
+      dlBtn.addEventListener('click', () => downloadRemote(f.remotePath));
+      const delBtn = document.createElement('button');
+      delBtn.className = 'btn danger';
+      delBtn.style.padding = '5px 10px';
+      delBtn.textContent = '删除';
+      delBtn.addEventListener('click', () => deleteRemote(f.remotePath));
+      right.append(dlBtn, delBtn);
+      row.append(left, right);
+      ib.appendChild(row);
+    }
+  }
+  document.getElementById('logBox').textContent = (s.logs || []).slice(-60).join('\n') || '暂无日志';
+}
+async function loadConfig(){
+  const r = await fetch('/api/config'); if(!r.ok) return;
+  const c = await r.json();
+  for(const k of ['displayName','deviceId','scPrimaryUrl','scBackupUrl','scUsername','rimePrimaryUrl','rimeBackupUrl','rimeUsername','rimeSyncIntervalMin','downloadsDir']){
+    const el = document.getElementById('c_' + k); if(el) el.value = c[k] ?? '';
+  }
+  document.getElementById('c_scEnabled').checked = !!c.scEnabled;
+  document.getElementById('c_rimeEnabled').checked = !!c.rimeEnabled;
+}
+async function saveConfig(){
+  const body = {
+    scEnabled: document.getElementById('c_scEnabled').checked,
+    rimeEnabled: document.getElementById('c_rimeEnabled').checked,
+    displayName: document.getElementById('c_displayName').value,
+    deviceId: document.getElementById('c_deviceId').value,
+    scPrimaryUrl: document.getElementById('c_scPrimaryUrl').value,
+    scBackupUrl: document.getElementById('c_scBackupUrl').value,
+    scUsername: document.getElementById('c_scUsername').value,
+    scPassword: document.getElementById('c_scPassword').value,
+    rimePrimaryUrl: document.getElementById('c_rimePrimaryUrl').value,
+    rimeBackupUrl: document.getElementById('c_rimeBackupUrl').value,
+    rimeUsername: document.getElementById('c_rimeUsername').value,
+    rimePassword: document.getElementById('c_rimePassword').value,
+    rimeSyncIntervalMin: Number(document.getElementById('c_rimeSyncIntervalMin').value || 30),
+    downloadsDir: document.getElementById('c_downloadsDir').value
+  };
+  const r = await fetch('/api/config', { method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  const d = await r.json();
+  if(r.ok){ toast('配置已保存'); document.getElementById('c_scPassword').value=''; document.getElementById('c_rimePassword').value=''; refreshStatus(); }
+  else toast(d.error || '保存失败');
+}
+async function uploadFiles(files){
+  const target = document.getElementById('targetNode').value || '__shared__';
+  for(const f of files){
+    toast('正在发送 ' + f.name + '…');
+    const r = await fetch(`/api/transfer/upload?target=${encodeURIComponent(target)}&name=${encodeURIComponent(f.name)}`, { method:'POST', body: f });
+    const d = await r.json();
+    toast(r.ok ? d.message : (d.error || '发送失败'));
+  }
+  await refreshInbox();
+}
+async function sendQueued(){
+  const r = await fetch('/api/status'); const s = await r.json();
+  const target = document.getElementById('targetNode').value || '__shared__';
+  await apiPost('/api/transfer/send-local', { paths: s.queuedSendFiles || [], targetNodeId: target === '__shared__' ? null : target });
+}
+function downloadRemote(remotePath){ apiPost('/api/transfer/download', { remotePath }); }
+function deleteRemote(remotePath){ if(confirm('确认从 WebDAV 删除该文件？')) apiPost('/api/transfer/delete', { remotePath }); }
+function refreshNodes(){ apiPost('/api/nodes/refresh'); }
+function refreshInbox(){ apiPost('/api/inbox/refresh'); }
+function openDownloads(){ apiPost('/api/open-downloads'); }
+function togglePause(){ apiPost('/api/toggle-pause'); }
+
+const dz = document.getElementById('dropzone');
+dz.addEventListener('dragover', e=>{ e.preventDefault(); dz.classList.add('over'); });
+dz.addEventListener('dragleave', ()=>dz.classList.remove('over'));
+dz.addEventListener('drop', e=>{ e.preventDefault(); dz.classList.remove('over'); if(e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files); });
+
+loadConfig(); refreshStatus(); setInterval(refreshStatus, 5000);
+</script>
+</body>
+</html>

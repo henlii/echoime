@@ -9,6 +9,8 @@
 #include <memory>
 #include <future>
 #include <fstream>
+#include <mutex>
+#include <unordered_set>
 
 #include <android/log.h>
 
@@ -33,6 +35,8 @@
 #include <unicode_public.h>
 #include <clipboard_public.h>
 
+#include <libime/core/prediction.h>
+#include <libime/core/userlanguagemodel.h>
 #include <libime/pinyin/pinyindictionary.h>
 #include <libime/table/tablebaseddictionary.h>
 
@@ -1287,6 +1291,224 @@ Java_org_fcitx_fcitx5_android_utils_Ini_writeAsIni(JNIEnv *env, jclass clazz, js
     auto config = jobjectToRawConfig(env, value);
     fcitx::writeAsIni(config, fp);
     std::fclose(fp);
+}
+
+namespace {
+
+class EchoLocalPredictorEngine {
+public:
+    static EchoLocalPredictorEngine &Instance() {
+        static EchoLocalPredictorEngine instance;
+        return instance;
+    }
+
+    std::vector<std::string> predict(const std::string &lmPath, const std::string &context, size_t maxResults) {
+        if (lmPath.empty() || context.empty() || maxResults == 0) {
+            return {};
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!ensureLoadedLocked(lmPath)) {
+            return {};
+        }
+        auto chars = splitUtf8Chars(context);
+        if (chars.empty()) {
+            return {};
+        }
+        auto tokens = segmentChineseLocked(chars);
+        if (tokens.empty()) {
+            return {};
+        }
+
+        std::vector<std::string> results;
+        std::unordered_set<std::string> seen;
+        const std::string lastToken = tokens.back();
+
+        auto containsFourByteUtf8 = [](const std::string &s) {
+            for (unsigned char c : s) {
+                if ((c & 0xF8) == 0xF0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        auto appendFiltered = [&](const std::vector<std::string> &raw) {
+            for (const auto &word : raw) {
+                if (results.size() >= maxResults) {
+                    break;
+                }
+                if (word.empty() || word == "<unk>" || word == "<s>" || word == "</s>" ||
+                    word == lastToken || containsFourByteUtf8(word)) {
+                    continue;
+                }
+                if (seen.insert(word).second) {
+                    results.push_back(word);
+                }
+            }
+        };
+
+        try {
+            appendFiltered(prediction_->predict(tokens, maxResults));
+            if (results.size() < 4 && chars.size() >= 2) {
+                std::string suffix2 = chars[chars.size() - 2] + chars[chars.size() - 1];
+                if (suffix2 != lastToken) {
+                    appendFiltered(prediction_->predict({suffix2}, maxResults));
+                }
+            }
+            if (results.size() < 4) {
+                const std::string &suffix1 = chars.back();
+                if (suffix1 != lastToken) {
+                    appendFiltered(prediction_->predict({suffix1}, maxResults));
+                }
+            }
+        } catch (const std::exception &e) {
+            FCITX_WARN() << "EchoLocalPredictor predict failed: " << e.what();
+        }
+        return results;
+    }
+
+    void learn(const std::string &lmPath, const std::string &prevWord, const std::string &nextWord) {
+        if (lmPath.empty() || prevWord.empty() || nextWord.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!ensureLoadedLocked(lmPath)) {
+            return;
+        }
+        try {
+            std::vector<std::string> pair{prevWord, nextWord};
+            model_->history().add(pair);
+        } catch (const std::exception &e) {
+            FCITX_WARN() << "EchoLocalPredictor learn failed: " << e.what();
+        }
+    }
+
+private:
+    bool ensureLoadedLocked(const std::string &lmPath) {
+        if (loadedPath_ == lmPath && model_ && prediction_) {
+            return true;
+        }
+        try {
+            auto model = std::make_unique<libime::UserLanguageModel>(lmPath.c_str());
+            auto prediction = std::make_unique<libime::Prediction>();
+            prediction->setUserLanguageModel(model.get());
+            model_ = std::move(model);
+            prediction_ = std::move(prediction);
+            loadedPath_ = lmPath;
+            FCITX_INFO() << "EchoLocalPredictor loaded model: " << lmPath;
+            return true;
+        } catch (const std::exception &e) {
+            FCITX_WARN() << "EchoLocalPredictor failed to load " << lmPath << ": " << e.what();
+            model_.reset();
+            prediction_.reset();
+            loadedPath_.clear();
+            return false;
+        }
+    }
+
+    static std::vector<std::string> splitUtf8Chars(const std::string &text) {
+        std::vector<std::string> chars;
+        size_t i = 0;
+        const size_t n = text.size();
+        while (i < n) {
+            unsigned char c = static_cast<unsigned char>(text[i]);
+            size_t len = 1;
+            if ((c & 0x80) == 0x00) {
+                len = 1;
+            } else if ((c & 0xE0) == 0xC0) {
+                len = 2;
+            } else if ((c & 0xF0) == 0xE0) {
+                len = 3;
+            } else if ((c & 0xF8) == 0xF0) {
+                len = 4;
+            }
+            if (i + len > n) {
+                break;
+            }
+            chars.emplace_back(text.substr(i, len));
+            i += len;
+        }
+        return chars;
+    }
+
+    std::vector<std::string> segmentChineseLocked(const std::vector<std::string> &chars) {
+        std::vector<std::string> reversedTokens;
+        size_t end = chars.size();
+        constexpr size_t kMaxWordChars = 4;
+        while (end > 0) {
+            size_t matchedLen = 1;
+            size_t maxLen = std::min(kMaxWordChars, end);
+            for (size_t len = maxLen; len >= 2; --len) {
+                std::string cand;
+                for (size_t k = end - len; k < end; ++k) {
+                    cand += chars[k];
+                }
+                if (!model_->isUnknown(model_->index(cand), cand)) {
+                    matchedLen = len;
+                    break;
+                }
+            }
+            std::string word;
+            for (size_t k = end - matchedLen; k < end; ++k) {
+                word += chars[k];
+            }
+            reversedTokens.push_back(std::move(word));
+            end -= matchedLen;
+        }
+        std::reverse(reversedTokens.begin(), reversedTokens.end());
+        return reversedTokens;
+    }
+
+    std::mutex mutex_;
+    std::string loadedPath_;
+    std::unique_ptr<libime::UserLanguageModel> model_;
+    std::unique_ptr<libime::Prediction> prediction_;
+};
+
+} // namespace
+
+extern "C"
+JNIEXPORT jobjectArray JNICALL
+Java_org_fcitx_fcitx5_android_echoime_ai_EchoLocalPredictor_nativePredict(
+        JNIEnv *env, jclass clazz, jstring lm_path, jstring context, jint max_results) {
+    FCITX_UNUSED(clazz);
+    jclass stringClass = env->FindClass("java/lang/String");
+    if (!stringClass) {
+        return nullptr;
+    }
+    if (!lm_path || !context || max_results <= 0) {
+        jobjectArray empty = env->NewObjectArray(0, stringClass, nullptr);
+        env->DeleteLocalRef(stringClass);
+        return empty;
+    }
+    const auto results = EchoLocalPredictorEngine::Instance().predict(
+            *CString(env, lm_path),
+            *CString(env, context),
+            static_cast<size_t>(max_results)
+    );
+    jobjectArray array = env->NewObjectArray(static_cast<jsize>(results.size()), stringClass, nullptr);
+    if (array) {
+        for (size_t i = 0; i < results.size(); ++i) {
+            env->SetObjectArrayElement(array, static_cast<jsize>(i), *JString(env, results[i]));
+        }
+    }
+    env->DeleteLocalRef(stringClass);
+    return array;
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_org_fcitx_fcitx5_android_echoime_ai_EchoLocalPredictor_nativeLearn(
+        JNIEnv *env, jclass clazz, jstring lm_path, jstring prev_word, jstring next_word) {
+    FCITX_UNUSED(clazz);
+    if (!lm_path || !prev_word || !next_word) {
+        return;
+    }
+    EchoLocalPredictorEngine::Instance().learn(
+            *CString(env, lm_path),
+            *CString(env, prev_word),
+            *CString(env, next_word)
+    );
 }
 
 #pragma GCC diagnostic pop

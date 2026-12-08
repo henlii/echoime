@@ -281,6 +281,13 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             expandedCandidateGridSpanCountLandscape = secondary
         }
 
+        val localPrediction = switch(
+            R.string.echo_local_prediction,
+            "echo_local_prediction",
+            true,
+            summary = R.string.echo_local_prediction_summary
+        )
+
     }
 
     inner class Candidates :

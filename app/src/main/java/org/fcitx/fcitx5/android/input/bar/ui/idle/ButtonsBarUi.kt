@@ -66,16 +66,10 @@ class ButtonsBarUi(override val ctx: Context, private val theme: Theme) : Ui {
         onClick: (EchoToolbarCatalog.ToolbarItem, View) -> Unit,
         onLongClick: ((EchoToolbarCatalog.ToolbarItem, View) -> Boolean)?
     ): View {
-        val accent = theme.accentKeyBackgroundColor
-        val softFill = EchoToolbarCatalog.blendColor(
-            theme.keyBackgroundColor,
-            accent,
-            if (theme.isDark) 0.18f else 0.10f
-        )
-        val fillColor = if (item.active) theme.genericActiveBackgroundColor else softFill
-        val iconColor = if (item.active) theme.genericActiveForegroundColor else accent
+        val fillColor = if (item.active) theme.genericActiveBackgroundColor else theme.keyBackgroundColor
+        val iconColor = if (item.active) theme.genericActiveForegroundColor else theme.keyTextColor
         val textColor = if (item.active) theme.genericActiveForegroundColor else theme.keyTextColor
-        val strokeColor = if (item.active) theme.genericActiveBackgroundColor else accent.alpha(0.32f)
+        val strokeColor = if (item.active) theme.genericActiveBackgroundColor else theme.dividerColor
 
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL

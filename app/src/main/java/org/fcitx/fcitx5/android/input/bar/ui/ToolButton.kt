@@ -60,6 +60,14 @@ class ToolButton(context: Context) : CustomGestureView(context) {
         image.imageTintList = ColorStateList.valueOf(color)
     }
 
+    fun clearIconTint() {
+        image.imageTintList = null
+    }
+
+    fun setIconPadding(px: Int) {
+        image.padding = px
+    }
+
     fun setPressHighlightColor(@ColorInt color: Int) {
         background = if (disableAnimation) {
             circlePressHighlightDrawable(color)

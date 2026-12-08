@@ -1,16 +1,45 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
+    <!-- Fixed-color EchoIME emerald brand badge -->
+    <path android:pathData="M12,1A11,11 0 1,1 11.99,1Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="22"
+                android:endY="22"
+                android:startX="2"
+                android:startY="2"
+                android:type="linear">
+                <item
+                    android:color="#FF18D876"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FF07C160"
+                    android:offset="0.55" />
+                <item
+                    android:color="#FF048B54"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Crisp white EchoIME "E" + 2 concentric echo arcs -->
     <path
-        android:fillColor="#FF000000"
-        android:pathData="M5,5.5C5,4.67 5.67,4 6.5,4H14.5C15.33,4 16,4.67 16,5.5C16,6.33 15.33,7 14.5,7H8V10.5H13.2C14.03,10.5 14.7,11.17 14.7,12C14.7,12.83 14.03,13.5 13.2,13.5H8V17H14.5C15.33,17 16,17.67 16,18.5C16,19.33 15.33,20 14.5,20H6.5C5.67,20 5,19.33 5,18.5V5.5Z" />
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M6.2,7.9C6.2,7.13 6.83,6.5 7.6,6.5H12.2C12.97,6.5 13.6,7.13 13.6,7.9C13.6,8.67 12.97,9.3 12.2,9.3H9.0V10.8H11.6C12.32,10.8 12.9,11.38 12.9,12.1C12.9,12.82 12.32,13.4 11.6,13.4H9.0V14.9H12.2C12.97,14.9 13.6,15.53 13.6,16.3C13.6,17.07 12.97,17.7 12.2,17.7H7.6C6.83,17.7 6.2,17.07 6.2,16.3V7.9Z" />
     <path
         android:fillColor="@android:color/transparent"
-        android:pathData="M17.2,8.5C18.6,9.4 19.5,10.6 19.5,12C19.5,13.4 18.6,14.6 17.2,15.5"
-        android:strokeWidth="2.1"
-        android:strokeColor="#FF000000"
+        android:pathData="M14.7,9.6C15.7,10.3 16.3,11.1 16.3,12.1C16.3,13.1 15.7,13.9 14.7,14.6"
+        android:strokeWidth="1.45"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M16.5,7.8C18.0,8.9 18.9,10.4 18.9,12.1C18.9,13.8 18.0,15.3 16.5,16.4"
+        android:strokeWidth="1.45"
+        android:strokeColor="#FFFFFFFF"
         android:strokeLineCap="round" />
 </vector>

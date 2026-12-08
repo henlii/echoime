@@ -74,32 +74,18 @@ class IdleUi(
         }
 
     val menuButton = ToolButton(ctx, R.drawable.ic_echo_logo_24, theme).apply {
-        val accent = theme.genericActiveBackgroundColor
-        setIconTint(accent)
-        background = EchoToolbarCatalog.createCapsuleBackground(
-            ctx,
-            fillColor = EchoToolbarCatalog.blendColor(
-                theme.keyBackgroundColor,
-                accent,
-                if (theme.isDark) 0.20f else 0.13f
-            ),
-            strokeColor = accent.alpha(0.38f),
-            rippleColor = theme.keyPressHighlightColor
-        )
+        clearIconTint()
+        setIconPadding(ctx.dp(2))
+        setPressHighlightColor(theme.keyPressHighlightColor)
         contentDescription = ctx.getString(R.string.echo_toolbar_panel_title)
     }
 
     val hideKeyboardButton = ToolButton(ctx, R.drawable.ic_baseline_arrow_drop_down_24, theme).apply {
-        val accent = theme.accentKeyBackgroundColor
-        setIconTint(accent)
+        setIconTint(theme.keyTextColor)
         background = EchoToolbarCatalog.createCapsuleBackground(
             ctx,
-            fillColor = EchoToolbarCatalog.blendColor(
-                theme.keyBackgroundColor,
-                accent,
-                if (theme.isDark) 0.16f else 0.08f
-            ),
-            strokeColor = accent.alpha(0.28f),
+            fillColor = theme.keyBackgroundColor,
+            strokeColor = theme.dividerColor,
             rippleColor = theme.keyPressHighlightColor
         )
     }
@@ -173,10 +159,19 @@ class IdleUi(
     private fun updateMenuButtonIcon() {
         if (inPrivate) {
             menuButton.setIcon(R.drawable.ic_view_private)
-            menuButton.setIconTint(theme.altKeyTextColor)
+            menuButton.setIconTint(theme.keyTextColor)
+            menuButton.setIconPadding(ctx.dp(6))
+            menuButton.background = EchoToolbarCatalog.createCapsuleBackground(
+                ctx,
+                fillColor = theme.keyBackgroundColor,
+                strokeColor = theme.dividerColor,
+                rippleColor = theme.keyPressHighlightColor
+            )
         } else {
             menuButton.setIcon(R.drawable.ic_echo_logo_24)
-            menuButton.setIconTint(theme.genericActiveBackgroundColor)
+            menuButton.clearIconTint()
+            menuButton.setIconPadding(ctx.dp(2))
+            menuButton.setPressHighlightColor(theme.keyPressHighlightColor)
         }
     }
 

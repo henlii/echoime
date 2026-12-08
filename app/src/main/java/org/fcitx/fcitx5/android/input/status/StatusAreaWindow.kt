@@ -399,19 +399,10 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
         accent: Boolean,
         onClick: () -> Unit
     ): View {
-        val themeAccent = theme.accentKeyBackgroundColor
-        val fill = if (accent) {
-            theme.genericActiveBackgroundColor
-        } else {
-            EchoToolbarCatalog.blendColor(
-                theme.keyBackgroundColor,
-                themeAccent,
-                if (theme.isDark) 0.18f else 0.10f
-            )
-        }
-        val iconFg = if (accent) theme.genericActiveForegroundColor else themeAccent
+        val fill = if (accent) theme.genericActiveBackgroundColor else theme.keyBackgroundColor
+        val iconFg = if (accent) theme.genericActiveForegroundColor else theme.keyTextColor
         val textFg = if (accent) theme.genericActiveForegroundColor else theme.keyTextColor
-        val stroke = if (accent) theme.genericActiveBackgroundColor else themeAccent.alpha(0.32f)
+        val stroke = if (accent) theme.genericActiveBackgroundColor else theme.dividerColor
         return LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -536,18 +527,9 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
         RecyclerView.ViewHolder(views.root) {
         fun bind(item: EchoToolbarCatalog.ToolbarItem, isPinned: Boolean, showBadge: Boolean) {
             val active = if (showBadge) isPinned else item.active
-            val themeAccent = theme.accentKeyBackgroundColor
-            val fill = if (active) {
-                theme.genericActiveBackgroundColor
-            } else {
-                EchoToolbarCatalog.blendColor(
-                    theme.keyBackgroundColor,
-                    themeAccent,
-                    if (theme.isDark) 0.16f else 0.09f
-                )
-            }
-            val fg = if (active) theme.genericActiveForegroundColor else themeAccent
-            val stroke = if (active) theme.genericActiveBackgroundColor else themeAccent.alpha(0.28f)
+            val fill = if (active) theme.genericActiveBackgroundColor else theme.keyBackgroundColor
+            val fg = if (active) theme.genericActiveForegroundColor else theme.keyTextColor
+            val stroke = if (active) theme.genericActiveBackgroundColor else theme.dividerColor
             views.iconCircle.background = EchoToolbarCatalog.createCapsuleBackground(
                 context,
                 fillColor = fill,

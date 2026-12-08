@@ -505,4 +505,8 @@
     <string name="echo_func_voice">Voice</string>
     <string name="echo_func_transfer">Transfer</string>
     <string name="echo_func_settings">Settings</string>
+    <string name="echo_local_prediction">On-device next-word prediction</string>
+    <string name="echo_local_prediction_summary">Predict next Chinese words locally after committing text or moving the cursor</string>
+    <string name="echo_dismiss_predictions">Dismiss predictions</string>
+    <string name="echo_setup_later">Set up later</string>
 </resources>

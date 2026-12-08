@@ -20,7 +20,8 @@
     boolean equals(java.lang.Object);
 }
 
-# Keep EchoIME WorkManager workers, @Keep listeners, and kotlinx.serialization DTOs
+# Keep EchoIME WorkManager workers, JNI bridges, @Keep listeners, and kotlinx.serialization DTOs
+-keep class org.fcitx.fcitx5.android.echoime.ai.EchoLocalPredictor { *; }
 -keep class org.fcitx.fcitx5.android.echoime.sync.RimeSyncWorker {
     public <init>(...);
 }

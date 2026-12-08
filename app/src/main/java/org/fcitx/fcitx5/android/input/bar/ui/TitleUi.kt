@@ -61,16 +61,11 @@ class TitleUi(override val ctx: Context, private val theme: Theme) : Ui {
     fun setReturnButtonIcon(@DrawableRes icon: Int, asCapsule: Boolean = false) {
         backButton.setIcon(icon)
         if (asCapsule) {
-            val accent = theme.accentKeyBackgroundColor
-            backButton.setIconTint(accent)
+            backButton.setIconTint(theme.keyTextColor)
             backButton.background = EchoToolbarCatalog.createCapsuleBackground(
                 ctx,
-                fillColor = EchoToolbarCatalog.blendColor(
-                    theme.keyBackgroundColor,
-                    accent,
-                    if (theme.isDark) 0.18f else 0.10f
-                ),
-                strokeColor = accent.alpha(0.35f),
+                fillColor = theme.keyBackgroundColor,
+                strokeColor = theme.dividerColor,
                 rippleColor = theme.keyPressHighlightColor
             )
             backButton.contentDescription = ctx.getString(R.string.echo_toolbar_collapse)

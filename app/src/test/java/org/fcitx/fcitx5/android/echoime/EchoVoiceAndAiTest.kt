@@ -7,6 +7,7 @@ package org.fcitx.fcitx5.android.echoime
 import com.sun.net.httpserver.HttpServer
 import org.fcitx.fcitx5.android.echoime.ai.EchoAsrClient
 import org.fcitx.fcitx5.android.echoime.ai.EchoLlmClient
+import org.fcitx.fcitx5.android.echoime.ai.EchoLocalPredictor
 import org.fcitx.fcitx5.android.echoime.sync.NonRetryableSyncException
 import org.fcitx.fcitx5.android.echoime.ui.EchoToolbarCatalog
 import org.fcitx.fcitx5.android.echoime.voice.EchoAudioRecorder
@@ -219,5 +220,29 @@ class EchoVoiceAndAiTest {
         val moved = EchoToolbarCatalog.movePinnedId(removed, 0, 2)
         assertEquals(listOf("undo", "theme", "emoji"), moved)
         assertEquals("undo,theme,emoji", EchoToolbarCatalog.serializePinnedIds(moved))
+    }
+
+    @Test
+    fun localPredictorExtractsTrailingChineseClauseAndLearnPair() {
+        assertEquals("今天天气", EchoLocalPredictor.extractTrailingChineseClause("你好，今天天气"))
+        assertEquals("你好", EchoLocalPredictor.extractTrailingChineseClause("hello 你好"))
+        assertEquals("", EchoLocalPredictor.extractTrailingChineseClause("今天天气！"))
+        assertEquals("", EchoLocalPredictor.extractTrailingChineseClause("hello world"))
+        assertEquals("测试", EchoLocalPredictor.extractTrailingChineseClause("测试\u200B"))
+        assertEquals(
+            "五六七八",
+            EchoLocalPredictor.extractTrailingChineseClause("一二三四五六七八", maxChars = 4)
+        )
+
+        assertEquals(
+            "今天天气" to "真不错",
+            EchoLocalPredictor.buildLearnPair("今天天气", "真不错")
+        )
+        assertEquals(
+            "五六七八" to "九十",
+            EchoLocalPredictor.buildLearnPair("一二三四五六七八", "九十")
+        )
+        assertNull(EchoLocalPredictor.buildLearnPair("", "不错"))
+        assertNull(EchoLocalPredictor.buildLearnPair("今天", " "))
     }
 }

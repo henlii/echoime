@@ -30,7 +30,7 @@ class SetupActivity : FragmentActivity() {
 
     private lateinit var viewPager: ViewPager2
 
-    private lateinit var skipButton: Button
+    private lateinit var laterButton: Button
     private lateinit var prevButton: Button
     private lateinit var nextButton: Button
 
@@ -44,8 +44,8 @@ class SetupActivity : FragmentActivity() {
             windowInsets
         }
         setContentView(binding.root)
-        skipButton = binding.skipButton.apply {
-            text = getString(R.string.skip)
+        laterButton = binding.laterButton.apply {
+            text = getString(R.string.echo_setup_later)
             setOnClickListener { finish() }
         }
         prevButton = binding.prevButton.apply {
@@ -78,7 +78,7 @@ class SetupActivity : FragmentActivity() {
         val isLastPage = viewPager.currentItem.isLastPage()
 
         prevButton.visibility = if (isFirstPage) View.GONE else View.VISIBLE
-        skipButton.visibility = if (allDone) View.GONE else View.VISIBLE
+        laterButton.visibility = if (allDone) View.GONE else View.VISIBLE
         nextButton.text = getString(if (isLastPage) R.string.done else R.string.next)
         nextButton.visibility = if (isLastPage && !allDone) View.GONE else View.VISIBLE
     }

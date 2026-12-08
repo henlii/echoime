@@ -558,6 +558,29 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         barStateMachine.push(CandidatesUpdated, CandidateEmpty to data.candidates.isEmpty())
     }
 
+    fun setLocalPredictionActive(
+        active: Boolean,
+        onDismiss: (() -> Unit)?,
+        restoreToIdle: Boolean = true
+    ) {
+        if (active) {
+            barStateMachine.push(CandidatesUpdated, CandidateEmpty to false)
+            candidateUi.expandButton.setIcon(R.drawable.ic_baseline_expand_less_24)
+            candidateUi.expandButton.contentDescription =
+                context.getString(R.string.echo_dismiss_predictions)
+            candidateUi.expandButton.setOnClickListener {
+                onDismiss?.invoke()
+            }
+            setExpandButtonEnabled(true)
+        } else {
+            setExpandButtonToAttach()
+            setExpandButtonEnabled(false)
+            if (restoreToIdle) {
+                barStateMachine.push(CandidatesUpdated, CandidateEmpty to true)
+            }
+        }
+    }
+
     override fun onWindowAttached(window: InputWindow) {
         when (window) {
             is InputWindow.ExtendedInputWindow<*> -> {

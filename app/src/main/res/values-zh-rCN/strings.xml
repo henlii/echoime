@@ -505,4 +505,8 @@
     <string name="echo_func_voice">语音</string>
     <string name="echo_func_transfer">传文件</string>
     <string name="echo_func_settings">设置</string>
+    <string name="echo_local_prediction">端侧实时联想预测</string>
+    <string name="echo_local_prediction_summary">输入上屏或移动光标后，使用本地语言模型实时联想下一词</string>
+    <string name="echo_dismiss_predictions">关闭联想</string>
+    <string name="echo_setup_later">稍后设置</string>
 </resources>

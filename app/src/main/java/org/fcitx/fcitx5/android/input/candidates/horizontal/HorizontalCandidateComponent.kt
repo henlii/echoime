@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.R
+import org.fcitx.fcitx5.android.core.CandidateWord
 import org.fcitx.fcitx5.android.core.FcitxEvent
 import org.fcitx.fcitx5.android.daemon.launchOnReady
 import org.fcitx.fcitx5.android.input.bar.ExpandButtonStateMachine.BooleanKey.ExpandedCandidatesEmpty
@@ -45,6 +46,8 @@ class HorizontalCandidateComponent :
     private var loadMoreJob: Job? = null
     private var isLoadingMore: Boolean = false
     private var hasMoreCandidates: Boolean = false
+    private var isLocalPredictionMode: Boolean = false
+    private var onLocalPredictionClick: ((String) -> Unit)? = null
 
     // Since expanded candidate window is created once the expand button was clicked,
     // we need to replay the last offset
@@ -73,11 +76,19 @@ class HorizontalCandidateComponent :
             override fun onBindViewHolder(holder: CandidateViewHolder, position: Int) {
                 super.onBindViewHolder(holder, position)
                 holder.itemView.setOnClickListener {
-                    fcitx.launchOnReady { it.select(holder.idx) }
+                    if (isLocalPredictionMode) {
+                        onLocalPredictionClick?.invoke(holder.candidate.text)
+                    } else {
+                        fcitx.launchOnReady { it.select(holder.idx) }
+                    }
                 }
                 holder.itemView.setOnLongClickListener {
-                    inputView.showCandidateActionMenu(holder.idx, holder.candidate.text, holder.ui.root)
-                    true
+                    if (isLocalPredictionMode) {
+                        true
+                    } else {
+                        inputView.showCandidateActionMenu(holder.idx, holder.candidate.text, holder.ui.root)
+                        true
+                    }
                 }
             }
 
@@ -150,6 +161,8 @@ class HorizontalCandidateComponent :
         loadMoreJob?.cancel()
         loadMoreJob = null
         isLoadingMore = false
+        isLocalPredictionMode = false
+        onLocalPredictionClick = null
         val candidates = data.candidates
         val total = data.total
         hasMoreCandidates = candidates.isNotEmpty() && (total < 0 || candidates.size < total)
@@ -159,6 +172,29 @@ class HorizontalCandidateComponent :
             reportedGeneration = generation
             refreshExpanded(0)
         }
+    }
+
+    fun showLocalPredictions(words: List<String>, onClick: (String) -> Unit) {
+        generation++
+        reportedGeneration = generation
+        loadMoreJob?.cancel()
+        loadMoreJob = null
+        isLoadingMore = false
+        hasMoreCandidates = false
+        isLocalPredictionMode = true
+        onLocalPredictionClick = onClick
+        val items = Array(words.size) { i -> CandidateWord("", words[i], "") }
+        adapter.updateCandidates(items, items.size)
+        view.scrollToPosition(0)
+    }
+
+    fun clearLocalPredictions() {
+        if (!isLocalPredictionMode) return
+        generation++
+        reportedGeneration = generation
+        isLocalPredictionMode = false
+        onLocalPredictionClick = null
+        adapter.updateCandidates(emptyArray(), 0)
     }
 
     companion object {

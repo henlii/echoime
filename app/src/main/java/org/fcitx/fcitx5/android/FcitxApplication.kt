@@ -79,6 +79,19 @@ class FcitxApplication : Application(), WorkConfiguration.Provider {
     var isDirectBootMode = false
         private set
 
+    private var isVoiceSubprocess = false
+
+    private fun detectVoiceProcess(): Boolean {
+        val procName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            getProcessName()
+        } else {
+            runCatching {
+                java.io.File("/proc/self/cmdline").readText().trim('\u0000')
+            }.getOrNull().orEmpty()
+        }
+        return procName.endsWith(":voice")
+    }
+
     val directBootAwareContext: Context
         get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isDirectBootMode) {
             createDeviceProtectedStorageContext()
@@ -88,6 +101,13 @@ class FcitxApplication : Application(), WorkConfiguration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
+        isVoiceSubprocess = detectVoiceProcess()
+        if (isVoiceSubprocess) {
+            Timber.setupForest(verbose = false)
+            Timber.d("FcitxApplication lightweight init for :voice subprocess")
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !userManager.isUserUnlocked) {
             isDirectBootMode = true
             registerReceiver(unlockReceiver, IntentFilter(Intent.ACTION_USER_UNLOCKED))
@@ -163,6 +183,7 @@ class FcitxApplication : Application(), WorkConfiguration.Provider {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (isVoiceSubprocess) return
         ThemeManager.onSystemPlatteChange(newConfig)
         Locales.onLocaleChange(newConfig)
     }

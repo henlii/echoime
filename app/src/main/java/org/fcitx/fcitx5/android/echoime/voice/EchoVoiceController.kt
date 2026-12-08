@@ -197,19 +197,23 @@ class EchoVoiceController :
         previewJob?.cancel()
         previewJob = service.lifecycleScope.launch {
             var lastPcmBytes = 0
+            var firstPass = true
             val isOfflineMode = voicePrefs.asrEngineMode.getValue() == "offline"
             val intervalMs = if (isOfflineMode) OFFLINE_PREVIEW_INTERVAL_MS else LIVE_PREVIEW_INTERVAL_MS
             while (recorder.isRecording()) {
-                delay(intervalMs)
+                delay(if (firstPass) FIRST_PREVIEW_DELAY_MS else intervalMs)
                 if (!recorder.isRecording() || inCancelZone) {
                     continue
                 }
+                val minDuration = if (firstPass) 500L else 900L
+                val minNewBytes = if (firstPass) FIRST_PREVIEW_MIN_BYTES else LIVE_PREVIEW_MIN_NEW_BYTES
                 val snap = withContext(Dispatchers.IO) {
-                    recorder.snapshotWav(minDurationMs = 900L)
+                    recorder.snapshotWav(minDurationMs = minDuration)
                 } ?: continue
-                if (snap.pcmBytesCount - lastPcmBytes < LIVE_PREVIEW_MIN_NEW_BYTES) {
+                if (snap.pcmBytesCount - lastPcmBytes < minNewBytes) {
                     continue
                 }
+                firstPass = false
                 lastPcmBytes = snap.pcmBytesCount
                 val text = if (isOfflineMode) {
                     val active = activeOfflineModel ?: EchoOfflineModelManager.resolveActiveAsrModel(service) ?: continue
@@ -504,9 +508,11 @@ class EchoVoiceController :
     }
 
     companion object {
-        private const val LIVE_PREVIEW_INTERVAL_MS = 1800L
-        private const val OFFLINE_PREVIEW_INTERVAL_MS = 1200L
+        private const val FIRST_PREVIEW_DELAY_MS = 600L
+        private const val LIVE_PREVIEW_INTERVAL_MS = 1500L
+        private const val OFFLINE_PREVIEW_INTERVAL_MS = 1000L
         private const val STREAM_CHUNK_BYTES = EchoAudioRecorder.SAMPLE_RATE * EchoAudioRecorder.BYTES_PER_SAMPLE * 160 / 1000 // 5120B (160ms)
+        private const val FIRST_PREVIEW_MIN_BYTES = EchoAudioRecorder.SAMPLE_RATE * EchoAudioRecorder.BYTES_PER_SAMPLE * 4 / 10
         private const val LIVE_PREVIEW_MIN_NEW_BYTES = EchoAudioRecorder.SAMPLE_RATE * EchoAudioRecorder.BYTES_PER_SAMPLE * 6 / 10
     }
 }

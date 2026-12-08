@@ -47,6 +47,7 @@ import splitties.resources.styledColor
  */
 object EchoToolbarCatalog {
 
+    const val ID_AI_ASSISTANT = "ai_assistant"
     const val ID_EMOJI = "emoji"
     const val ID_CLIPBOARD = "clipboard"
     const val ID_TEXT_EDITING = "text_editing"
@@ -60,7 +61,7 @@ object EchoToolbarCatalog {
     const val ID_SETTINGS = "settings"
     const val ID_EDITOR_INFO = "editor_info"
 
-    const val DEFAULT_PINNED_IDS = "emoji,clipboard,text_editing,undo,theme"
+    const val DEFAULT_PINNED_IDS = "ai_assistant,emoji,clipboard,text_editing,undo"
 
     data class ToolbarItem(
         val id: String,
@@ -107,7 +108,8 @@ object EchoToolbarCatalog {
         actions: Array<Action>,
         includeEditorInfo: Boolean = false
     ): List<ToolbarItem> {
-        val list = ArrayList<ToolbarItem>(12 + actions.size)
+        val list = ArrayList<ToolbarItem>(13 + actions.size)
+        list.add(ToolbarItem(ID_AI_ASSISTANT, context.getString(R.string.echo_func_ai), R.drawable.ic_baseline_auto_awesome_24))
         list.add(ToolbarItem(ID_EMOJI, context.getString(R.string.echo_func_emoji), R.drawable.ic_baseline_tag_faces_24))
         list.add(ToolbarItem(ID_CLIPBOARD, context.getString(R.string.echo_func_clipboard), R.drawable.ic_clipboard))
         list.add(ToolbarItem(ID_TEXT_EDITING, context.getString(R.string.echo_func_editing), R.drawable.ic_cursor_move))
@@ -222,6 +224,7 @@ object EchoToolbarCatalog {
         }
 
         when (item.id) {
+            ID_AI_ASSISTANT -> windowManager.attachWindow(EchoAiAssistantWindow())
             ID_EMOJI -> windowManager.attachWindow(PickerWindow.Key.Emoji)
             ID_CLIPBOARD -> windowManager.attachWindow(ClipboardWindow())
             ID_TEXT_EDITING -> windowManager.attachWindow(TextEditingWindow())

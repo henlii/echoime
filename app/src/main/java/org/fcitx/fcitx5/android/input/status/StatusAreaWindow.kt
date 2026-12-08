@@ -54,6 +54,7 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     private val prefs = AppPrefs.getInstance()
     private val editorInfoInspector by prefs.internal.editorInfoInspector
     private val toolbarPinnedIds = prefs.internal.toolbarPinnedIds
+    private val toolbarShowLabels = prefs.keyboard.toolbarShowLabels
     private val keyBorder by ThemeManager.prefs.keyBorder
 
     override val title: String
@@ -208,7 +209,7 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
         LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            addView(createSectionHeader(context.getString(R.string.echo_toolbar_pinned_hint)))
+            setPadding(0, context.dp(4), 0, 0)
             addView(
                 FrameLayout(context).apply {
                     addView(
@@ -231,7 +232,20 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
                     context.dp(42)
                 )
             )
-            addView(createSectionHeader(context.getString(R.string.echo_toolbar_all_hint)))
+            addView(
+                View(context).apply {
+                    setBackgroundColor(theme.dividerColor)
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    maxOf(1, context.dp(1))
+                ).apply {
+                    marginStart = context.dp(10)
+                    marginEnd = context.dp(10)
+                    topMargin = context.dp(4)
+                    bottomMargin = context.dp(4)
+                }
+            )
             addView(
                 editAllGridView,
                 LinearLayout.LayoutParams(
@@ -275,6 +289,44 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
         }
     }
 
+    private val showLabelsToggleText by lazy {
+        TextView(context).apply {
+            text = context.getString(R.string.echo_toolbar_label_chip)
+            textSize = 12f
+        }
+    }
+
+    private val showLabelsToggleButton by lazy {
+        LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            setPadding(context.dp(10), 0, context.dp(10), 0)
+            addView(showLabelsToggleText)
+            setOnClickListener {
+                toolbarShowLabels.setValue(!toolbarShowLabels.getValue())
+                updateShowLabelsToggleStyle()
+            }
+            visibility = View.GONE
+        }
+    }
+
+    private fun updateShowLabelsToggleStyle() {
+        val enabled = toolbarShowLabels.getValue()
+        val fill = if (enabled) theme.genericActiveBackgroundColor else theme.keyBackgroundColor
+        val fg = if (enabled) theme.genericActiveForegroundColor else theme.keyTextColor
+        val stroke = if (enabled) theme.genericActiveBackgroundColor else theme.dividerColor
+        showLabelsToggleButton.background = EchoToolbarCatalog.createCapsuleBackground(
+            context,
+            fillColor = fill,
+            strokeColor = stroke,
+            rippleColor = theme.keyPressHighlightColor
+        )
+        showLabelsToggleText.setTextColor(fg)
+        showLabelsToggleText.setTypeface(null, if (enabled) Typeface.BOLD else Typeface.NORMAL)
+    }
+
     private val resetButton by lazy {
         createBarCapsuleButton(
             text = context.getString(R.string.echo_toolbar_reset),
@@ -304,6 +356,13 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(
+                showLabelsToggleButton,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    context.dp(32)
+                ).apply { marginEnd = context.dp(6) }
+            )
+            addView(
                 resetButton,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -332,9 +391,11 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
         normalGridView.visibility = if (enabled) View.GONE else View.VISIBLE
         editContainer.visibility = if (enabled) View.VISIBLE else View.GONE
         editModeButton.visibility = if (enabled) View.GONE else View.VISIBLE
+        showLabelsToggleButton.visibility = if (enabled) View.VISIBLE else View.GONE
         resetButton.visibility = if (enabled) View.VISIBLE else View.GONE
         doneButton.visibility = if (enabled) View.VISIBLE else View.GONE
         if (enabled) {
+            updateShowLabelsToggleStyle()
             pinnedIds = EchoToolbarCatalog.parsePinnedIds(toolbarPinnedIds.getValue())
             refreshEditLists()
         }
@@ -384,13 +445,6 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     override fun onDetached() {
         popupMenu?.dismiss()
         popupMenu = null
-    }
-
-    private fun createSectionHeader(text: String): TextView = TextView(context).apply {
-        this.text = text
-        textSize = 11.5f
-        setTextColor(theme.candidateCommentColor)
-        setPadding(context.dp(12), context.dp(6), context.dp(12), context.dp(2))
     }
 
     private fun createBarCapsuleButton(

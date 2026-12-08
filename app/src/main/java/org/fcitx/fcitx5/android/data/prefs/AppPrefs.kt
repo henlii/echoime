@@ -38,7 +38,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val needNotifications = bool("need_notifications", true)
         val toolbarPinnedIds = string(
             "echo_toolbar_pinned_ids",
-            "emoji,clipboard,text_editing,undo,theme"
+            "ai_assistant,emoji,clipboard,text_editing,undo"
         )
     }
 
@@ -142,6 +142,8 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             switch(R.string.reset_keyboard_on_focus_change, "reset_keyboard_on_focus_change", true)
         val expandToolbarByDefault =
             switch(R.string.expand_toolbar_by_default, "expand_toolbar_by_default", true)
+        val toolbarShowLabels =
+            switch(R.string.echo_toolbar_show_labels, "echo_toolbar_show_labels", false)
         val inlineSuggestions = switch(R.string.inline_suggestions, "inline_suggestions", true)
         val toolbarNumRowOnPassword =
             switch(R.string.toolbar_num_row_on_password, "toolbar_num_row_on_password", true)
@@ -414,6 +416,12 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val offlineAsrModelId = string("echo_offline_asr_model_id", "")
         val offlineRimeGrammarId = string("echo_offline_rime_grammar_id", "")
         val modelMirrorPrefix = string("echo_model_mirror_prefix", "")
+        val onlineEndpointPresetsJson = string("echo_online_endpoint_presets_json", "")
+        val activeAsrPresetId = string("echo_active_asr_preset_id", "")
+        val activeLlmPresetId = string("echo_active_llm_preset_id", "")
+        val customAiActionsJson = string("echo_custom_ai_actions_json", "")
+        val styleProfileWork = string("echo_ai_style_profile_work", "")
+        val styleProfileCasual = string("echo_ai_style_profile_casual", "")
 
         val asrPrimaryUrl = string("echo_asr_primary_url", "")
         val asrBackupUrl = string("echo_asr_backup_url", "")

@@ -13,11 +13,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
@@ -42,6 +45,7 @@ object SyncClipboardCoordinator {
 
     internal const val LOOP_GUARD_WINDOW_MS = 3_000L
     internal const val PUSH_DEDUP_WINDOW_MS = 1_500L
+    internal val PUSH_RETRY_DELAYS_MS = longArrayOf(1_500L, 4_000L)
 
     data class RemoteAttachment(
         val fileName: String,
@@ -77,6 +81,7 @@ object SyncClipboardCoordinator {
     private val pullMutex = Mutex()
     private val stateLock = Any()
     private val pushQueue = Channel<String>(Channel.CONFLATED)
+    private val pushSeq = MutableStateFlow(0L)
     private val attachmentListeners = WeakHashSet<OnAttachmentUpdateListener>()
     private val pendingLargeListeners = WeakHashSet<OnPendingLargeUpdateListener>()
 
@@ -305,25 +310,75 @@ object SyncClipboardCoordinator {
         return currentLocalText == pulledText
     }
 
+    internal suspend fun <T> executePushWithRetry(
+        retryDelaysMs: LongArray = PUSH_RETRY_DELAYS_MS,
+        shouldAbort: () -> Boolean = { false },
+        onRetryScheduled: (attemptIndex: Int, totalRetries: Int) -> Unit = { _, _ -> },
+        waitForNext: suspend (delayMs: Long) -> Boolean,
+        attempt: suspend () -> Result<T>
+    ): Result<T>? {
+        var lastResult: Result<T>? = null
+        val totalRetries = retryDelaysMs.size
+        for (idx in 0..totalRetries) {
+            if (shouldAbort()) return null
+            val res = attempt()
+            if (res.isSuccess) return res
+            lastResult = res
+            val err = res.exceptionOrNull()
+            if (err is NonRetryableSyncException) {
+                return res
+            }
+            if (idx >= totalRetries || shouldAbort()) {
+                return res
+            }
+            onRetryScheduled(idx + 1, totalRetries)
+            val interrupted = waitForNext(retryDelaysMs[idx])
+            if (interrupted || shouldAbort()) {
+                return null
+            }
+        }
+        return lastResult
+    }
+
     private fun startPushConsumer() {
         scope.launch {
             for (text in pushQueue) {
+                val gen = pushSeq.value
                 if (!echoPrefs.scEnabled.getValue() || !echoPrefs.scAutoPush.getValue()) continue
-                val client = getOrCreateClient() ?: continue
-                client.pushText(text)
-                    .onSuccess { res ->
-                        synchronized(stateLock) {
-                            lastPushedHash = res.hash
-                            lastPushedAtMs = System.currentTimeMillis()
-                            lastEtag = null
-                        }
-                        val route = if (res.usedBackup) "备用" else "主"
-                        recordStatus("已推送文本（${route}端点，${text.length} 字）")
+                val res = executePushWithRetry(
+                    retryDelaysMs = PUSH_RETRY_DELAYS_MS,
+                    shouldAbort = {
+                        pushSeq.value != gen ||
+                            !echoPrefs.scEnabled.getValue() ||
+                            !echoPrefs.scAutoPush.getValue()
+                    },
+                    onRetryScheduled = { attemptIdx, total ->
+                        recordStatus("推送失败，正在自动重试（$attemptIdx/$total）…")
+                    },
+                    waitForNext = { delayMs ->
+                        withTimeoutOrNull(delayMs) {
+                            pushSeq.first { it != gen }
+                        } != null
+                    },
+                    attempt = {
+                        val client = getOrCreateClient()
+                            ?: return@executePushWithRetry Result.failure(NonRetryableSyncException("未配置主服务器地址"))
+                        client.pushText(text)
                     }
-                    .onFailure { err ->
-                        Timber.w(err, "SyncClipboard push failed")
-                        recordStatus("推送失败：${err.message ?: err.javaClass.simpleName}")
+                ) ?: continue
+
+                res.onSuccess { pushed ->
+                    synchronized(stateLock) {
+                        lastPushedHash = pushed.hash
+                        lastPushedAtMs = System.currentTimeMillis()
+                        lastEtag = null
                     }
+                    val route = if (pushed.usedBackup) "备用" else "主"
+                    recordStatus("已推送文本（${route}端点，${text.length} 字）")
+                }.onFailure { err ->
+                    Timber.w(err, "SyncClipboard push failed")
+                    recordStatus("推送失败：${err.message ?: err.javaClass.simpleName}")
+                }
             }
         }
     }
@@ -364,6 +419,7 @@ object SyncClipboardCoordinator {
             Timber.d("SyncClipboard loop/dedup guard suppressed push")
             return
         }
+        pushSeq.value = pushSeq.value + 1L
         pushQueue.trySend(entry.text)
     }
 
@@ -685,6 +741,7 @@ object SyncClipboardCoordinator {
             cachedClient = null
             lastEtag = null
         }
+        pushSeq.value = pushSeq.value + 1L
     }
 
     private fun recordStatus(message: String) {

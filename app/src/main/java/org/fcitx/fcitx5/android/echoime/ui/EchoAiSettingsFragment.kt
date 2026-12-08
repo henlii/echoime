@@ -8,6 +8,12 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.text.InputType
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.ArrayAdapter
+import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
@@ -23,22 +29,26 @@ import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
-import org.fcitx.fcitx5.android.echoime.ai.EchoAsrClient
+import org.fcitx.fcitx5.android.echoime.ai.EchoAiActionCatalog
+import org.fcitx.fcitx5.android.echoime.ai.EchoAiActionMode
+import org.fcitx.fcitx5.android.echoime.ai.EchoAiActionSpec
+import org.fcitx.fcitx5.android.echoime.ai.EchoAiActionStore
 import org.fcitx.fcitx5.android.echoime.ai.EchoLlmClient
-import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelCatalog
 import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelManager
+import org.fcitx.fcitx5.android.echoime.ai.EchoOnlineEndpointKind
+import org.fcitx.fcitx5.android.echoime.ai.EchoOnlinePresetStore
 import org.fcitx.fcitx5.android.echoime.ai.EchoPredictionHistoryStore
 import org.fcitx.fcitx5.android.echoime.voice.EchoOfflineAsrClient
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
 import org.fcitx.fcitx5.android.ui.main.modified.MySwitchPreference
 import org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute
-import org.fcitx.fcitx5.android.utils.addPreference
 import org.fcitx.fcitx5.android.utils.toast
+import splitties.dimensions.dp
 
 /**
- * EchoIME 语音与 AI 设置页：
- * 全可配置 ASR（OpenAI /audio/transcriptions 兼容）与可选 LLM 语音润色（/chat/completions），
- * 仅调用 echoime/ai/ 与 AppPrefs。
+ * EchoIME 语音与 AI 功能总控页：
+ * 聚焦语音触发、引擎来源切换、语音润色与智能短句预测开关；
+ * 在线端点与预设配置归入「在线模型管理」，端侧模型归入「离线模型管理」。
  */
 class EchoAiSettingsFragment : PaddingPreferenceFragment() {
 
@@ -48,9 +58,12 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
 
     private var micPermPref: Preference? = null
     private var asrModePref: Preference? = null
-    private var offlineAsrModelPref: Preference? = null
-    private var offlineModelsEntryPref: Preference? = null
+    private var activeAsrTargetPref: Preference? = null
     private var asrStatusPref: Preference? = null
+    private var onlineModelsEntryPref: Preference? = null
+    private var offlineModelsEntryPref: Preference? = null
+    private var customAiActionsPref: Preference? = null
+    private var styleProfilePref: Preference? = null
     private var llmStatusPref: Preference? = null
     private var predHistoryClearPref: Preference? = null
 
@@ -95,12 +108,35 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     }
                 }.also { addPreference(it) }
 
-                offlineAsrModelPref = Preference(ctx).apply {
+                activeAsrTargetPref = Preference(ctx).apply {
                     isIconSpaceReserved = false
                     isSingleLineTitle = false
-                    setTitle(R.string.echo_voice_offline_model_title)
+                    setTitle(R.string.echo_voice_active_model_title)
                     setOnPreferenceClickListener {
-                        showOfflineAsrModelPicker()
+                        if (voicePrefs.asrEngineMode.getValue() == "offline") {
+                            showOfflineAsrModelPicker()
+                        } else {
+                            findNavController().navigate(SettingsRoute.EchoOnlineModels)
+                        }
+                        true
+                    }
+                }.also { addPreference(it) }
+
+                asrStatusPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    setTitle(R.string.echo_voice_status)
+                    isSelectable = false
+                }.also { addPreference(it) }
+            }
+
+            addHelpCategory(R.string.echo_models_entry_category, EchoHelpCatalog.ONLINE_MODELS) {
+                onlineModelsEntryPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    setTitle(R.string.echo_online_models)
+                    setOnPreferenceClickListener {
+                        findNavController().navigate(SettingsRoute.EchoOnlineModels)
                         true
                     }
                 }.also { addPreference(it) }
@@ -116,61 +152,6 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                 }.also { addPreference(it) }
             }
 
-            addHelpCategory(R.string.echo_voice_asr_category, EchoHelpCatalog.VOICE_ASR) {
-                addTextPref(
-                    title = R.string.echo_voice_asr_primary_url,
-                    pref = voicePrefs.asrPrimaryUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                )
-                addTextPref(
-                    title = R.string.echo_voice_asr_backup_url,
-                    pref = voicePrefs.asrBackupUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                )
-                addPasswordPref(
-                    title = R.string.echo_voice_api_key,
-                    pref = voicePrefs.asrApiKey
-                )
-                addTextPref(
-                    title = R.string.echo_voice_asr_model,
-                    pref = voicePrefs.asrModel,
-                    inputType = InputType.TYPE_CLASS_TEXT
-                )
-                addTextPref(
-                    title = R.string.echo_voice_asr_language,
-                    pref = voicePrefs.asrLanguage,
-                    inputType = InputType.TYPE_CLASS_TEXT
-                )
-                addTextPref(
-                    title = R.string.echo_voice_asr_prompt,
-                    pref = voicePrefs.asrPrompt,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
-                    singleLine = false
-                )
-                addBoundedIntPref(
-                    title = R.string.echo_voice_timeout,
-                    pref = voicePrefs.asrTimeoutSec,
-                    min = 5,
-                    max = 120,
-                    unit = "s"
-                )
-                addPreference(R.string.echo_voice_test_connection) {
-                    runAsyncTest(asrStatusPref, voicePrefs.asrLastStatus) {
-                        EchoAsrClient(
-                            primaryUrl = voicePrefs.asrPrimaryUrl.getValue(),
-                            backupUrl = voicePrefs.asrBackupUrl.getValue(),
-                            apiKey = voicePrefs.asrApiKey.getValue(),
-                            timeoutSec = voicePrefs.asrTimeoutSec.getValue()
-                        ).testConnection()
-                    }
-                }
-                asrStatusPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_voice_status)
-                }.also { addPreference(it) }
-            }
-
             addHelpCategory(R.string.echo_voice_llm_category, EchoHelpCatalog.VOICE_LLM) {
                 addSwitchPref(
                     title = R.string.echo_voice_llm_enabled,
@@ -178,51 +159,36 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     pref = voicePrefs.llmPostProcessEnabled
                 )
                 addTextPref(
-                    title = R.string.echo_voice_llm_primary_url,
-                    pref = voicePrefs.llmPrimaryUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                )
-                addTextPref(
-                    title = R.string.echo_voice_llm_backup_url,
-                    pref = voicePrefs.llmBackupUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                )
-                addPasswordPref(
-                    title = R.string.echo_voice_api_key,
-                    pref = voicePrefs.llmApiKey
-                )
-                addTextPref(
-                    title = R.string.echo_voice_llm_model,
-                    pref = voicePrefs.llmModel,
-                    inputType = InputType.TYPE_CLASS_TEXT
-                )
-                addTextPref(
                     title = R.string.echo_voice_llm_prompt,
                     pref = voicePrefs.llmSystemPrompt,
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
                     singleLine = false
                 )
-                addBoundedIntPref(
-                    title = R.string.echo_voice_timeout,
-                    pref = voicePrefs.llmTimeoutSec,
-                    min = 5,
-                    max = 120,
-                    unit = "s"
-                )
-                addPreference(R.string.echo_voice_test_connection) {
-                    runAsyncTest(llmStatusPref, voicePrefs.llmLastStatus) {
-                        EchoLlmClient(
-                            primaryUrl = voicePrefs.llmPrimaryUrl.getValue(),
-                            backupUrl = voicePrefs.llmBackupUrl.getValue(),
-                            apiKey = voicePrefs.llmApiKey.getValue(),
-                            timeoutSec = voicePrefs.llmTimeoutSec.getValue()
-                        ).testConnection()
-                    }
-                }
                 llmStatusPref = Preference(ctx).apply {
                     isIconSpaceReserved = false
                     isSingleLineTitle = false
                     setTitle(R.string.echo_voice_status)
+                    isSelectable = false
+                }.also { addPreference(it) }
+
+                customAiActionsPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    setTitle(R.string.echo_ai_custom_actions_title)
+                    setOnPreferenceClickListener {
+                        showCustomAiActionsManager()
+                        true
+                    }
+                }.also { addPreference(it) }
+
+                styleProfilePref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    setTitle(R.string.echo_ai_style_profile_title)
+                    setOnPreferenceClickListener {
+                        showStyleProfileDialog()
+                        true
+                    }
                 }.also { addPreference(it) }
             }
 
@@ -314,6 +280,33 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
             .ifBlank { getString(R.string.echo_sync_status_none) }
         llmStatusPref?.summary = voicePrefs.llmLastStatus.getValue()
             .ifBlank { getString(R.string.echo_sync_status_none) }
+
+        val customAiCount = EchoAiActionStore.loadCustom(voicePrefs).size
+        customAiActionsPref?.summary = getString(R.string.echo_ai_custom_actions_summary, customAiCount)
+
+        val hasWork = voicePrefs.styleProfileWork.getValue().isNotBlank()
+        val hasCasual = voicePrefs.styleProfileCasual.getValue().isNotBlank()
+        styleProfilePref?.summary = when {
+            hasWork && hasCasual -> getString(R.string.echo_ai_style_profile_summary_both)
+            hasWork -> getString(R.string.echo_ai_style_profile_summary_work)
+            hasCasual -> getString(R.string.echo_ai_style_profile_summary_casual)
+            else -> getString(R.string.echo_ai_style_profile_summary_auto)
+        }
+
+        val asrDesc = EchoOnlinePresetStore.describeActiveEndpoint(voicePrefs, EchoOnlineEndpointKind.ASR)
+        val llmDesc = EchoOnlinePresetStore.describeActiveEndpoint(voicePrefs, EchoOnlineEndpointKind.LLM)
+        onlineModelsEntryPref?.summary = getString(
+            R.string.echo_online_models_entry_summary,
+            asrDesc,
+            llmDesc
+        )
+        if (!isOfflineMode) {
+            activeAsrTargetPref?.setTitle(R.string.echo_voice_active_online_asr_title)
+            activeAsrTargetPref?.summary = asrDesc
+        } else {
+            activeAsrTargetPref?.setTitle(R.string.echo_voice_offline_model_title)
+        }
+
         val ctx = context ?: return
         if (view == null) return
         viewLifecycleOwner.lifecycleScope.launch {
@@ -331,8 +324,10 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     phrases,
                     transitions
                 )
-                offlineAsrModelPref?.summary = activeAsr?.displayName
-                    ?: getString(R.string.echo_voice_offline_model_none)
+                if (voicePrefs.asrEngineMode.getValue() == "offline") {
+                    activeAsrTargetPref?.summary = activeAsr?.displayName
+                        ?: getString(R.string.echo_voice_offline_model_none)
+                }
                 offlineModelsEntryPref?.summary = getString(
                     R.string.echo_offline_models_entry_summary,
                     installedAsr,
@@ -416,6 +411,228 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
         }
     }
 
+    private fun showCustomAiActionsManager() {
+        val ctx = context ?: return
+        val customs = EchoAiActionStore.loadCustom(voicePrefs)
+        val items = mutableListOf(getString(R.string.echo_ai_custom_actions_add))
+        customs.forEach { items.add(it.label) }
+        AlertDialog.Builder(ctx)
+            .setTitle(R.string.echo_ai_custom_actions_title)
+            .setItems(items.toTypedArray()) { _, which ->
+                if (which == 0) {
+                    showEditCustomAiActionDialog(null)
+                } else {
+                    val target = customs[which - 1]
+                    val actions = arrayOf(
+                        getString(R.string.echo_online_preset_action_edit),
+                        getString(R.string.echo_online_preset_action_delete)
+                    )
+                    AlertDialog.Builder(ctx)
+                        .setTitle(target.label)
+                        .setItems(actions) { _, actIdx ->
+                            if (actIdx == 0) {
+                                showEditCustomAiActionDialog(target)
+                            } else {
+                                EchoAiActionStore.removeCustom(voicePrefs, target.id)
+                                refreshStatuses()
+                                ctx.toast(R.string.echo_ai_custom_actions_deleted)
+                            }
+                        }
+                        .show()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun showEditCustomAiActionDialog(existing: EchoAiActionSpec?) {
+        val ctx = context ?: return
+        val pad = ctx.dp(18)
+        val layout = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, ctx.dp(8), pad, ctx.dp(4))
+        }
+        layout.addView(TextView(ctx).apply {
+            text = getString(R.string.echo_ai_custom_action_name_label)
+            textSize = 12f
+        })
+        val nameInput = EditText(ctx).apply {
+            setText(existing?.label.orEmpty())
+            hint = getString(R.string.echo_ai_custom_action_name_hint)
+            isSingleLine = true
+        }.also { layout.addView(it) }
+
+        layout.addView(TextView(ctx).apply {
+            text = getString(R.string.echo_ai_custom_action_mode_label)
+            textSize = 12f
+            setPadding(0, ctx.dp(8), 0, ctx.dp(2))
+        })
+        val modeLabels = arrayOf(
+            getString(R.string.echo_ai_custom_action_mode_transform),
+            getString(R.string.echo_ai_custom_action_mode_generate)
+        )
+        val modeSpinner = Spinner(ctx).apply {
+            adapter = ArrayAdapter(ctx, android.R.layout.simple_spinner_dropdown_item, modeLabels)
+            setSelection(if (existing?.mode == EchoAiActionMode.GENERATE) 1 else 0)
+        }.also { layout.addView(it) }
+
+        layout.addView(TextView(ctx).apply {
+            text = getString(R.string.echo_ai_custom_action_prompt_label)
+            textSize = 12f
+            setPadding(0, ctx.dp(8), 0, ctx.dp(2))
+        })
+        val promptInput = EditText(ctx).apply {
+            setText(existing?.systemPrompt.orEmpty())
+            hint = getString(R.string.echo_ai_custom_action_prompt_hint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 3
+        }.also { layout.addView(it) }
+
+        AlertDialog.Builder(ctx)
+            .setTitle(
+                if (existing == null) R.string.echo_ai_custom_actions_add
+                else R.string.echo_online_preset_action_edit
+            )
+            .setView(ScrollView(ctx).apply { addView(layout) })
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val label = nameInput.text?.toString().orEmpty().trim()
+                val prompt = promptInput.text?.toString().orEmpty().trim()
+                if (label.isEmpty() || prompt.isEmpty()) {
+                    ctx.toast(R.string.echo_ai_custom_action_invalid)
+                    return@setPositiveButton
+                }
+                val mode = if (modeSpinner.selectedItemPosition == 1) {
+                    EchoAiActionMode.GENERATE
+                } else {
+                    EchoAiActionMode.TRANSFORM
+                }
+                EchoAiActionStore.saveCustom(
+                    voicePrefs,
+                    EchoAiActionSpec(
+                        id = existing?.id.orEmpty(),
+                        label = label,
+                        mode = mode,
+                        systemPrompt = prompt,
+                        builtIn = false
+                    )
+                )
+                refreshStatuses()
+                ctx.toast(R.string.echo_ai_custom_actions_saved)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun showStyleProfileDialog() {
+        val ctx = context ?: return
+        val appCtx = ctx.applicationContext
+        val pad = ctx.dp(18)
+        val layout = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, ctx.dp(8), pad, ctx.dp(4))
+        }
+        layout.addView(TextView(ctx).apply {
+            text = getString(R.string.echo_ai_style_profile_work_label)
+            textSize = 12f
+        })
+        val workInput = EditText(ctx).apply {
+            setText(voicePrefs.styleProfileWork.getValue())
+            hint = getString(R.string.echo_ai_style_profile_work_hint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 2
+        }.also { layout.addView(it) }
+
+        layout.addView(TextView(ctx).apply {
+            text = getString(R.string.echo_ai_style_profile_casual_label)
+            textSize = 12f
+            setPadding(0, ctx.dp(10), 0, ctx.dp(2))
+        })
+        val casualInput = EditText(ctx).apply {
+            setText(voicePrefs.styleProfileCasual.getValue())
+            hint = getString(R.string.echo_ai_style_profile_casual_hint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 2
+        }.also { layout.addView(it) }
+
+        val dialog = AlertDialog.Builder(ctx)
+            .setTitle(R.string.echo_ai_style_profile_title)
+            .setView(ScrollView(ctx).apply { addView(layout) })
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                voicePrefs.styleProfileWork.setValue(workInput.text?.toString().orEmpty().trim())
+                voicePrefs.styleProfileCasual.setValue(casualInput.text?.toString().orEmpty().trim())
+                refreshStatuses()
+                appCtx.toast(R.string.echo_ai_style_profile_saved)
+            }
+            .setNeutralButton(R.string.echo_ai_style_profile_summarize_btn, null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+
+        var summarizeJob: kotlinx.coroutines.Job? = null
+        var summarizeCall: okhttp3.Call? = null
+        dialog.setOnDismissListener {
+            summarizeCall?.cancel()
+            summarizeCall = null
+            summarizeJob?.cancel()
+            summarizeJob = null
+        }
+        dialog.setOnShowListener {
+            val btn = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            btn.setOnClickListener {
+                val llmUrl = voicePrefs.llmPrimaryUrl.getValue().trim()
+                val llmModel = voicePrefs.llmModel.getValue().trim()
+                if (llmUrl.isEmpty() || llmModel.isEmpty()) {
+                    appCtx.toast(R.string.echo_ai_panel_need_llm_title)
+                    return@setOnClickListener
+                }
+                btn.isEnabled = false
+                btn.setText(R.string.echo_ai_style_profile_summarizing)
+                summarizeJob?.cancel()
+                summarizeJob = viewLifecycleOwner.lifecycleScope.launch {
+                    val samples = withContext(Dispatchers.IO) {
+                        EchoPredictionHistoryStore.getInstance(appCtx).queryAllStyleSamples(60)
+                    }
+                    if (samples.size < 4) {
+                        if (dialog.isShowing) {
+                            btn.isEnabled = true
+                            btn.setText(R.string.echo_ai_style_profile_summarize_btn)
+                        }
+                        appCtx.toast(R.string.echo_ai_style_profile_not_enough_history)
+                        return@launch
+                    }
+                    val (sysPrompt, userContent) = EchoAiActionCatalog.buildStyleProfileSummaryPrompt(samples)
+                    val res = withContext(Dispatchers.IO) {
+                        EchoLlmClient(
+                            primaryUrl = llmUrl,
+                            backupUrl = voicePrefs.llmBackupUrl.getValue().trim(),
+                            apiKey = voicePrefs.llmApiKey.getValue(),
+                            timeoutSec = voicePrefs.llmTimeoutSec.getValue()
+                        ).streamChatCompletion(
+                            systemPrompt = sysPrompt,
+                            userContent = userContent,
+                            model = llmModel,
+                            temperature = 0.3,
+                            onCallCreated = { summarizeCall = it },
+                            onDelta = {}
+                        )
+                    }
+                    summarizeCall = null
+                    if (!dialog.isShowing) return@launch
+                    btn.isEnabled = true
+                    btn.setText(R.string.echo_ai_style_profile_summarize_btn)
+                    res.onSuccess { raw ->
+                        val (w, c) = EchoAiActionCatalog.parseSummarizedStyleProfiles(raw)
+                        if (w.isNotEmpty()) workInput.setText(w)
+                        if (c.isNotEmpty()) casualInput.setText(c)
+                        appCtx.toast(R.string.echo_ai_style_profile_summarized_toast)
+                    }.onFailure { err ->
+                        appCtx.toast("总结失败：${err.message ?: err.javaClass.simpleName}")
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
     private data class RefreshStats(
         val phrases: Int,
         val transitions: Int,
@@ -424,25 +641,6 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
         val totalBytes: Long,
         val activeAsr: org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelSpec?
     )
-
-    private fun runAsyncTest(
-        statusPref: Preference?,
-        statusStore: ManagedPreference.PString,
-        block: () -> Result<String>
-    ) {
-        val appCtx = context?.applicationContext ?: return
-        statusPref?.summary = getString(R.string.echo_sync_in_progress)
-        viewLifecycleOwner.lifecycleScope.launch {
-            val res = withContext(Dispatchers.IO) { block() }
-            val text = res.fold(
-                onSuccess = { it },
-                onFailure = { "测试失败：${it.message ?: it.javaClass.simpleName}" }
-            )
-            statusStore.setValue(text)
-            if (isAdded) refreshStatuses()
-            appCtx.toast(text)
-        }
-    }
 
     private fun PreferenceCategory.addSwitchPref(
         @StringRes title: Int,
@@ -486,40 +684,6 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                 pref.setValue(trimmed)
                 (preference as EditTextPreference).text = trimmed
                 preference.summary = trimmed.ifBlank { context.getString(R.string.echo_sync_not_configured) }
-                false
-            }
-        })
-    }
-
-    private fun PreferenceCategory.addPasswordPref(
-        @StringRes title: Int,
-        pref: ManagedPreference.PString
-    ) {
-        addPreference(EditTextPreference(context).apply {
-            key = pref.key
-            setTitle(title)
-            setDialogTitle(title)
-            isIconSpaceReserved = false
-            isSingleLineTitle = false
-            text = pref.getValue()
-            summary = if (pref.getValue().isEmpty()) {
-                context.getString(R.string.echo_sync_not_configured)
-            } else {
-                context.getString(R.string.echo_sync_password_set)
-            }
-            setOnBindEditTextListener { editText ->
-                editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                editText.isSingleLine = true
-            }
-            setOnPreferenceChangeListener { preference, newValue ->
-                val value = (newValue as? String).orEmpty().trim()
-                pref.setValue(value)
-                (preference as EditTextPreference).text = value
-                preference.summary = if (value.isEmpty()) {
-                    context.getString(R.string.echo_sync_not_configured)
-                } else {
-                    context.getString(R.string.echo_sync_password_set)
-                }
                 false
             }
         })

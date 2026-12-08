@@ -85,6 +85,7 @@ Kotlin 层无需改动 `native-lib.cpp`，直接调用 `fcitx.setAddonSubConfig(
 - 推送与防回环：通过 `ClipboardManager.addOnUpdateListener` 监听剪贴板变更。
   - 若 `entry.sensitive == true`（系统标记为密码等敏感剪贴板项），直接跳过，绝不上传。
   - 写入刚从远端拉取的内容前记录 `(lastPulledHash, lastPulledTimestamp)`，监听回调命中相同哈希且在防抖时间窗内时跳过上传，阻断双端死循环。
+  - 自动推送遇到瞬时网络异常或 HTTP 5xx 时按 1.5 秒、4 秒短退避重试最多 2 次；期间有新复制或配置变更时立刻终止旧条目并改推最新内容，401/403 认证错误不重试。
 
 ### 3.3 内置 Rime WebDAV 词库同步
 
@@ -119,7 +120,7 @@ EchoIME 面向中文日常输入内置了两套随系统日夜切换的主题（
 - **单一系统键盘**：在 Android 14+ 上清空动态多语言 subtype，仅向系统暴露 `res/xml/input_method.xml` 中的唯一统一键盘（`isAsciiCapable=true`），系统设置与切换器只显示 1 个 EchoIME，中英文切换完全在键盘内完成。
 - **候选栏横向滚动与四层综合短句预测**：`HorizontalCandidateComponent` 使用横向 `LinearLayoutManager`，候选词以空白分隔、支持流畅左右滑动并按需通过 `fcitx.getCandidates(offset, limit)` 动态分页加载更多候选词，同时保留右侧展开网格按钮（预测态右侧显示 `×` 关闭按钮）。`EchoPredictionController` 结合输入框光标前后文（含逗号/冒号/句末标点识别）、近期非敏感剪贴板与输入场景，按四层顺序融合预测：① `EchoClipboardPredictor` 结构化直推验证码/手机号/链接/邮箱/单号/地址；② `EchoPredictionHistoryStore` 本地 SQLite 个人历史短句与标点衔接库（时间衰减 + 同应用加权，密码框与隐私模式自动停记）；③ `EchoColloquialPhraseBank` 轻量日常口语短句衔接库 + `EchoLocalPredictor` C++ `libime` 2～3 步束搜索短语补全；④ 可选的 `EchoLlmClient.predictShortSentences` 云端快模型异步补位（默认关闭，支持单独指定快模型与剪贴板二次授权，发出前自动遮蔽长数字、邮箱与密钥特征，断网自动回退前三层）。
 - **全键盘区左右滑移光标**：单指在键盘按键区水平滑动即可连续移动输入光标；自动避开退格键滑动删除、字母键上下滑与双手快速连打。
-- **可自定义胶囊快捷栏与功能区**：顶部左侧为 EchoIME Logo 胶囊按钮，点击展开功能区；展开后左上角变为折叠按钮，右上角为「编辑」按钮，点击进入编辑模式可增删与拖拽排序快捷栏项目（可选集合与功能区全部功能同源），快捷栏按钮采用跟随主题配色的胶囊样式。
+- **可自定义胶囊快捷栏与功能区**：顶部左侧为 EchoIME Logo 胶囊按钮，点击展开功能区；默认快捷栏为 `AI、表情、剪贴板、编辑、撤销` 且默认采用纯图标胶囊模式（可在虚拟键盘设置或功能区编辑栏切换是否显示文字）；编辑区采用简洁横线分隔已固定条与全部功能网格，支持增删与长按拖拽排序。
 
 ### 3.5 跨设备文件传输与同步网络节点
 
@@ -144,8 +145,8 @@ EchoIME 区分「10 MB 以内自动剪贴板同步」与「超 10 MB / 多文件
 
 语音与翻译交互保持在输入法窗口内完成，不跳转独立 Activity 打断当前聊天或文档上下文：
 
-- **键盘内语音面板**：覆盖键盘按键区显示实时波形、转写中状态与快捷操作（清空、润色、发送/完成）。识别中间态通过 `InputConnection.setComposingText()` 实时上屏，句末或结束录音时调用 `commitText()` 定稿。
-- **边写边译预览条**：在候选词栏上方增加会话级开关触发的翻译预览条，支持输入原文后实时预览目标语言译文并一键替换上屏。
+- **键盘内嵌 AI 助手面板（`EchoAiAssistantWindow`）**：在快捷栏「AI」一键展开，无需切出当前应用即可完成随手翻译（中↔英/日）、一键润色与改语气（纠错顺句、更正式、更委婉、整理成条）、联动跨端剪贴板的「AI 帮回 / 提炼要点」及指令直出；`EchoLlmClient` 支持 SSE 流式逐字预览（不兼容网关自动回退整包），底部提供防误删替换原文、追加上屏、复制与重试，密码框自动禁止读取正文。其中「AI 帮回」首条为「你的习惯」，按「对方消息语气分桶（工作/熟人）→ 当前 App 历史先验 → 输入框类型」自动匹配，并支持在设置页一键总结或编辑个人说话风格画像（优先套用画像、不上传原始历史短句）。
+- **独立在线模型管理页（`EchoOnlineModelsFragment`）**：集中管理在线 ASR 与 LLM 端点配置，内置常用公开 OpenAI 兼容模板并支持自定义端点预设增删改与一键切换；跨主机套用公开模板时自动清空旧 API Key 防止误发。
 - **双阶段语音流水线**：阶段一以低延迟 ASR（流式 WebSocket 或短分片音频接口）优先出字保证响应速度；阶段二按用户开关可选调用 LLM 做顺句、加标点、口语纠错或翻译。
 
 ### 4.2 零供应商绑定配置池
@@ -164,8 +165,8 @@ EchoIME 区分「10 MB 以内自动剪贴板同步」与「超 10 MB / 多文件
 2. **统一离线模型管理（应用私有目录，卸载自动清除）**：
    - `EchoOfflineModelCatalog` 收录 4 个精选端侧语音模型（`X-ASR 160ms 中英流式+标点`、`SenseVoice FunASR-Nano`、`Moonshine Base 中文量化版`、`Zipformer-zh-14M`）与 2 个 Rime 万象拼音语法模型（`wanxiang-lts-zh-hans.gram`、`wanxiang-lts-zh-hant.gram`），并支持自定义下载镜像前缀。
    - `EchoOfflineModelManager` 负责流式下载、防 tar-slip 路径穿越解压（`commons-compress`）、FP32 冗余权重清理、启用切换与删除；所有模型存于应用私有目录（`filesDir/echoime/models/asr/` 与 `<extData>/data/rime/`）并在 `full_backup_content.xml` / `data_extraction_rules.xml` 中排除云备份，卸载 App 时系统同步彻底清理。
-3. **`:voice` 子进程宿主与在线/离线切换**：
-   - `EchoOfflineAsrService` 声明于 `android:process=":voice"`，通过 `Messenger` 与临时 PCM 文件（规避 1 MB Binder 上限）接收主进程 `EchoOfflineAsrClient` 请求，由 `EchoOfflineAsrEngine` 串行调用 `sherpa-onnx` 原生推理，闲置 90 秒自动卸载模型释放内存。
+3. **`:voice` 子进程宿主、真流式低延迟与在线/离线切换**：
+   - `EchoOfflineAsrService` 声明于 `android:process=":voice"`，按下录音时后台自动预热进程与模型，对 `ONLINE_TRANSDUCER` 流式模型每 160 ms 增量送帧解码（松手仅冲刷 0.35 秒尾音），不大于 192 KB 的短语音直接经 Binder 传递跳过磁盘 I/O，闲置 5 分钟自动卸载模型释放内存；`EchoAudioRecorder` 在锁外执行停录与线程回收，消除停录等待。
    - 用户可在「语音与 AI」设置页随时切换「在线语音接口（ASR API）」或「离线端侧模型」，并在已安装的端侧模型间切换。
 4. **Rime 万象语法模型（Octagram）**：复用随包内置的 `librime-octagram` 能力，`RimeGrammarManager` 以带起止标记的受控补丁块写入 `rime_ice.custom.yaml` 并调用 `RimeSyncController.triggerDeploy()` 自动重新部署，删除时同步清除配置并恢复默认。
 

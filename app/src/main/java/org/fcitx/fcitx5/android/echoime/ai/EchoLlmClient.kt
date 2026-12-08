@@ -46,6 +46,32 @@ class EchoLlmClient(
     )
 
     @Serializable
+    private data class StreamChatRequest(
+        val model: String,
+        val temperature: Double = 0.3,
+        val stream: Boolean = true,
+        @SerialName("max_tokens")
+        val maxTokens: Int? = null,
+        val messages: List<ChatMessage>
+    )
+
+    @Serializable
+    private data class StreamDelta(
+        val content: String? = null
+    )
+
+    @Serializable
+    private data class StreamChoice(
+        val delta: StreamDelta? = null,
+        val message: ChatMessage? = null
+    )
+
+    @Serializable
+    private data class StreamChunkResponse(
+        val choices: List<StreamChoice> = emptyList()
+    )
+
+    @Serializable
     private data class PredictChatRequest(
         val model: String,
         val temperature: Double = 0.3,
@@ -211,6 +237,120 @@ class EchoLlmClient(
         attempt.value
     }
 
+    /**
+     * 通用 OpenAI 兼容流式对话接口（SSE `stream: true`）：
+     * - 支持标准 text/event-stream 逐片流式回调；
+     * - 遇到不兼容流式而返回整包 JSON 的网关时自动无缝回退；
+     * - 通过 onCallCreated 暴露 OkHttp Call 供上层随时中断。
+     */
+    fun streamChatCompletion(
+        systemPrompt: String,
+        userContent: String,
+        model: String,
+        temperature: Double = 0.3,
+        maxTokens: Int? = null,
+        onCallCreated: ((okhttp3.Call) -> Unit)? = null,
+        onDelta: (accumulatedText: String) -> Unit
+    ): Result<String> = runCatching {
+        require(userContent.isNotBlank()) { "输入内容为空" }
+        val effectiveModel = model.trim()
+        require(effectiveModel.isNotEmpty()) { "未配置大模型名称" }
+
+        val reqPayload = StreamChatRequest(
+            model = effectiveModel,
+            temperature = temperature,
+            stream = true,
+            maxTokens = maxTokens,
+            messages = listOf(
+                ChatMessage("system", systemPrompt.trim()),
+                ChatMessage("user", userContent.trim())
+            )
+        )
+        val bodyBytes = json.encodeToString(reqPayload).toByteArray(Charsets.UTF_8)
+
+        val attempt = failover.execute(
+            requestBlock = { baseUrl ->
+                val url = buildChatCompletionsUrl(baseUrl)
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", "text/event-stream, application/json")
+                    .post(bodyBytes.toRequestBody(MEDIA_TYPE_JSON))
+                    .applyBearerAuth(apiKey)
+                    .build()
+                val call = httpClient.newCall(req)
+                onCallCreated?.invoke(call)
+                try {
+                    call.execute()
+                } catch (e: IOException) {
+                    if (call.isCanceled()) {
+                        throw NonRetryableSyncException("已取消生成", e)
+                    }
+                    throw e
+                }
+            },
+            handleResponse = { response, _, _ ->
+                when (response.code) {
+                    in 200..299 -> {
+                        val contentType = response.header("Content-Type").orEmpty()
+                        val body = response.body ?: throw IOException("LLM 响应体为空")
+                        val acc = StringBuilder()
+                        if (contentType.contains("text/event-stream", ignoreCase = true)) {
+                            val source = body.source()
+                            while (true) {
+                                if (Thread.currentThread().isInterrupted) {
+                                    throw IOException("已取消生成")
+                                }
+                                val line = source.readUtf8Line() ?: break
+                                val trimmed = line.trim()
+                                if (!trimmed.startsWith("data:")) continue
+                                val payload = trimmed.removePrefix("data:").trim()
+                                if (payload == "[DONE]") break
+                                val piece = parseSseDeltaChunk(payload)
+                                if (!piece.isNullOrEmpty()) {
+                                    acc.append(piece)
+                                    onDelta(acc.toString())
+                                }
+                            }
+                        } else {
+                            val raw = body.string()
+                            if (raw.trimStart().startsWith("data:")) {
+                                for (line in raw.lineSequence()) {
+                                    val trimmed = line.trim()
+                                    if (!trimmed.startsWith("data:")) continue
+                                    val payload = trimmed.removePrefix("data:").trim()
+                                    if (payload == "[DONE]") break
+                                    val piece = parseSseDeltaChunk(payload)
+                                    if (!piece.isNullOrEmpty()) {
+                                        acc.append(piece)
+                                    }
+                                }
+                                if (acc.isNotEmpty()) {
+                                    onDelta(acc.toString())
+                                }
+                            } else {
+                                val parsed = json.decodeFromString<ChatResponse>(raw)
+                                val content = parsed.choices.firstOrNull()?.message?.content.orEmpty()
+                                if (content.isNotEmpty()) {
+                                    acc.append(content)
+                                    onDelta(acc.toString())
+                                }
+                            }
+                        }
+                        val finalText = acc.toString().trim()
+                        if (finalText.isEmpty()) {
+                            throw IOException("大模型返回内容为空")
+                        }
+                        finalText
+                    }
+                    401, 403 -> throw NonRetryableSyncException("LLM 认证失败（HTTP ${response.code}），请检查 API Key")
+                    in 400..499 -> throw NonRetryableSyncException("LLM 请求失败（HTTP ${response.code}）")
+                    else -> throw IOException("LLM 服务异常（HTTP ${response.code}）")
+                }
+            }
+        )
+        attempt.value
+    }
+
     fun testConnection(): Result<String> = runCatching {
         val attempt = failover.execute(
             requestBlock = { baseUrl ->
@@ -286,6 +426,16 @@ class EchoLlmClient(
                 results.add(line)
             }
             return results.toList()
+        }
+
+        fun parseSseDeltaChunk(dataPayload: String): String? {
+            val trimmed = dataPayload.trim()
+            if (trimmed.isEmpty() || trimmed == "[DONE]") return null
+            val parsed = runCatching {
+                json.decodeFromString<StreamChunkResponse>(trimmed)
+            }.getOrNull() ?: return null
+            val choice = parsed.choices.firstOrNull() ?: return null
+            return choice.delta?.content ?: choice.message?.content
         }
 
         fun buildChatCompletionsUrl(baseUrl: String): String {

@@ -17,7 +17,11 @@ import android.os.Messenger
 import android.os.RemoteException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -30,16 +34,20 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 主进程访问 :voice 离线语音识别服务的 IPC 客户端。
- * 通过临时 PCM 文件传递音频，避免长录音触发 Binder 1 MB 事务上限。
+ * 主进程访问 :voice 离线语音识别服务的 IPC 客户端：
+ * - 小于等于 192 KB 的短语音直接经 Binder 传递，零磁盘 I/O；长录音回退临时文件；
+ * - 支持预热与 FIFO 真流式会话（边录边发 160ms 块，松手直接冲刷尾音）。
  */
 object EchoOfflineAsrClient {
 
     private const val TRANSCRIBE_TIMEOUT_MS = 30_000L
     private const val BIND_TIMEOUT_MS = 5_000L
+    private const val INLINE_PCM_LIMIT_BYTES = 192 * 1024
 
+    private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val bindMutex = Mutex()
-    private val pending = ConcurrentHashMap<String, CompletableDeferred<Result<String>>>()
+    private val pending = ConcurrentHashMap<String, CompletableDeferred<Result<OfflineTranscribeResult>>>()
+    private val partialListeners = ConcurrentHashMap<String, (String) -> Unit>()
 
     @Volatile
     private var serviceMessenger: Messenger? = null
@@ -50,16 +58,32 @@ object EchoOfflineAsrClient {
 
     private val replyHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
-            if (msg.what != EchoOfflineAsrService.MSG_REPLY) return
-            val data = msg.data ?: return
-            val reqId = data.getString(EchoOfflineAsrService.KEY_REQUEST_ID).orEmpty()
-            val deferred = pending.remove(reqId) ?: return
-            val ok = data.getBoolean(EchoOfflineAsrService.KEY_SUCCESS, false)
-            if (ok) {
-                deferred.complete(Result.success(data.getString(EchoOfflineAsrService.KEY_TEXT).orEmpty()))
-            } else {
-                val err = data.getString(EchoOfflineAsrService.KEY_ERROR).orEmpty().ifBlank { "离线识别失败" }
-                deferred.complete(Result.failure(IllegalStateException(err)))
+            when (msg.what) {
+                EchoOfflineAsrService.MSG_REPLY -> {
+                    val data = msg.data ?: return
+                    val reqId = data.getString(EchoOfflineAsrService.KEY_REQUEST_ID).orEmpty()
+                    val deferred = pending.remove(reqId) ?: return
+                    val ok = data.getBoolean(EchoOfflineAsrService.KEY_SUCCESS, false)
+                    if (ok) {
+                        val res = OfflineTranscribeResult(
+                            text = data.getString(EchoOfflineAsrService.KEY_TEXT).orEmpty(),
+                            loadMs = data.getLong(EchoOfflineAsrService.KEY_LOAD_MS, 0L),
+                            decodeMs = data.getLong(EchoOfflineAsrService.KEY_DECODE_MS, 0L)
+                        )
+                        deferred.complete(Result.success(res))
+                    } else {
+                        val err = data.getString(EchoOfflineAsrService.KEY_ERROR).orEmpty().ifBlank { "离线识别失败" }
+                        deferred.complete(Result.failure(IllegalStateException(err)))
+                    }
+                }
+                EchoOfflineAsrService.MSG_STREAM_PARTIAL -> {
+                    val data = msg.data ?: return
+                    val sessionId = data.getString(EchoOfflineAsrService.KEY_SESSION_ID).orEmpty()
+                    val text = data.getString(EchoOfflineAsrService.KEY_TEXT).orEmpty()
+                    if (sessionId.isNotEmpty() && text.isNotEmpty()) {
+                        partialListeners[sessionId]?.invoke(text)
+                    }
+                }
             }
         }
     }
@@ -80,52 +104,238 @@ object EchoOfflineAsrClient {
         override fun onServiceDisconnected(name: ComponentName?) {
             serviceMessenger = null
             connectDeferred = null
+            partialListeners.clear()
             failAllPending("离线语音进程已重启，请重试")
         }
 
         override fun onBindingDied(name: ComponentName?) {
             unbindSafely()
+            partialListeners.clear()
             failAllPending("离线语音进程已断开，请重试")
         }
     }
 
-    private fun unbindSafely() {
-        serviceMessenger = null
-        connectDeferred = null
-        val ctx = boundAppContext
-        boundAppContext = null
-        if (ctx != null) {
-            runCatching { ctx.unbindService(connection) }
+    private sealed interface StreamEvent {
+        data class Chunk(val pcmBytes: ByteArray, val wantPartial: Boolean) : StreamEvent
+        data class Finish(
+            val tailPcmBytes: ByteArray,
+            val reply: CompletableDeferred<Result<OfflineTranscribeResult>>
+        ) : StreamEvent
+        data object Cancel : StreamEvent
+    }
+
+    class StreamSession internal constructor(
+        val sessionId: String,
+        private val appCtx: Context,
+        private val modelSpec: EchoOfflineModelSpec,
+        private val files: EchoOfflineAsrModelLocator.ResolvedAsrModelFiles
+    ) {
+        private val channel = Channel<StreamEvent>(Channel.UNLIMITED)
+
+        @Volatile
+        private var cancelled = false
+
+        @Volatile
+        private var finished = false
+
+        init {
+            clientScope.launch {
+                runLoop()
+            }
         }
+
+        fun offerChunk(pcmBytes: ByteArray, wantPartial: Boolean) {
+            if (cancelled || finished || pcmBytes.isEmpty()) return
+            channel.trySend(StreamEvent.Chunk(pcmBytes, wantPartial))
+        }
+
+        fun cancel() {
+            if (cancelled) return
+            cancelled = true
+            partialListeners.remove(sessionId)
+            channel.trySend(StreamEvent.Cancel)
+        }
+
+        suspend fun finish(tailPcmBytes: ByteArray): Result<OfflineTranscribeResult> {
+            if (cancelled) {
+                return Result.failure(IllegalStateException("流式会话已取消"))
+            }
+            finished = true
+            val reply = CompletableDeferred<Result<OfflineTranscribeResult>>()
+            channel.trySend(StreamEvent.Finish(tailPcmBytes, reply))
+            return try {
+                withTimeout(TRANSCRIBE_TIMEOUT_MS) {
+                    reply.await()
+                }
+            } catch (e: CancellationException) {
+                pending.remove(sessionId)
+                throw e
+            } catch (t: Throwable) {
+                pending.remove(sessionId)
+                Result.failure(t)
+            } finally {
+                partialListeners.remove(sessionId)
+            }
+        }
+
+        private suspend fun runLoop() {
+            var remote: Messenger? = null
+            var failReason: Throwable? = null
+            try {
+                remote = ensureConnected(appCtx)
+                if (cancelled) {
+                    sendCancelSafe(remote)
+                    return
+                }
+                val startBundle = buildModelBundle(modelSpec, files).apply {
+                    putString(EchoOfflineAsrService.KEY_SESSION_ID, sessionId)
+                }
+                remote.send(Message.obtain(null, EchoOfflineAsrService.MSG_STREAM_START).apply {
+                    data = startBundle
+                })
+
+                for (ev in channel) {
+                    when (ev) {
+                        is StreamEvent.Chunk -> {
+                            if (cancelled) continue
+                            val chunkBundle = Bundle().apply {
+                                putString(EchoOfflineAsrService.KEY_SESSION_ID, sessionId)
+                                putByteArray(EchoOfflineAsrService.KEY_PCM_BYTES, ev.pcmBytes)
+                                putBoolean(EchoOfflineAsrService.KEY_WANT_PARTIAL, ev.wantPartial)
+                            }
+                            remote.send(Message.obtain(null, EchoOfflineAsrService.MSG_STREAM_CHUNK).apply {
+                                data = chunkBundle
+                                replyTo = replyMessenger
+                            })
+                        }
+                        StreamEvent.Cancel -> {
+                            sendCancelSafe(remote)
+                            break
+                        }
+                        is StreamEvent.Finish -> {
+                            if (cancelled) {
+                                ev.reply.complete(Result.failure(IllegalStateException("流式会话已取消")))
+                                sendCancelSafe(remote)
+                                break
+                            }
+                            pending[sessionId] = ev.reply
+                            val finishBundle = Bundle().apply {
+                                putString(EchoOfflineAsrService.KEY_SESSION_ID, sessionId)
+                                putByteArray(EchoOfflineAsrService.KEY_PCM_BYTES, ev.tailPcmBytes)
+                            }
+                            remote.send(Message.obtain(null, EchoOfflineAsrService.MSG_STREAM_FINISH).apply {
+                                data = finishBundle
+                                replyTo = replyMessenger
+                            })
+                            break
+                        }
+                    }
+                }
+            } catch (e: RemoteException) {
+                unbindSafely()
+                failReason = e
+            } catch (t: Throwable) {
+                failReason = t
+            } finally {
+                val drainErr = failReason ?: if (cancelled) IllegalStateException("流式会话已取消") else null
+                if (drainErr != null) {
+                    partialListeners.remove(sessionId)
+                    pending.remove(sessionId)?.complete(Result.failure(drainErr))
+                }
+                while (true) {
+                    val next = channel.tryReceive().getOrNull() ?: break
+                    if (next is StreamEvent.Finish) {
+                        next.reply.complete(
+                            Result.failure(drainErr ?: IllegalStateException("流式会话已结束"))
+                        )
+                    }
+                }
+                channel.close()
+            }
+        }
+
+        private fun sendCancelSafe(remote: Messenger?) {
+            if (remote == null) return
+            runCatching {
+                val bundle = Bundle().apply {
+                    putString(EchoOfflineAsrService.KEY_SESSION_ID, sessionId)
+                }
+                remote.send(Message.obtain(null, EchoOfflineAsrService.MSG_STREAM_CANCEL).apply {
+                    data = bundle
+                })
+            }
+        }
+    }
+
+    fun warmup(
+        context: Context,
+        modelSpec: EchoOfflineModelSpec,
+        files: EchoOfflineAsrModelLocator.ResolvedAsrModelFiles
+    ) {
+        val appCtx = context.applicationContext
+        clientScope.launch {
+            try {
+                val remote = ensureConnected(appCtx)
+                val msg = Message.obtain(null, EchoOfflineAsrService.MSG_WARMUP).apply {
+                    data = buildModelBundle(modelSpec, files)
+                }
+                try {
+                    remote.send(msg)
+                } catch (e: RemoteException) {
+                    unbindSafely()
+                    Timber.w(e, "EchoOfflineAsrClient.warmup send failed")
+                }
+            } catch (t: Throwable) {
+                Timber.w(t, "EchoOfflineAsrClient.warmup failed")
+            }
+        }
+    }
+
+    fun beginStreamSession(
+        context: Context,
+        modelSpec: EchoOfflineModelSpec,
+        files: EchoOfflineAsrModelLocator.ResolvedAsrModelFiles,
+        onPartial: ((String) -> Unit)? = null
+    ): StreamSession {
+        val sessionId = UUID.randomUUID().toString()
+        if (onPartial != null) {
+            partialListeners[sessionId] = onPartial
+        }
+        return StreamSession(
+            sessionId = sessionId,
+            appCtx = context.applicationContext,
+            modelSpec = modelSpec,
+            files = files
+        )
     }
 
     suspend fun transcribePcm(
         context: Context,
         modelSpec: EchoOfflineModelSpec,
         files: EchoOfflineAsrModelLocator.ResolvedAsrModelFiles,
-        pcmBytes: ByteArray
-    ): Result<String> = withContext(Dispatchers.IO) {
+        pcmBytes: ByteArray,
+        isPreview: Boolean = false
+    ): Result<OfflineTranscribeResult> = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
-        val cacheDir = File(appCtx.cacheDir, "echoime-voice").apply { mkdirs() }
         val reqId = UUID.randomUUID().toString()
-        val pcmFile = File(cacheDir, "req_$reqId.pcm")
+        var tempFile: File? = null
         try {
-            pcmFile.writeBytes(pcmBytes)
             val remote = ensureConnected(appCtx)
-            val deferred = CompletableDeferred<Result<String>>()
+            val deferred = CompletableDeferred<Result<OfflineTranscribeResult>>()
             pending[reqId] = deferred
 
-            val bundle = Bundle().apply {
+            val bundle = buildModelBundle(modelSpec, files).apply {
                 putString(EchoOfflineAsrService.KEY_REQUEST_ID, reqId)
-                putString(EchoOfflineAsrService.KEY_MODEL_ID, modelSpec.id)
-                putString(EchoOfflineAsrService.KEY_ARCH, files.arch.name)
-                putString(EchoOfflineAsrService.KEY_TOKENS_PATH, files.tokensPath)
-                putString(EchoOfflineAsrService.KEY_ENCODER_PATH, files.encoderPath)
-                putString(EchoOfflineAsrService.KEY_DECODER_PATH, files.decoderPath)
-                putString(EchoOfflineAsrService.KEY_JOINER_PATH, files.joinerPath)
-                putString(EchoOfflineAsrService.KEY_MERGED_DECODER_PATH, files.mergedDecoderPath)
-                putString(EchoOfflineAsrService.KEY_SINGLE_MODEL_PATH, files.singleModelPath)
-                putString(EchoOfflineAsrService.KEY_PCM_PATH, pcmFile.absolutePath)
+                putBoolean(EchoOfflineAsrService.KEY_IS_PREVIEW, isPreview)
+                if (pcmBytes.size <= INLINE_PCM_LIMIT_BYTES) {
+                    putByteArray(EchoOfflineAsrService.KEY_PCM_BYTES, pcmBytes)
+                } else {
+                    val cacheDir = File(appCtx.cacheDir, "echoime-voice").apply { mkdirs() }
+                    val file = File(cacheDir, "req_$reqId.pcm")
+                    file.writeBytes(pcmBytes)
+                    tempFile = file
+                    putString(EchoOfflineAsrService.KEY_PCM_PATH, file.absolutePath)
+                }
             }
             val msg = Message.obtain(null, EchoOfflineAsrService.MSG_TRANSCRIBE).apply {
                 data = bundle
@@ -148,7 +358,7 @@ object EchoOfflineAsrClient {
             Timber.w(t, "EchoOfflineAsrClient.transcribePcm failed")
             Result.failure(t)
         } finally {
-            pcmFile.delete()
+            tempFile?.delete()
         }
     }
 
@@ -158,6 +368,30 @@ object EchoOfflineAsrClient {
             remote.send(Message.obtain(null, EchoOfflineAsrService.MSG_UNLOAD))
         }.onFailure {
             serviceMessenger = null
+        }
+    }
+
+    private fun buildModelBundle(
+        modelSpec: EchoOfflineModelSpec,
+        files: EchoOfflineAsrModelLocator.ResolvedAsrModelFiles
+    ): Bundle = Bundle().apply {
+        putString(EchoOfflineAsrService.KEY_MODEL_ID, modelSpec.id)
+        putString(EchoOfflineAsrService.KEY_ARCH, files.arch.name)
+        putString(EchoOfflineAsrService.KEY_TOKENS_PATH, files.tokensPath)
+        putString(EchoOfflineAsrService.KEY_ENCODER_PATH, files.encoderPath)
+        putString(EchoOfflineAsrService.KEY_DECODER_PATH, files.decoderPath)
+        putString(EchoOfflineAsrService.KEY_JOINER_PATH, files.joinerPath)
+        putString(EchoOfflineAsrService.KEY_MERGED_DECODER_PATH, files.mergedDecoderPath)
+        putString(EchoOfflineAsrService.KEY_SINGLE_MODEL_PATH, files.singleModelPath)
+    }
+
+    private fun unbindSafely() {
+        serviceMessenger = null
+        connectDeferred = null
+        val ctx = boundAppContext
+        boundAppContext = null
+        if (ctx != null) {
+            runCatching { ctx.unbindService(connection) }
         }
     }
 

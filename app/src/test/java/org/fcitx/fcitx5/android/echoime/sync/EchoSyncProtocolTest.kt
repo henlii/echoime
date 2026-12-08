@@ -804,4 +804,47 @@ class EchoSyncProtocolTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun syncClipboardPushRetryHandlesTransientNonRetryableAndSuperseded() = kotlinx.coroutines.runBlocking {
+        // 1. 瞬时网络异常自动重试并在第 3 次成功
+        var attempts = 0
+        val okRes = SyncClipboardCoordinator.executePushWithRetry(
+            retryDelaysMs = longArrayOf(1L, 1L),
+            waitForNext = { false },
+            attempt = {
+                attempts++
+                if (attempts < 3) Result.failure(java.io.IOException("network blip"))
+                else Result.success("ok")
+            }
+        )
+        assertEquals("ok", okRes?.getOrNull())
+        assertEquals(3, attempts)
+
+        // 2. 认证/不可重试错误立即终止，只试 1 次
+        var nonRetryAttempts = 0
+        val authRes = SyncClipboardCoordinator.executePushWithRetry(
+            retryDelaysMs = longArrayOf(1L, 1L),
+            waitForNext = { false },
+            attempt = {
+                nonRetryAttempts++
+                Result.failure<String>(NonRetryableSyncException("401"))
+            }
+        )
+        assertTrue(authRes?.exceptionOrNull() is NonRetryableSyncException)
+        assertEquals(1, nonRetryAttempts)
+
+        // 3. 等待重试期间被新复制顶替，立即中止返回 null
+        var supersededAttempts = 0
+        val supersededRes = SyncClipboardCoordinator.executePushWithRetry(
+            retryDelaysMs = longArrayOf(1000L, 2000L),
+            waitForNext = { true },
+            attempt = {
+                supersededAttempts++
+                Result.failure<String>(java.io.IOException("offline"))
+            }
+        )
+        assertEquals(null, supersededRes)
+        assertEquals(1, supersededAttempts)
+    }
 }

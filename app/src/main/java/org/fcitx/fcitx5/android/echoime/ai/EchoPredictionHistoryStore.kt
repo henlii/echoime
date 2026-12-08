@@ -155,6 +155,11 @@ object EchoPredictionHistoryLogic {
     }
 }
 
+data class UserStyleSamples(
+    val appPhrases: List<String>,
+    val globalPhrases: List<String>
+)
+
 /**
  * 第二层：基于本地 SQLite 的个人历史短句与分句转移库。
  * 仅存于应用私有目录，支持时间衰减、同应用加权、容量自动修剪与一键清空。
@@ -328,6 +333,90 @@ class EchoPredictionHistoryStore private constructor(context: Context) :
             .take(maxResults)
             .map { it.key }
             .toList()
+    }
+
+    @Synchronized
+    fun queryStyleSamplesForApp(
+        appPackage: String,
+        maxAppSamples: Int = 24,
+        maxGlobalSamples: Int = 24
+    ): UserStyleSamples {
+        val appList = LinkedHashSet<String>()
+        val globalList = LinkedHashSet<String>()
+        runCatching {
+            val db = readableDatabase
+            val safeApp = appPackage.trim().take(64)
+            if (safeApp.isNotEmpty() && maxAppSamples > 0) {
+                db.rawQuery(
+                    """
+                    SELECT phrase
+                    FROM $TABLE_PHRASES
+                    WHERE last_app = ?
+                    ORDER BY count DESC, last_used_ms DESC
+                    LIMIT ?
+                    """.trimIndent(),
+                    arrayOf(safeApp, (maxAppSamples * 2).toString())
+                ).use { cursor ->
+                    while (cursor.moveToNext() && appList.size < maxAppSamples) {
+                        val raw = cursor.getString(0).orEmpty().trim()
+                        if (raw.isEmpty() || EchoPredictionContextParser.hasSecretPattern(raw)) continue
+                        val safe = EchoPredictionContextParser.maskSensitiveForCloud(raw).trim()
+                        if (safe.length in 2..24) appList.add(safe)
+                    }
+                }
+            }
+            if (appList.size < 16 && maxGlobalSamples > 0) {
+                db.rawQuery(
+                    """
+                    SELECT phrase
+                    FROM $TABLE_PHRASES
+                    ORDER BY count DESC, last_used_ms DESC
+                    LIMIT ?
+                    """.trimIndent(),
+                    arrayOf((maxGlobalSamples * 3).toString())
+                ).use { cursor ->
+                    while (cursor.moveToNext() && globalList.size < maxGlobalSamples) {
+                        val raw = cursor.getString(0).orEmpty().trim()
+                        if (raw.isEmpty() || EchoPredictionContextParser.hasSecretPattern(raw)) continue
+                        val safe = EchoPredictionContextParser.maskSensitiveForCloud(raw).trim()
+                        if (safe.length in 2..24 && safe !in appList) {
+                            globalList.add(safe)
+                        }
+                    }
+                }
+            }
+        }.onFailure {
+            Timber.w(it, "EchoPredictionHistoryStore.queryStyleSamplesForApp failed")
+        }
+        return UserStyleSamples(appList.toList(), globalList.toList())
+    }
+
+    @Synchronized
+    fun queryAllStyleSamples(maxTotal: Int = 60): List<String> {
+        if (maxTotal <= 0) return emptyList()
+        val list = LinkedHashSet<String>()
+        runCatching {
+            val db = readableDatabase
+            db.rawQuery(
+                """
+                SELECT phrase
+                FROM $TABLE_PHRASES
+                ORDER BY count DESC, last_used_ms DESC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf((maxTotal * 2).toString())
+            ).use { cursor ->
+                while (cursor.moveToNext() && list.size < maxTotal) {
+                    val raw = cursor.getString(0).orEmpty().trim()
+                    if (raw.isEmpty() || EchoPredictionContextParser.hasSecretPattern(raw)) continue
+                    val safe = EchoPredictionContextParser.maskSensitiveForCloud(raw).trim()
+                    if (safe.length in 2..24) list.add(safe)
+                }
+            }
+        }.onFailure {
+            Timber.w(it, "EchoPredictionHistoryStore.queryAllStyleSamples failed")
+        }
+        return list.toList()
     }
 
     @Synchronized

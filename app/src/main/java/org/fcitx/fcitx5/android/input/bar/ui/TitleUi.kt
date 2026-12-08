@@ -62,6 +62,7 @@ class TitleUi(override val ctx: Context, private val theme: Theme) : Ui {
         backButton.setIcon(icon)
         if (asCapsule) {
             backButton.setIconTint(theme.keyTextColor)
+            backButton.setIconPadding(ctx.dp(2))
             backButton.background = EchoToolbarCatalog.createCapsuleBackground(
                 ctx,
                 fillColor = theme.keyBackgroundColor,
@@ -71,6 +72,7 @@ class TitleUi(override val ctx: Context, private val theme: Theme) : Ui {
             backButton.contentDescription = ctx.getString(R.string.echo_toolbar_collapse)
         } else {
             backButton.setIconTint(theme.altKeyTextColor)
+            backButton.setIconPadding(ctx.dp(5))
             backButton.setPressHighlightColor(theme.keyPressHighlightColor)
             backButton.contentDescription = ctx.getString(R.string.back_to_keyboard)
         }

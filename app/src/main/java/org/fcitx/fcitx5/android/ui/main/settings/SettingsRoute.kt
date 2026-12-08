@@ -20,6 +20,7 @@ import org.fcitx.fcitx5.android.core.RawConfig
 import org.fcitx.fcitx5.android.data.quickphrase.QuickPhrase
 import org.fcitx.fcitx5.android.echoime.ui.EchoAiSettingsFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoOfflineModelsFragment
+import org.fcitx.fcitx5.android.echoime.ui.EchoOnlineModelsFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoSyncSettingsFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoTransferFragment
 import org.fcitx.fcitx5.android.ui.main.AboutFragment
@@ -89,6 +90,9 @@ sealed class SettingsRoute : Parcelable {
 
     @Serializable
     data object EchoVoice : SettingsRoute()
+
+    @Serializable
+    data object EchoOnlineModels : SettingsRoute()
 
     @Serializable
     data object EchoOfflineModels : SettingsRoute()
@@ -240,6 +244,9 @@ sealed class SettingsRoute : Parcelable {
             }
             fragment<EchoAiSettingsFragment, EchoVoice> {
                 label = ctx.getString(R.string.echo_voice_ai)
+            }
+            fragment<EchoOnlineModelsFragment, EchoOnlineModels> {
+                label = ctx.getString(R.string.echo_online_models)
             }
             fragment<EchoOfflineModelsFragment, EchoOfflineModels> {
                 label = ctx.getString(R.string.echo_offline_models)

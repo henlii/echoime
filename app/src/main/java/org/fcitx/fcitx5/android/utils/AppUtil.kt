@@ -48,6 +48,9 @@ object AppUtil {
     fun launchMainToEchoSync(context: Context) =
         launchMainToDest(context, SettingsRoute.EchoSync)
 
+    fun launchMainToEchoOnlineModels(context: Context) =
+        launchMainToDest(context, SettingsRoute.EchoOnlineModels)
+
     fun launchMainToInputMethodConfig(context: Context, uniqueName: String, displayName: String) =
         launchMainToDest(context, SettingsRoute.InputMethodConfig(displayName, uniqueName))
 

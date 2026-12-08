@@ -42,6 +42,7 @@ class ButtonsBarUi(override val ctx: Context, private val theme: Theme) : Ui {
 
     fun updateItems(
         items: List<EchoToolbarCatalog.ToolbarItem>,
+        showLabels: Boolean = false,
         onClick: (EchoToolbarCatalog.ToolbarItem, View) -> Unit,
         onLongClick: ((EchoToolbarCatalog.ToolbarItem, View) -> Boolean)? = null
     ) {
@@ -49,7 +50,7 @@ class ButtonsBarUi(override val ctx: Context, private val theme: Theme) : Ui {
         val pillHeight = ctx.dp(28)
         val hMargin = ctx.dp(3)
         items.forEach { item ->
-            val pill = createCapsulePill(item, onClick, onLongClick)
+            val pill = createCapsulePill(item, showLabels, onClick, onLongClick)
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 pillHeight
@@ -63,6 +64,7 @@ class ButtonsBarUi(override val ctx: Context, private val theme: Theme) : Ui {
 
     private fun createCapsulePill(
         item: EchoToolbarCatalog.ToolbarItem,
+        showLabels: Boolean,
         onClick: (EchoToolbarCatalog.ToolbarItem, View) -> Unit,
         onLongClick: ((EchoToolbarCatalog.ToolbarItem, View) -> Boolean)?
     ): View {
@@ -70,14 +72,16 @@ class ButtonsBarUi(override val ctx: Context, private val theme: Theme) : Ui {
         val iconColor = if (item.active) theme.genericActiveForegroundColor else theme.keyTextColor
         val textColor = if (item.active) theme.genericActiveForegroundColor else theme.keyTextColor
         val strokeColor = if (item.active) theme.genericActiveBackgroundColor else theme.dividerColor
+        val iconOnly = !showLabels && item.icon != 0
 
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER
             isClickable = true
             isFocusable = true
             contentDescription = item.label
-            setPadding(ctx.dp(9), 0, ctx.dp(9), 0)
+            val hPad = if (iconOnly) ctx.dp(10) else ctx.dp(9)
+            setPadding(hPad, 0, hPad, 0)
             background = EchoToolbarCatalog.createCapsuleBackground(
                 ctx,
                 fillColor = fillColor,
@@ -85,6 +89,7 @@ class ButtonsBarUi(override val ctx: Context, private val theme: Theme) : Ui {
                 rippleColor = theme.keyPressHighlightColor
             )
             if (item.icon != 0) {
+                val iconSize = if (iconOnly) ctx.dp(18) else ctx.dp(15)
                 val iconView = ImageView(ctx).apply {
                     setImageResource(item.icon)
                     imageTintList = ColorStateList.valueOf(iconColor)
@@ -92,19 +97,21 @@ class ButtonsBarUi(override val ctx: Context, private val theme: Theme) : Ui {
                 }
                 addView(
                     iconView,
-                    LinearLayout.LayoutParams(ctx.dp(15), ctx.dp(15)).apply {
-                        marginEnd = ctx.dp(4)
+                    LinearLayout.LayoutParams(iconSize, iconSize).apply {
+                        marginEnd = if (iconOnly) 0 else ctx.dp(4)
                     }
                 )
             }
-            val labelView = TextView(ctx).apply {
-                text = item.label
-                textSize = 11.5f
-                maxLines = 1
-                setTextColor(textColor)
-                setTypeface(typeface, if (item.active) Typeface.BOLD else Typeface.NORMAL)
+            if (!iconOnly) {
+                val labelView = TextView(ctx).apply {
+                    text = item.label
+                    textSize = 11.5f
+                    maxLines = 1
+                    setTextColor(textColor)
+                    setTypeface(typeface, if (item.active) Typeface.BOLD else Typeface.NORMAL)
+                }
+                addView(labelView)
             }
-            addView(labelView)
             setOnClickListener { v -> onClick(item, v) }
             if (onLongClick != null) {
                 setOnLongClickListener { v -> onLongClick(item, v) }

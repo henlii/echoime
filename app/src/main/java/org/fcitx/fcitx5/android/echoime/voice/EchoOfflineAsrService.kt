@@ -16,12 +16,14 @@ import org.fcitx.fcitx5.android.echoime.ai.EchoAsrModelArch
 import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineAsrModelLocator
 import timber.log.Timber
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 独立 :voice 子进程离线语音识别服务：
- * - 通过 Messenger 接收主进程传来的模型路径与临时 PCM 文件路径，不跨进程读 SharedPreferences；
- * - 串行执行 sherpa-onnx 推理，闲置 90 秒后自动卸载原生模型释放内存。
+ * - 通过 Messenger 接收主进程传来的模型路径与音频数据（小包直传，大包走临时文件）；
+ * - 支持预热、真流式增量解码（边说边算）、预览防堵与 5 分钟闲置自动卸载释放内存。
  */
 class EchoOfflineAsrService : Service() {
 
@@ -30,6 +32,8 @@ class EchoOfflineAsrService : Service() {
         Thread(r, "echoime-offline-asr")
     }
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val finalRequestEpoch = AtomicLong(0L)
+    private val cancelledSessions = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var destroyed = false
@@ -50,8 +54,15 @@ class EchoOfflineAsrService : Service() {
                 MSG_TRANSCRIBE -> handleTranscribe(msg.data, msg.replyTo)
                 MSG_UNLOAD -> {
                     mainHandler.removeCallbacks(idleUnloadRunnable)
-                    worker.execute { engine.unload() }
+                    if (!worker.isShutdown) {
+                        runCatching { worker.execute { engine.unload() } }
+                    }
                 }
+                MSG_WARMUP -> handleWarmup(msg.data)
+                MSG_STREAM_START -> handleStreamStart(msg.data)
+                MSG_STREAM_CHUNK -> handleStreamChunk(msg.data, msg.replyTo)
+                MSG_STREAM_FINISH -> handleStreamFinish(msg.data, msg.replyTo)
+                MSG_STREAM_CANCEL -> handleStreamCancel(msg.data)
                 else -> super.handleMessage(msg)
             }
         }
@@ -61,52 +72,208 @@ class EchoOfflineAsrService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = messenger.binder
 
+    private fun parseModelFiles(data: Bundle): EchoOfflineAsrModelLocator.ResolvedAsrModelFiles {
+        val arch = EchoAsrModelArch.valueOf(data.getString(KEY_ARCH).orEmpty())
+        return EchoOfflineAsrModelLocator.ResolvedAsrModelFiles(
+            arch = arch,
+            tokensPath = data.getString(KEY_TOKENS_PATH).orEmpty(),
+            encoderPath = data.getString(KEY_ENCODER_PATH).orEmpty(),
+            decoderPath = data.getString(KEY_DECODER_PATH).orEmpty(),
+            joinerPath = data.getString(KEY_JOINER_PATH).orEmpty(),
+            mergedDecoderPath = data.getString(KEY_MERGED_DECODER_PATH).orEmpty(),
+            singleModelPath = data.getString(KEY_SINGLE_MODEL_PATH).orEmpty()
+        )
+    }
+
+    private fun scheduleIdleUnload() {
+        if (!destroyed && !worker.isShutdown) {
+            mainHandler.removeCallbacks(idleUnloadRunnable)
+            mainHandler.postDelayed(idleUnloadRunnable, IDLE_UNLOAD_DELAY_MS)
+        }
+    }
+
+    private fun handleWarmup(data: Bundle?) {
+        if (data == null || destroyed || worker.isShutdown) return
+        val modelId = data.getString(KEY_MODEL_ID).orEmpty()
+        if (modelId.isEmpty()) return
+        mainHandler.removeCallbacks(idleUnloadRunnable)
+        runCatching {
+            worker.execute {
+                try {
+                    val files = parseModelFiles(data)
+                    engine.warmup(modelId, files)
+                } catch (t: Throwable) {
+                    Timber.w(t, "EchoOfflineAsrService warmup failed")
+                } finally {
+                    scheduleIdleUnload()
+                }
+            }
+        }
+    }
+
+    private fun handleStreamStart(data: Bundle?) {
+        if (data == null || destroyed || worker.isShutdown) return
+        val sessionId = data.getString(KEY_SESSION_ID).orEmpty()
+        val modelId = data.getString(KEY_MODEL_ID).orEmpty()
+        if (sessionId.isEmpty() || modelId.isEmpty()) return
+        cancelledSessions.remove(sessionId)
+        mainHandler.removeCallbacks(idleUnloadRunnable)
+        runCatching {
+            worker.execute {
+                if (cancelledSessions.contains(sessionId)) return@execute
+                try {
+                    val files = parseModelFiles(data)
+                    engine.startStream(sessionId, modelId, files)
+                } catch (t: Throwable) {
+                    Timber.w(t, "EchoOfflineAsrService startStream failed")
+                }
+            }
+        }
+    }
+
+    private fun handleStreamChunk(data: Bundle?, replyTo: Messenger?) {
+        if (data == null || destroyed || worker.isShutdown) return
+        val sessionId = data.getString(KEY_SESSION_ID).orEmpty()
+        val pcmBytes = data.getByteArray(KEY_PCM_BYTES) ?: return
+        if (sessionId.isEmpty() || cancelledSessions.contains(sessionId)) return
+        val wantPartial = data.getBoolean(KEY_WANT_PARTIAL, false)
+        mainHandler.removeCallbacks(idleUnloadRunnable)
+        runCatching {
+            worker.execute {
+                if (cancelledSessions.contains(sessionId)) return@execute
+                try {
+                    val partial = engine.feedStreamChunk(sessionId, pcmBytes, wantPartial)
+                    if (!partial.isNullOrEmpty() && replyTo != null && !cancelledSessions.contains(sessionId)) {
+                        val bundle = Bundle().apply {
+                            putString(KEY_SESSION_ID, sessionId)
+                            putString(KEY_TEXT, partial)
+                        }
+                        runCatching {
+                            replyTo.send(Message.obtain(null, MSG_STREAM_PARTIAL).apply {
+                                this.data = bundle
+                            })
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Timber.w(t, "EchoOfflineAsrService feedStreamChunk failed")
+                }
+            }
+        }
+    }
+
+    private fun handleStreamFinish(data: Bundle?, replyTo: Messenger?) {
+        if (data == null || replyTo == null || destroyed || worker.isShutdown) return
+        val sessionId = data.getString(KEY_SESSION_ID).orEmpty()
+        val tailPcm = data.getByteArray(KEY_PCM_BYTES) ?: ByteArray(0)
+        finalRequestEpoch.incrementAndGet()
+        mainHandler.removeCallbacks(idleUnloadRunnable)
+        runCatching {
+            worker.execute {
+                val replyBundle = Bundle().apply {
+                    putString(KEY_REQUEST_ID, sessionId)
+                }
+                try {
+                    val res = engine.finishStream(sessionId, tailPcm)
+                    replyBundle.putBoolean(KEY_SUCCESS, true)
+                    replyBundle.putString(KEY_TEXT, res.text)
+                    replyBundle.putLong(KEY_LOAD_MS, res.loadMs)
+                    replyBundle.putLong(KEY_DECODE_MS, res.decodeMs)
+                } catch (t: Throwable) {
+                    Timber.w(t, "EchoOfflineAsrService finishStream failed")
+                    replyBundle.putBoolean(KEY_SUCCESS, false)
+                    replyBundle.putString(KEY_ERROR, t.message ?: t.javaClass.simpleName)
+                } finally {
+                    cancelledSessions.remove(sessionId)
+                    scheduleIdleUnload()
+                }
+                runCatching {
+                    replyTo.send(Message.obtain(null, MSG_REPLY).apply {
+                        this.data = replyBundle
+                    })
+                }
+            }
+        }
+    }
+
+    private fun handleStreamCancel(data: Bundle?) {
+        if (data == null || destroyed || worker.isShutdown) return
+        val sessionId = data.getString(KEY_SESSION_ID).orEmpty()
+        if (sessionId.isNotEmpty()) {
+            if (cancelledSessions.size > 32) {
+                cancelledSessions.clear()
+            }
+            cancelledSessions.add(sessionId)
+        }
+        runCatching {
+            worker.execute {
+                try {
+                    engine.cancelStream(sessionId.ifEmpty { null })
+                } finally {
+                    scheduleIdleUnload()
+                }
+            }
+        }
+    }
+
     private fun handleTranscribe(data: Bundle?, replyTo: Messenger?) {
-        if (data == null || replyTo == null) return
+        if (data == null || replyTo == null || destroyed || worker.isShutdown) return
         val requestId = data.getString(KEY_REQUEST_ID).orEmpty()
         val modelId = data.getString(KEY_MODEL_ID).orEmpty()
-        val archName = data.getString(KEY_ARCH).orEmpty()
-        val pcmPath = data.getString(KEY_PCM_PATH).orEmpty()
+        val isPreview = data.getBoolean(KEY_IS_PREVIEW, false)
+        val capturedEpoch = if (isPreview) {
+            finalRequestEpoch.get()
+        } else {
+            finalRequestEpoch.incrementAndGet()
+        }
 
         mainHandler.removeCallbacks(idleUnloadRunnable)
-        worker.execute {
-            val replyBundle = Bundle().apply {
-                putString(KEY_REQUEST_ID, requestId)
-            }
-            try {
-                val arch = EchoAsrModelArch.valueOf(archName)
-                val files = EchoOfflineAsrModelLocator.ResolvedAsrModelFiles(
-                    arch = arch,
-                    tokensPath = data.getString(KEY_TOKENS_PATH).orEmpty(),
-                    encoderPath = data.getString(KEY_ENCODER_PATH).orEmpty(),
-                    decoderPath = data.getString(KEY_DECODER_PATH).orEmpty(),
-                    joinerPath = data.getString(KEY_JOINER_PATH).orEmpty(),
-                    mergedDecoderPath = data.getString(KEY_MERGED_DECODER_PATH).orEmpty(),
-                    singleModelPath = data.getString(KEY_SINGLE_MODEL_PATH).orEmpty()
-                )
-                val pcmFile = File(pcmPath)
-                if (!pcmFile.isFile) {
-                    throw IllegalStateException("临时音频文件不存在")
+        runCatching {
+            worker.execute {
+                val replyBundle = Bundle().apply {
+                    putString(KEY_REQUEST_ID, requestId)
                 }
-                val pcmBytes = pcmFile.readBytes()
-                val text = engine.transcribePcm(modelId, files, pcmBytes)
-                replyBundle.putBoolean(KEY_SUCCESS, true)
-                replyBundle.putString(KEY_TEXT, text)
-            } catch (t: Throwable) {
-                Timber.w(t, "EchoOfflineAsrService transcribe failed")
-                replyBundle.putBoolean(KEY_SUCCESS, false)
-                replyBundle.putString(KEY_ERROR, t.message ?: t.javaClass.simpleName)
-            } finally {
-                if (!destroyed && !worker.isShutdown) {
-                    mainHandler.postDelayed(idleUnloadRunnable, IDLE_UNLOAD_DELAY_MS)
+                if (isPreview && capturedEpoch != finalRequestEpoch.get()) {
+                    replyBundle.putBoolean(KEY_SUCCESS, false)
+                    replyBundle.putString(KEY_ERROR, "预览请求已过期")
+                    runCatching {
+                        replyTo.send(Message.obtain(null, MSG_REPLY).apply {
+                            this.data = replyBundle
+                        })
+                    }
+                    return@execute
                 }
-            }
+                try {
+                    val files = parseModelFiles(data)
+                    val inlineBytes = data.getByteArray(KEY_PCM_BYTES)
+                    val pcmBytes = if (inlineBytes != null) {
+                        inlineBytes
+                    } else {
+                        val pcmPath = data.getString(KEY_PCM_PATH).orEmpty()
+                        val pcmFile = File(pcmPath)
+                        if (!pcmFile.isFile) {
+                            throw IllegalStateException("临时音频文件不存在")
+                        }
+                        pcmFile.readBytes()
+                    }
+                    val res = engine.transcribePcmTimed(modelId, files, pcmBytes)
+                    replyBundle.putBoolean(KEY_SUCCESS, true)
+                    replyBundle.putString(KEY_TEXT, res.text)
+                    replyBundle.putLong(KEY_LOAD_MS, res.loadMs)
+                    replyBundle.putLong(KEY_DECODE_MS, res.decodeMs)
+                } catch (t: Throwable) {
+                    Timber.w(t, "EchoOfflineAsrService transcribe failed")
+                    replyBundle.putBoolean(KEY_SUCCESS, false)
+                    replyBundle.putString(KEY_ERROR, t.message ?: t.javaClass.simpleName)
+                } finally {
+                    scheduleIdleUnload()
+                }
 
-            runCatching {
-                val replyMsg = Message.obtain(null, MSG_REPLY).apply {
-                    this.data = replyBundle
+                runCatching {
+                    val replyMsg = Message.obtain(null, MSG_REPLY).apply {
+                        this.data = replyBundle
+                    }
+                    replyTo.send(replyMsg)
                 }
-                replyTo.send(replyMsg)
             }
         }
     }
@@ -114,6 +281,7 @@ class EchoOfflineAsrService : Service() {
     override fun onDestroy() {
         destroyed = true
         mainHandler.removeCallbacks(idleUnloadRunnable)
+        cancelledSessions.clear()
         if (!worker.isShutdown) {
             runCatching { worker.execute { engine.unload() } }
             worker.shutdown()
@@ -124,9 +292,16 @@ class EchoOfflineAsrService : Service() {
     companion object {
         const val MSG_TRANSCRIBE = 1
         const val MSG_UNLOAD = 2
+        const val MSG_WARMUP = 3
+        const val MSG_STREAM_START = 4
+        const val MSG_STREAM_CHUNK = 5
+        const val MSG_STREAM_FINISH = 6
+        const val MSG_STREAM_CANCEL = 7
         const val MSG_REPLY = 100
+        const val MSG_STREAM_PARTIAL = 101
 
         const val KEY_REQUEST_ID = "request_id"
+        const val KEY_SESSION_ID = "session_id"
         const val KEY_MODEL_ID = "model_id"
         const val KEY_ARCH = "arch"
         const val KEY_TOKENS_PATH = "tokens_path"
@@ -136,11 +311,16 @@ class EchoOfflineAsrService : Service() {
         const val KEY_MERGED_DECODER_PATH = "merged_decoder_path"
         const val KEY_SINGLE_MODEL_PATH = "single_model_path"
         const val KEY_PCM_PATH = "pcm_path"
+        const val KEY_PCM_BYTES = "pcm_bytes"
+        const val KEY_WANT_PARTIAL = "want_partial"
+        const val KEY_IS_PREVIEW = "is_preview"
 
         const val KEY_SUCCESS = "success"
         const val KEY_TEXT = "text"
         const val KEY_ERROR = "error"
+        const val KEY_LOAD_MS = "load_ms"
+        const val KEY_DECODE_MS = "decode_ms"
 
-        private const val IDLE_UNLOAD_DELAY_MS = 90_000L
+        private const val IDLE_UNLOAD_DELAY_MS = 300_000L
     }
 }

@@ -109,6 +109,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
 
     private val prefs = AppPrefs.getInstance()
     private val toolbarPinnedIds = prefs.internal.toolbarPinnedIds
+    private val toolbarShowLabels = prefs.keyboard.toolbarShowLabels
     private val editorInfoInspector by prefs.internal.editorInfoInspector
     private var cachedStatusActions: Array<Action> = emptyArray()
     private var toolbarPopupMenu: PopupMenu? = null
@@ -116,6 +117,14 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     @Keep
     private val onToolbarPinnedIdsChanged =
         ManagedPreference.OnChangeListener<String> { _, _ ->
+            service.lifecycleScope.launch {
+                rebuildToolbarButtons()
+            }
+        }
+
+    @Keep
+    private val onToolbarShowLabelsChanged =
+        ManagedPreference.OnChangeListener<Boolean> { _, _ ->
             service.lifecycleScope.launch {
                 rebuildToolbarButtons()
             }
@@ -131,6 +140,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         val pinnedItems = EchoToolbarCatalog.resolvePinnedItems(allItems, pinnedIds)
         idleUi.buttonsUi.updateItems(
             items = pinnedItems,
+            showLabels = toolbarShowLabels.getValue(),
             onClick = { item, anchor ->
                 EchoToolbarCatalog.executeItem(
                     item = item,
@@ -497,6 +507,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         clipboardSuggestion.registerOnChangeListener(onClipboardSuggestionUpdateListener)
         clipboardItemTimeout.registerOnChangeListener(onClipboardTimeoutUpdateListener)
         toolbarPinnedIds.registerOnChangeListener(onToolbarPinnedIdsChanged)
+        toolbarShowLabels.registerOnChangeListener(onToolbarShowLabelsChanged)
         rebuildToolbarButtons()
         fcitx.launchOnReady { f ->
             val actions = f.statusArea()
@@ -587,7 +598,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                 titleUi.setTitle(window.title)
                 titleUi.setReturnButtonIcon(
                     window.returnButtonIcon,
-                    asCapsule = window is StatusAreaWindow
+                    asCapsule = window is StatusAreaWindow || window is org.fcitx.fcitx5.android.echoime.ui.EchoAiAssistantWindow
                 )
                 window.onCreateBarExtension()?.let { titleUi.addExtension(it, window.showTitle) }
                 titleUi.setReturnButtonOnClickListener {

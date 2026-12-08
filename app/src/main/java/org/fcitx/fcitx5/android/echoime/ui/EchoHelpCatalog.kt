@@ -358,8 +358,13 @@ object EchoHelpCatalog {
                 detail = "默认关闭以追求最快出字；开启后会在语音转写完成时调用自配大模型顺句加标点，若接口超时或报错会自动上屏原始转写文本。"
             ),
             EchoHelpItem(
-                title = "OpenAI 兼容接口与提示词",
-                detail = "支持任意 /v1/chat/completions 兼容服务，可按自己的表达习惯修改润色提示词。"
+                title = "键盘内嵌 AI 助手",
+                badge = "流式预览",
+                detail = "点击快捷栏「AI」图标打开键盘内嵌面板，支持随手翻译、润色改语气、联动剪贴板按当前 App 说话习惯帮回与提炼、指令直出，并可在面板顶部直切在线大模型预设。"
+            ),
+            EchoHelpItem(
+                title = "OpenAI 兼容接口与自定义指令",
+                detail = "在「在线模型管理」配置任意 /v1/chat/completions 服务；此处可自定义语音润色提示词及 AI 助手的专属快捷指令。"
             )
         )
     )
@@ -382,7 +387,29 @@ object EchoHelpCatalog {
             EchoHelpItem(
                 title = "可选云端短句续写",
                 badge = "默认关闭",
-                detail = "开启后复用下方配置的大模型接口（也可单独填一个更快的轻量模型），停顿后异步补出 3 至 4 条语境短句；发往云端前自动遮蔽长数字与邮箱，断网时自动退回本地。"
+                detail = "开启后复用「在线模型管理」中配置的大模型接口（也可单独填一个更快的轻量模型），停顿后异步补出 3 至 4 条语境短句；发往云端前自动遮蔽长数字与邮箱，断网时自动退回本地。"
+            )
+        )
+    )
+
+    val ONLINE_MODELS = EchoHelpSection(
+        title = "在线模型管理",
+        subtitle = "集中配置在线语音（ASR）与大模型（LLM）端点，支持常用模板与自定义预设一键切换",
+        illustrationRes = R.drawable.illus_echo_voice_ai,
+        items = listOf(
+            EchoHelpItem(
+                title = "预设端点一键切换",
+                badge = "多端点",
+                detail = "内置常见 OpenAI 兼容公开模板，也可把你的自建网关、公司或个人端点保存为自定义预设，随时一键切换。"
+            ),
+            EchoHelpItem(
+                title = "跨主机 API Key 隔离",
+                badge = "防误发",
+                detail = "套用不同服务商的公开模板时自动清空旧 API Key，避免把原服务商密钥误发到新地址；同一服务商内切换模型时自动保留密钥。"
+            ),
+            EchoHelpItem(
+                title = "语音润色与短句续写共用 LLM",
+                detail = "此处配置的在线大模型同时供语音顺句润色与云端短句续写使用，支持主备地址自动故障转移。"
             )
         )
     )
@@ -394,8 +421,8 @@ object EchoHelpCatalog {
         items = listOf(
             EchoHelpItem(
                 title = "端侧语音识别（ASR）",
-                badge = "独立进程",
-                detail = "基于 sherpa-onnx 在独立 :voice 子进程离线运行，闲置 90 秒自动卸载释放内存；安装后可在「语音与 AI」中随时切换在线接口或离线模型。"
+                badge = "流式低延迟",
+                detail = "基于 sherpa-onnx 在独立 :voice 子进程离线运行；按下录音自动预热，流式模型支持边说边算，闲置 5 分钟自动卸载释放内存。"
             ),
             EchoHelpItem(
                 title = "万象拼音语法模型",

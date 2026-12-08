@@ -47,7 +47,8 @@ class EchoAudioRecorder {
     @SuppressLint("MissingPermission")
     fun start(
         onAmplitude: (level: Float, elapsedMs: Long) -> Unit,
-        onAutoLimitReached: () -> Unit = {}
+        onAutoLimitReached: () -> Unit = {},
+        onPcmChunk: ((chunk: ByteArray, length: Int) -> Unit)? = null
     ): Result<Unit> = runCatching {
         synchronized(lock) {
             if (recording.get()) {
@@ -77,13 +78,17 @@ class EchoAudioRecorder {
                     while (recording.get()) {
                         val read = rec.read(chunk, 0, chunk.size)
                         if (read > 0) {
+                            var toWrite = 0
                             synchronized(lock) {
                                 val remaining = MAX_PCM_BYTES - totalBytes
-                                val toWrite = minOf(read, remaining)
+                                toWrite = minOf(read, remaining)
                                 if (toWrite > 0) {
                                     pcmBuffer.write(chunk, 0, toWrite)
                                     totalBytes += toWrite
                                 }
+                            }
+                            if (onPcmChunk != null && toWrite > 0) {
+                                onPcmChunk.invoke(chunk.copyOf(toWrite), toWrite)
                             }
                             val level = computeNormalizedRms(chunk, read)
                             val elapsed = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
@@ -106,43 +111,57 @@ class EchoAudioRecorder {
         }
     }
 
-    fun stopAndEncodeWav(minDurationMs: Long = MIN_DURATION_MS): StopResult {
-        val rawPcm: ByteArray
-        val durationMs: Long
+    fun stopAndEncodeWav(minDurationMs: Long = MIN_DURATION_MS): StopResult =
+        stop(minDurationMs = minDurationMs, encodeWav = true)
+
+    fun stop(minDurationMs: Long = MIN_DURATION_MS, encodeWav: Boolean = true): StopResult {
+        val rec: AudioRecord?
+        val t: Thread?
         synchronized(lock) {
             if (!recording.getAndSet(false) && audioRecord == null) {
                 return StopResult.Empty
             }
-            val rec = audioRecord
+            rec = audioRecord
             audioRecord = null
-            runCatching { rec?.stop() }
-            val t = workerThread
+            t = workerThread
             workerThread = null
-            if (t != null && t !== Thread.currentThread()) {
-                runCatching { t.join(800L) }
-            }
-            runCatching { rec?.release() }
+        }
+        // 在锁外停止与等待录音线程退出，避免与线程内写 pcmBuffer 形成互锁
+        runCatching { rec?.stop() }
+        if (t != null && t !== Thread.currentThread()) {
+            runCatching { t.join(500L) }
+        }
+        runCatching { rec?.release() }
+
+        val rawPcm: ByteArray
+        val durationMs: Long
+        synchronized(lock) {
             rawPcm = pcmBuffer.toByteArray()
             pcmBuffer.reset()
             durationMs = (rawPcm.size.toLong() * 1000L) / (SAMPLE_RATE * BYTES_PER_SAMPLE)
         }
         if (rawPcm.isEmpty()) return StopResult.Empty
         if (durationMs < minDurationMs) return StopResult.TooShort
-        return StopResult.Ready(encodeWav(rawPcm, SAMPLE_RATE), rawPcm, durationMs)
+        val wav = if (encodeWav) encodeWav(rawPcm, SAMPLE_RATE) else ByteArray(0)
+        return StopResult.Ready(wav, rawPcm, durationMs)
     }
 
     fun cancel() {
+        val rec: AudioRecord?
+        val t: Thread?
         synchronized(lock) {
             recording.set(false)
-            val rec = audioRecord
+            rec = audioRecord
             audioRecord = null
-            runCatching { rec?.stop() }
-            val t = workerThread
+            t = workerThread
             workerThread = null
-            if (t != null && t !== Thread.currentThread()) {
-                runCatching { t.join(500L) }
-            }
-            runCatching { rec?.release() }
+        }
+        runCatching { rec?.stop() }
+        if (t != null && t !== Thread.currentThread()) {
+            runCatching { t.join(500L) }
+        }
+        runCatching { rec?.release() }
+        synchronized(lock) {
             pcmBuffer.reset()
         }
     }
@@ -201,7 +220,7 @@ class EchoAudioRecorder {
         const val MAX_RECORD_SECONDS = 60
         const val MAX_PCM_BYTES = SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE * MAX_RECORD_SECONDS
         const val MIN_DURATION_MS = 350L
-        private const val FRAME_BYTES = SAMPLE_RATE / 20 * BYTES_PER_SAMPLE // ~50ms
+        private const val FRAME_BYTES = SAMPLE_RATE / 25 * BYTES_PER_SAMPLE // ~40ms
 
         fun encodeWav(pcmBytes: ByteArray, sampleRate: Int = SAMPLE_RATE): ByteArray {
             val byteRate = sampleRate * CHANNELS * BYTES_PER_SAMPLE

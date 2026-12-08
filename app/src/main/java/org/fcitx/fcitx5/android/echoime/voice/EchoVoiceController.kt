@@ -7,6 +7,7 @@ package org.fcitx.fcitx5.android.echoime.voice
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -17,8 +18,11 @@ import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.echoime.ai.EchoAsrClient
+import org.fcitx.fcitx5.android.echoime.ai.EchoAsrModelArch
 import org.fcitx.fcitx5.android.echoime.ai.EchoLlmClient
+import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineAsrModelLocator
 import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelManager
+import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelSpec
 import org.fcitx.fcitx5.android.echoime.ui.EchoVoiceOverlayUi
 import org.fcitx.fcitx5.android.echoime.ui.EchoVoicePermissionActivity
 import org.fcitx.fcitx5.android.input.dependency.context
@@ -28,11 +32,13 @@ import org.mechdancer.dependency.UniqueComponent
 import org.mechdancer.dependency.manager.ManagedHandler
 import org.mechdancer.dependency.manager.managedHandler
 import timber.log.Timber
+import java.io.ByteArrayOutputStream
 
 /**
  * 键盘内按住空格语音输入总控：
- * 权限检查 -> 启动 AudioRecord -> 实时波形浮层 -> 松开停止并调用可配置 ASR ->
- * 可选 LLM 润色（失败自动回退原始转写） -> 提交文字到当前输入框。
+ * - 离线流式模型（ONLINE_TRANSDUCER）：按下即拉起 :voice 流式会话，边录边按 160ms 送帧解码，松手仅冲刷尾音；
+ * - 离线整句模型（SenseVoice / Moonshine）：按下即后台预热加载模型，把加载耗时藏进说话期间；
+ * - 可选 LLM 润色：先预上屏原始转写草稿降低等待感，润色完成后无缝替换，失败自动回退原句。
  */
 class EchoVoiceController :
     UniqueComponent<EchoVoiceController>(), Dependent, ManagedHandler by managedHandler() {
@@ -53,6 +59,11 @@ class EchoVoiceController :
     private var hasVoiceComposing = false
     private var fcitxResetForVoice = false
 
+    private var activeStreamSession: EchoOfflineAsrClient.StreamSession? = null
+    private var activeOfflineModel: Pair<EchoOfflineModelSpec, EchoOfflineAsrModelLocator.ResolvedAsrModelFiles>? = null
+    private val streamBufferLock = Any()
+    private val streamAccumulator = ByteArrayOutputStream(STREAM_CHUNK_BYTES * 2)
+
     fun onVoiceTapToggle() {
         if (recorder.isRecording()) {
             onVoiceHoldEnd(cancel = false)
@@ -71,6 +82,8 @@ class EchoVoiceController :
         fcitxResetForVoice = false
         previewJob?.cancel()
         previewJob = null
+        cancelActiveStreamSession()
+        activeOfflineModel = null
 
         val hasMic = ContextCompat.checkSelfPermission(
             service,
@@ -86,10 +99,34 @@ class EchoVoiceController :
         }
 
         val isOfflineMode = voicePrefs.asrEngineMode.getValue() == "offline"
+        val livePreview = voicePrefs.livePreviewEnabled.getValue()
+        var streamSession: EchoOfflineAsrClient.StreamSession? = null
         if (isOfflineMode) {
-            if (EchoOfflineModelManager.resolveActiveAsrModel(service) == null) {
+            val active = EchoOfflineModelManager.resolveActiveAsrModel(service)
+            if (active == null) {
                 showTransientHint(service.getString(R.string.echo_voice_need_offline_model))
                 return
+            }
+            activeOfflineModel = active
+            if (active.first.asrArch == EchoAsrModelArch.ONLINE_TRANSDUCER) {
+                streamSession = EchoOfflineAsrClient.beginStreamSession(
+                    context = service,
+                    modelSpec = active.first,
+                    files = active.second,
+                    onPartial = if (livePreview) {
+                        { partialText ->
+                            if (recorder.isRecording() && !inCancelZone && partialText.isNotEmpty()) {
+                                updateComposingPreview(partialText)
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                )
+                activeStreamSession = streamSession
+            } else {
+                // 非流式整句模型在说话期间立刻后台预热，避免松手后再冷加载
+                EchoOfflineAsrClient.warmup(service, active.first, active.second)
             }
         } else {
             val asrPrimary = voicePrefs.asrPrimaryUrl.getValue().trim()
@@ -100,6 +137,26 @@ class EchoVoiceController :
         }
 
         overlayUi.showRecording(0L, inCancelZone = false)
+        val pcmChunkCallback: ((ByteArray, Int) -> Unit)? = if (streamSession != null) {
+            { chunk, len ->
+                val toFlush: ByteArray? = synchronized(streamBufferLock) {
+                    streamAccumulator.write(chunk, 0, len)
+                    if (streamAccumulator.size() >= STREAM_CHUNK_BYTES) {
+                        val bytes = streamAccumulator.toByteArray()
+                        streamAccumulator.reset()
+                        bytes
+                    } else {
+                        null
+                    }
+                }
+                if (toFlush != null) {
+                    streamSession.offerChunk(toFlush, wantPartial = livePreview)
+                }
+            }
+        } else {
+            null
+        }
+
         val startResult = recorder.start(
             onAmplitude = { level, elapsedMs ->
                 service.lifecycleScope.launch(Dispatchers.Main) {
@@ -112,16 +169,28 @@ class EchoVoiceController :
                 service.lifecycleScope.launch(Dispatchers.Main) {
                     onVoiceHoldEnd(cancel = false)
                 }
-            }
+            },
+            onPcmChunk = pcmChunkCallback
         )
         startResult.onSuccess {
-            if (voicePrefs.livePreviewEnabled.getValue()) {
+            if (livePreview && streamSession == null) {
                 startLivePreviewLoop()
             }
         }.onFailure { err ->
             Timber.w(err, "EchoVoice start recording failed")
+            cancelActiveStreamSession()
             showTransientHint(err.message ?: "启动录音失败")
         }
+    }
+
+    private fun updateComposingPreview(text: String) {
+        if (!fcitxResetForVoice) {
+            fcitxResetForVoice = true
+            service.postFcitxJob { reset() }
+        }
+        overlayUi.updateLivePreview(text)
+        service.setVoiceComposingPreview(text)
+        hasVoiceComposing = true
     }
 
     private fun startLivePreviewLoop() {
@@ -143,9 +212,14 @@ class EchoVoiceController :
                 }
                 lastPcmBytes = snap.pcmBytesCount
                 val text = if (isOfflineMode) {
-                    val active = EchoOfflineModelManager.resolveActiveAsrModel(service) ?: continue
-                    EchoOfflineAsrClient.transcribePcm(service, active.first, active.second, snap.pcmBytes)
-                        .getOrNull()?.trim().orEmpty()
+                    val active = activeOfflineModel ?: EchoOfflineModelManager.resolveActiveAsrModel(service) ?: continue
+                    EchoOfflineAsrClient.transcribePcm(
+                        context = service,
+                        modelSpec = active.first,
+                        files = active.second,
+                        pcmBytes = snap.pcmBytes,
+                        isPreview = true
+                    ).getOrNull()?.text?.trim().orEmpty()
                 } else {
                     val previewTimeout = minOf(voicePrefs.asrTimeoutSec.getValue(), 8)
                     withContext(Dispatchers.IO) {
@@ -163,13 +237,7 @@ class EchoVoiceController :
                     }.getOrNull()?.text?.trim().orEmpty()
                 }
                 if (text.isNotEmpty() && recorder.isRecording() && !inCancelZone) {
-                    if (!fcitxResetForVoice) {
-                        fcitxResetForVoice = true
-                        service.postFcitxJob { reset() }
-                    }
-                    overlayUi.updateLivePreview(text)
-                    service.setVoiceComposingPreview(text)
-                    hasVoiceComposing = true
+                    updateComposingPreview(text)
                 }
             }
         }
@@ -181,6 +249,14 @@ class EchoVoiceController :
             service.clearVoiceComposingPreview()
         }
         overlayUi.updateLivePreview("")
+    }
+
+    private fun cancelActiveStreamSession() {
+        activeStreamSession?.cancel()
+        activeStreamSession = null
+        synchronized(streamBufferLock) {
+            streamAccumulator.reset()
+        }
     }
 
     fun onVoiceHoldMove(cancelZone: Boolean) {
@@ -197,68 +273,127 @@ class EchoVoiceController :
         previewJob?.cancel()
         previewJob = null
         if (!recorder.isRecording()) {
+            cancelActiveStreamSession()
             clearPreviewIfNeeded()
             return
         }
         if (cancel) {
+            cancelActiveStreamSession()
             recorder.cancel()
             clearPreviewIfNeeded()
             overlayUi.hide()
             return
         }
 
+        val releaseAtMs = SystemClock.elapsedRealtime()
+        val isOfflineMode = voicePrefs.asrEngineMode.getValue() == "offline"
+        val streamSession = activeStreamSession
+        activeStreamSession = null
+        val cachedOffline = activeOfflineModel
+
         overlayUi.showProcessing(service.getString(R.string.echo_voice_transcribing))
         activeJob = service.lifecycleScope.launch {
             val stopResult = withContext(Dispatchers.IO) {
-                recorder.stopAndEncodeWav()
+                recorder.stop(encodeWav = !isOfflineMode)
             }
+            val stopMs = (SystemClock.elapsedRealtime() - releaseAtMs).coerceAtLeast(0L)
             when (stopResult) {
                 EchoAudioRecorder.StopResult.Empty -> {
+                    streamSession?.cancel()
+                    synchronized(streamBufferLock) { streamAccumulator.reset() }
                     clearPreviewIfNeeded()
                     overlayUi.hide()
                     return@launch
                 }
                 EchoAudioRecorder.StopResult.TooShort -> {
+                    streamSession?.cancel()
+                    synchronized(streamBufferLock) { streamAccumulator.reset() }
                     clearPreviewIfNeeded()
                     showTransientHint(service.getString(R.string.echo_voice_too_short))
                     return@launch
                 }
                 is EchoAudioRecorder.StopResult.Ready -> {
-                    runTranscriptionPipeline(stopResult)
+                    runTranscriptionPipeline(
+                        stopResult = stopResult,
+                        isOfflineMode = isOfflineMode,
+                        cachedOffline = cachedOffline,
+                        streamSession = streamSession,
+                        releaseAtMs = releaseAtMs,
+                        stopMs = stopMs
+                    )
                 }
             }
         }
     }
 
-    private suspend fun runTranscriptionPipeline(stopResult: EchoAudioRecorder.StopResult.Ready) {
-        val isOfflineMode = voicePrefs.asrEngineMode.getValue() == "offline"
+    private suspend fun runTranscriptionPipeline(
+        stopResult: EchoAudioRecorder.StopResult.Ready,
+        isOfflineMode: Boolean,
+        cachedOffline: Pair<EchoOfflineModelSpec, EchoOfflineAsrModelLocator.ResolvedAsrModelFiles>?,
+        streamSession: EchoOfflineAsrClient.StreamSession?,
+        releaseAtMs: Long,
+        stopMs: Long
+    ) {
         val rawText: String
         if (isOfflineMode) {
-            val active = EchoOfflineModelManager.resolveActiveAsrModel(service)
+            val active = cachedOffline ?: EchoOfflineModelManager.resolveActiveAsrModel(service)
             if (active == null) {
+                streamSession?.cancel()
                 clearPreviewIfNeeded()
                 showTransientHint(service.getString(R.string.echo_voice_need_offline_model))
                 return
             }
-            val offlineResult = EchoOfflineAsrClient.transcribePcm(
-                context = service,
-                modelSpec = active.first,
-                files = active.second,
-                pcmBytes = stopResult.pcmBytes
-            )
-            rawText = offlineResult.getOrElse { err ->
+
+            var usedStreaming = false
+            val offlineResult = if (streamSession != null) {
+                val tailBytes = synchronized(streamBufferLock) {
+                    val bytes = streamAccumulator.toByteArray()
+                    streamAccumulator.reset()
+                    bytes
+                }
+                val streamRes = streamSession.finish(tailBytes)
+                if (streamRes.isSuccess) {
+                    usedStreaming = true
+                    streamRes
+                } else {
+                    Timber.w(streamRes.exceptionOrNull(), "EchoVoice streaming finish failed, falling back to batch")
+                    EchoOfflineAsrClient.transcribePcm(
+                        context = service,
+                        modelSpec = active.first,
+                        files = active.second,
+                        pcmBytes = stopResult.pcmBytes,
+                        isPreview = false
+                    )
+                }
+            } else {
+                EchoOfflineAsrClient.transcribePcm(
+                    context = service,
+                    modelSpec = active.first,
+                    files = active.second,
+                    pcmBytes = stopResult.pcmBytes,
+                    isPreview = false
+                )
+            }
+
+            val res = offlineResult.getOrElse { err ->
                 Timber.w(err, "EchoVoice offline ASR failed")
                 clearPreviewIfNeeded()
                 voicePrefs.asrLastStatus.setValue("离线转写失败：${err.message ?: err.javaClass.simpleName}")
                 showTransientHint(err.message ?: "离线语音转写失败")
                 return
-            }.trim()
+            }
+            rawText = res.text.trim()
             if (rawText.isEmpty()) {
                 clearPreviewIfNeeded()
                 showTransientHint(service.getString(R.string.echo_voice_empty_result))
                 return
             }
-            voicePrefs.asrLastStatus.setValue("上次离线转写成功（${active.first.displayName}，${rawText.length} 字）")
+            val afterReleaseMs = (SystemClock.elapsedRealtime() - releaseAtMs).coerceAtLeast(0L)
+            val modeLabel = if (usedStreaming) "离线流式" else "离线转写"
+            val decodeLabel = if (usedStreaming) "累计解码" else "识别"
+            voicePrefs.asrLastStatus.setValue(
+                "上次${modeLabel}成功（${active.first.displayName}，${rawText.length} 字 · 松手耗时 ${afterReleaseMs}ms，停录 ${stopMs}ms，加载 ${res.loadMs}ms，${decodeLabel} ${res.decodeMs}ms）"
+            )
         } else {
             val primaryUrl = voicePrefs.asrPrimaryUrl.getValue().trim()
             val backupUrl = voicePrefs.asrBackupUrl.getValue().trim()
@@ -268,6 +403,7 @@ class EchoVoiceController :
             val prompt = voicePrefs.asrPrompt.getValue()
             val timeoutSec = voicePrefs.asrTimeoutSec.getValue()
 
+            val asrStartMs = SystemClock.elapsedRealtime()
             val asrResult = withContext(Dispatchers.IO) {
                 EchoAsrClient(
                     primaryUrl = primaryUrl,
@@ -281,6 +417,7 @@ class EchoVoiceController :
                     prompt = prompt
                 )
             }
+            val asrMs = (SystemClock.elapsedRealtime() - asrStartMs).coerceAtLeast(0L)
 
             val transcribed = asrResult.getOrElse { err ->
                 Timber.w(err, "EchoVoice ASR failed")
@@ -296,7 +433,10 @@ class EchoVoiceController :
                 showTransientHint(service.getString(R.string.echo_voice_empty_result))
                 return
             }
-            voicePrefs.asrLastStatus.setValue("上次转写成功（${rawText.length} 字）")
+            val afterReleaseMs = (SystemClock.elapsedRealtime() - releaseAtMs).coerceAtLeast(0L)
+            voicePrefs.asrLastStatus.setValue(
+                "上次在线转写成功（${rawText.length} 字 · 松手耗时 ${afterReleaseMs}ms，停录 ${stopMs}ms，识别 ${asrMs}ms）"
+            )
         }
 
         var finalText = rawText
@@ -304,7 +444,10 @@ class EchoVoiceController :
             val llmUrl = voicePrefs.llmPrimaryUrl.getValue().trim()
             val llmModel = voicePrefs.llmModel.getValue().trim()
             if (llmUrl.isNotEmpty() && llmModel.isNotEmpty()) {
+                // 先在输入框预上屏原始转写，降低等待润色时的空窗体感延迟
+                updateComposingPreview(rawText)
                 overlayUi.showProcessing(service.getString(R.string.echo_voice_polishing))
+                val polishStartMs = SystemClock.elapsedRealtime()
                 val polished = withContext(Dispatchers.IO) {
                     EchoLlmClient(
                         primaryUrl = llmUrl,
@@ -317,10 +460,11 @@ class EchoVoiceController :
                         systemPrompt = voicePrefs.llmSystemPrompt.getValue()
                     )
                 }
+                val polishMs = (SystemClock.elapsedRealtime() - polishStartMs).coerceAtLeast(0L)
                 polished.onSuccess {
                     if (it.isNotBlank()) {
                         finalText = it
-                        voicePrefs.llmLastStatus.setValue("润色成功（${it.length} 字）")
+                        voicePrefs.llmLastStatus.setValue("润色成功（${it.length} 字 · ${polishMs}ms）")
                     }
                 }.onFailure { err ->
                     Timber.w(err, "EchoVoice LLM polish failed, falling back to raw ASR text")
@@ -353,6 +497,7 @@ class EchoVoiceController :
         previewJob?.cancel()
         previewJob = null
         activeJob?.cancel()
+        cancelActiveStreamSession()
         recorder.cancel()
         clearPreviewIfNeeded()
         overlayUi.hide()
@@ -361,6 +506,7 @@ class EchoVoiceController :
     companion object {
         private const val LIVE_PREVIEW_INTERVAL_MS = 1800L
         private const val OFFLINE_PREVIEW_INTERVAL_MS = 1200L
+        private const val STREAM_CHUNK_BYTES = EchoAudioRecorder.SAMPLE_RATE * EchoAudioRecorder.BYTES_PER_SAMPLE * 160 / 1000 // 5120B (160ms)
         private const val LIVE_PREVIEW_MIN_NEW_BYTES = EchoAudioRecorder.SAMPLE_RATE * EchoAudioRecorder.BYTES_PER_SAMPLE * 6 / 10
     }
 }

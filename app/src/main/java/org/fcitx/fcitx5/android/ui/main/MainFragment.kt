@@ -171,6 +171,12 @@ class MainFragment : PaddingPreferenceFragment() {
                     0xFF8B5CF6.toInt()
                 )
                 addDestinationPreference(
+                    R.string.echo_online_models,
+                    R.drawable.ic_baseline_auto_awesome_24,
+                    SettingsRoute.EchoOnlineModels,
+                    0xFF6366F1.toInt()
+                )
+                addDestinationPreference(
                     R.string.echo_offline_models,
                     R.drawable.ic_baseline_download_24,
                     SettingsRoute.EchoOfflineModels,

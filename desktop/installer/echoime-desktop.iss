@@ -2,7 +2,7 @@
 ; EchoIME Desktop (Windows) Inno Setup Installer Script
 
 #define MyAppName "EchoIME 桌面端"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "EchoIME Contributors"
 #define MyAppExeName "echoime-companion.exe"
 

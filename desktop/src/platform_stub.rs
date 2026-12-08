@@ -24,6 +24,8 @@ pub enum TrayAction {
     OpenDownloads,
     TogglePause,
     ClipboardChanged,
+    VoiceHotkey,
+    AiHotkey,
     Exit,
 }
 
@@ -41,6 +43,22 @@ pub fn pick_files_dialog() -> Vec<String> {
 }
 pub fn show_balloon(_title: &str, _body: &str) {}
 pub fn request_tray_quit() {}
+pub fn reload_hotkeys(_voice: &str, _ai: &str) {}
+pub fn get_foreground_window() -> isize {
+    0
+}
+pub fn capture_selected_text(_state: &AppState) -> Option<String> {
+    None
+}
+pub fn paste_text_to_window(_state: &AppState, _target_hwnd: isize, _text: &str) -> bool {
+    false
+}
+pub fn start_audio_recording() -> Result<(), String> {
+    Err("当前平台暂不支持原生麦克风录音".to_string())
+}
+pub fn stop_audio_recording() -> Result<Vec<u8>, String> {
+    Err("当前平台暂不支持原生麦克风录音".to_string())
+}
 
 pub fn read_clipboard_content(_max_bytes: u64) -> Option<ClipboardContent> {
     None

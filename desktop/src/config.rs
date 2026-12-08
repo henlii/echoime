@@ -70,6 +70,65 @@ pub struct AppConfig {
     pub downloads_dir: String,
     #[serde(default = "default_ui_port")]
     pub ui_port: u16,
+
+    // 桌面 2 期：全局热键、在线/离线 ASR、LLM 与万象语法
+    #[serde(default = "default_voice_hotkey")]
+    pub voice_hotkey: String,
+    #[serde(default = "default_ai_hotkey")]
+    pub ai_hotkey: String,
+
+    #[serde(default = "default_asr_mode")]
+    pub asr_mode: String,
+    #[serde(default)]
+    pub asr_primary_url: String,
+    #[serde(default)]
+    pub asr_backup_url: String,
+    #[serde(default)]
+    pub asr_api_key: String,
+    #[serde(default)]
+    pub asr_model: String,
+    #[serde(default = "default_asr_language")]
+    pub asr_language: String,
+    #[serde(default)]
+    pub asr_prompt: String,
+    #[serde(default = "default_ai_timeout_sec")]
+    pub asr_timeout_sec: u64,
+    #[serde(default)]
+    pub offline_asr_model_id: String,
+    #[serde(default)]
+    pub offline_asr_cli_path: String,
+
+    #[serde(default)]
+    pub llm_post_process_enabled: bool,
+    #[serde(default)]
+    pub llm_primary_url: String,
+    #[serde(default)]
+    pub llm_backup_url: String,
+    #[serde(default)]
+    pub llm_api_key: String,
+    #[serde(default)]
+    pub llm_model: String,
+    #[serde(default = "default_llm_system_prompt")]
+    pub llm_system_prompt: String,
+    #[serde(default = "default_ai_timeout_sec")]
+    pub llm_timeout_sec: u64,
+    #[serde(default)]
+    pub style_profile_work: String,
+    #[serde(default)]
+    pub style_profile_casual: String,
+    #[serde(default)]
+    pub custom_ai_actions_json: String,
+    #[serde(default)]
+    pub online_presets_json: String,
+    #[serde(default)]
+    pub active_asr_preset_id: String,
+    #[serde(default)]
+    pub active_llm_preset_id: String,
+
+    #[serde(default)]
+    pub model_mirror_prefix: String,
+    #[serde(default)]
+    pub active_grammar_id: String,
 }
 
 fn default_true() -> bool {
@@ -89,6 +148,24 @@ fn default_inbox_poll_sec() -> u64 {
 }
 fn default_ui_port() -> u16 {
     DEFAULT_UI_PORT
+}
+fn default_voice_hotkey() -> String {
+    "alt+v".to_string()
+}
+fn default_ai_hotkey() -> String {
+    "alt+q".to_string()
+}
+fn default_asr_mode() -> String {
+    "online".to_string()
+}
+fn default_asr_language() -> String {
+    "zh".to_string()
+}
+fn default_ai_timeout_sec() -> u64 {
+    25
+}
+pub fn default_llm_system_prompt() -> String {
+    "你是中文语音输入润色助手。修正同音错字、去除口语停顿与重复词、补全恰当标点，严格保持原意不变，只输出最终文本，不要解释。".to_string()
 }
 
 impl Default for AppConfig {
@@ -121,6 +198,33 @@ impl Default for AppConfig {
             inbox_poll_interval_sec: default_inbox_poll_sec(),
             downloads_dir: String::new(),
             ui_port: DEFAULT_UI_PORT,
+            voice_hotkey: default_voice_hotkey(),
+            ai_hotkey: default_ai_hotkey(),
+            asr_mode: default_asr_mode(),
+            asr_primary_url: String::new(),
+            asr_backup_url: String::new(),
+            asr_api_key: String::new(),
+            asr_model: String::new(),
+            asr_language: default_asr_language(),
+            asr_prompt: String::new(),
+            asr_timeout_sec: default_ai_timeout_sec(),
+            offline_asr_model_id: String::new(),
+            offline_asr_cli_path: String::new(),
+            llm_post_process_enabled: false,
+            llm_primary_url: String::new(),
+            llm_backup_url: String::new(),
+            llm_api_key: String::new(),
+            llm_model: String::new(),
+            llm_system_prompt: default_llm_system_prompt(),
+            llm_timeout_sec: default_ai_timeout_sec(),
+            style_profile_work: String::new(),
+            style_profile_casual: String::new(),
+            custom_ai_actions_json: String::new(),
+            online_presets_json: String::new(),
+            active_asr_preset_id: String::new(),
+            active_llm_preset_id: String::new(),
+            model_mirror_prefix: String::new(),
+            active_grammar_id: String::new(),
         }
     }
 }
@@ -251,6 +355,25 @@ impl AppConfig {
         if self.downloads_dir.trim().is_empty() {
             self.downloads_dir = default_downloads_dir().to_string_lossy().to_string();
         }
+        self.asr_timeout_sec = self.asr_timeout_sec.clamp(5, 120);
+        self.llm_timeout_sec = self.llm_timeout_sec.clamp(5, 120);
+        self.asr_mode = match self.asr_mode.trim().to_ascii_lowercase().as_str() {
+            "offline" => "offline".to_string(),
+            _ => "online".to_string(),
+        };
+        let vh = self.voice_hotkey.trim().to_ascii_lowercase();
+        self.voice_hotkey = match vh.as_str() {
+            "alt+v" | "ctrl+shift+v" | "f9" | "off" => vh,
+            _ => default_voice_hotkey(),
+        };
+        let ah = self.ai_hotkey.trim().to_ascii_lowercase();
+        self.ai_hotkey = match ah.as_str() {
+            "alt+q" | "ctrl+shift+a" | "f10" | "off" => ah,
+            _ => default_ai_hotkey(),
+        };
+        if self.llm_system_prompt.trim().is_empty() {
+            self.llm_system_prompt = default_llm_system_prompt();
+        }
     }
 
     pub fn load_or_default(path: &Path) -> Self {
@@ -307,6 +430,10 @@ pub fn data_dir() -> PathBuf {
 
 pub fn default_config_path() -> PathBuf {
     data_dir().join("config.json")
+}
+
+pub fn models_dir() -> PathBuf {
+    data_dir().join("models")
 }
 
 pub fn default_downloads_dir() -> PathBuf {

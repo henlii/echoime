@@ -4,9 +4,11 @@
  */
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod ai_client;
 mod config;
 mod failover;
 mod hash;
+mod models;
 mod native_ui;
 mod rime_sync;
 mod state;
@@ -200,7 +202,7 @@ fn main() {
     }
 
     if open_ui_on_start {
-        native_ui::request_open_window(state.clone(), has_queued);
+        native_ui::request_open_window(state.clone(), if has_queued { Some(4) } else { None });
     }
 
     // 6. Run native Slint event loop on main thread until quit
@@ -214,7 +216,7 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
     while let Ok(action) = rx.recv() {
         match action {
             TrayAction::OpenUi => {
-                native_ui::request_open_window(state.clone(), false);
+                native_ui::request_open_window(state.clone(), None);
             }
             TrayAction::OpenDownloads => {
                 let dl = PathBuf::from(&state.config.read().unwrap().downloads_dir);
@@ -235,7 +237,7 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
                 });
             }
             TrayAction::ClipboardChanged => {
-                if state.paused.load(Ordering::Relaxed) {
+                if state.paused.load(Ordering::Relaxed) || state.is_clipboard_suppressed() {
                     continue;
                 }
                 let cfg = state.config.read().unwrap().clone();
@@ -254,6 +256,21 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
                 let st = state.clone();
                 thread::spawn(move || push_local_clipboard(&st, content, max_b, push_gen));
             }
+            TrayAction::VoiceHotkey => {
+                let st = state.clone();
+                handle_voice_hotkey(st);
+            }
+            TrayAction::AiHotkey => {
+                let hwnd = platform::get_foreground_window();
+                state.last_foreground_hwnd.store(hwnd, Ordering::Relaxed);
+                let st = state.clone();
+                thread::spawn(move || {
+                    if let Some(selected) = platform::capture_selected_text(&st) {
+                        *st.ai_input_text.write().unwrap() = selected;
+                    }
+                    native_ui::request_open_window_with_ai_refresh(st);
+                });
+            }
             TrayAction::Exit => {
                 state.shutdown.store(true, Ordering::Relaxed);
                 platform::request_tray_quit();
@@ -262,6 +279,77 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
             }
         }
     }
+}
+
+pub(crate) fn handle_voice_hotkey(state: Arc<AppState>) {
+    if !state.voice_recording.load(Ordering::Relaxed) {
+        let hwnd = platform::get_foreground_window();
+        state.last_foreground_hwnd.store(hwnd, Ordering::Relaxed);
+        match platform::start_audio_recording() {
+            Ok(()) => {
+                state.voice_recording.store(true, Ordering::Relaxed);
+                *state.voice_status.write().unwrap() = "正在录音…再按热键结束".to_string();
+                platform::show_balloon("EchoIME 语音输入", "开始录音，说完后再按一次热键自动上屏");
+                state.log("开始全局语音录音");
+            }
+            Err(e) => {
+                *state.voice_status.write().unwrap() = format!("录音启动失败：{e}");
+                platform::show_balloon("EchoIME 语音输入失败", &e);
+                state.log(format!("语音录音启动失败：{e}"));
+            }
+        }
+        return;
+    }
+
+    state.voice_recording.store(false, Ordering::Relaxed);
+    *state.voice_status.write().unwrap() = "正在识别语音…".to_string();
+    let target_hwnd = state.last_foreground_hwnd.load(Ordering::Relaxed);
+    thread::spawn(move || {
+        let wav = match platform::stop_audio_recording() {
+            Ok(w) => w,
+            Err(e) => {
+                *state.voice_status.write().unwrap() = format!("停止录音失败：{e}");
+                platform::show_balloon("EchoIME 语音输入", &e);
+                return;
+            }
+        };
+        let cfg = state.config.read().unwrap().clone();
+        let raw_text = if cfg.asr_mode == "offline" {
+            ai_client::transcribe_wav_offline(&cfg, &wav)
+        } else {
+            ai_client::transcribe_wav_online(&cfg, &wav)
+        };
+        match raw_text {
+            Ok(text) => {
+                let final_text = if cfg.llm_post_process_enabled {
+                    *state.voice_status.write().unwrap() = "正在 AI 润色…".to_string();
+                    match ai_client::polish_voice_transcript(&cfg, &text) {
+                        Ok(polished) => polished,
+                        Err(e) => {
+                            state.log(format!("语音润色失败，已回退原文：{e}"));
+                            text
+                        }
+                    }
+                } else {
+                    text
+                };
+                let ok = platform::paste_text_to_window(&state, target_hwnd, &final_text);
+                let preview: String = final_text.chars().take(28).collect();
+                if ok {
+                    *state.voice_status.write().unwrap() = format!("已上屏：{preview}");
+                    state.log(format!("语音上屏成功（{} 字符）", final_text.chars().count()));
+                } else {
+                    *state.voice_status.write().unwrap() = format!("识别完成（已复制）：{preview}");
+                    platform::show_balloon("EchoIME 语音识别完成", &preview);
+                }
+            }
+            Err(e) => {
+                *state.voice_status.write().unwrap() = format!("识别失败：{e}");
+                platform::show_balloon("EchoIME 语音识别失败", &e);
+                state.log(format!("语音识别失败：{e}"));
+            }
+        }
+    });
 }
 
 const PUSH_RETRY_DELAYS_MS: &[u64] = &[1500, 4000];

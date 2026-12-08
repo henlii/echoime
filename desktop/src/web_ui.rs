@@ -717,7 +717,7 @@ fn handle_request(state: Arc<AppState>, mut req: Request) {
             }
         }
         (&Method::Post, "/api/open-ui") => {
-            crate::native_ui::request_open_window(state.clone(), false);
+            crate::native_ui::request_open_window(state.clone(), None);
             let _ = req.respond(json_resp(200, serde_json::json!({"ok": true})));
         }
         (&Method::Post, "/api/open-downloads") => {

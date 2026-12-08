@@ -12,12 +12,22 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const MAX_LOG_RING: usize = 200;
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelDownloadProgress {
+    pub model_id: String,
+    pub model_name: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub stage: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +93,18 @@ pub struct AppState {
     pub loop_guard: Mutex<LoopGuard>,
     pub logs: Mutex<VecDeque<String>>,
     pub rime_sync_lock: Mutex<()>,
+
+    // 桌面 2 期：语音输入、模型下载与 AI 助手运行时状态
+    pub voice_recording: AtomicBool,
+    pub voice_status: RwLock<String>,
+    pub download_progress: RwLock<Option<ModelDownloadProgress>>,
+    pub download_cancel: AtomicBool,
+    pub ai_input_text: RwLock<String>,
+    pub ai_output_text: RwLock<String>,
+    pub ai_status: RwLock<String>,
+    pub ai_busy: AtomicBool,
+    pub ai_cancel: AtomicBool,
+    pub last_foreground_hwnd: AtomicIsize,
 }
 
 impl AppState {
@@ -108,6 +130,16 @@ impl AppState {
             loop_guard: Mutex::new(LoopGuard::default()),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_RING)),
             rime_sync_lock: Mutex::new(()),
+            voice_recording: AtomicBool::new(false),
+            voice_status: RwLock::new("空闲".to_string()),
+            download_progress: RwLock::new(None),
+            download_cancel: AtomicBool::new(false),
+            ai_input_text: RwLock::new(String::new()),
+            ai_output_text: RwLock::new(String::new()),
+            ai_status: RwLock::new("就绪".to_string()),
+            ai_busy: AtomicBool::new(false),
+            ai_cancel: AtomicBool::new(false),
+            last_foreground_hwnd: AtomicIsize::new(0),
         })
     }
 
@@ -163,6 +195,25 @@ impl AppState {
             }
             g.suppress_clipboard_until = Some(Instant::now() + Duration::from_secs(3));
         }
+    }
+
+    pub fn suppress_clipboard_for(&self, dur: Duration) {
+        if let Ok(mut g) = self.loop_guard.lock() {
+            let target = Instant::now() + dur;
+            g.suppress_clipboard_until = match g.suppress_clipboard_until {
+                Some(existing) if existing > target => Some(existing),
+                _ => Some(target),
+            };
+        }
+    }
+
+    pub fn is_clipboard_suppressed(&self) -> bool {
+        if let Ok(g) = self.loop_guard.lock() {
+            if let Some(until) = g.suppress_clipboard_until {
+                return Instant::now() < until;
+            }
+        }
+        false
     }
 
     pub fn is_loop_hash(&self, hash: &str) -> bool {

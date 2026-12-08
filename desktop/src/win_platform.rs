@@ -22,10 +22,15 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS,
 };
+use windows_sys::Win32::Media::Audio::{
+    waveInAddBuffer, waveInClose, waveInOpen, waveInPrepareHeader, waveInReset, waveInStart,
+    waveInStop, waveInUnprepareHeader, CALLBACK_NULL, HWAVEIN, WAVEFORMATEX, WAVEHDR,
+    WAVE_FORMAT_PCM, WAVE_MAPPER, WHDR_DONE,
+};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-    RemoveClipboardFormatListener, SetClipboardData,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -39,17 +44,22 @@ extern "system" {
         lp_name: *const u16,
     ) -> HANDLE;
 }
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_A, VK_C,
+    VK_CONTROL, VK_F10, VK_F9, VK_LWIN, VK_MENU, VK_Q, VK_RWIN, VK_SHIFT, VK_V,
+};
 use windows_sys::Win32::UI::Shell::{
     DragQueryFileW, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, IsWindow, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -57,6 +67,10 @@ const CF_DIB: u32 = 8;
 const CF_HDROP: u32 = 15;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_NOTIFY_BALLOON: u32 = WM_APP + 2;
+const WM_RELOAD_HOTKEYS: u32 = WM_APP + 3;
+
+const HOTKEY_VOICE: i32 = 1;
+const HOTKEY_AI: i32 = 2;
 
 const MENU_OPEN_UI: usize = 1001;
 const MENU_SYNC_RIME: usize = 1002;
@@ -64,6 +78,8 @@ const MENU_PULL_SC: usize = 1003;
 const MENU_OPEN_DOWNLOADS: usize = 1004;
 const MENU_TOGGLE_PAUSE: usize = 1005;
 const MENU_EXIT: usize = 1006;
+const MENU_VOICE_INPUT: usize = 1007;
+const MENU_AI_ASSISTANT: usize = 1008;
 
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
@@ -79,7 +95,14 @@ pub enum TrayAction {
     OpenDownloads,
     TogglePause,
     ClipboardChanged,
+    VoiceHotkey,
+    AiHotkey,
     Exit,
+}
+
+struct ActiveRecorder {
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    join: std::thread::JoinHandle<Result<Vec<u8>, String>>,
 }
 
 struct GlobalWinContext {
@@ -90,6 +113,8 @@ struct GlobalWinContext {
 
 static WIN_CTX: OnceLock<GlobalWinContext> = OnceLock::new();
 static PENDING_BALLOON: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+static PENDING_HOTKEYS: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+static ACTIVE_RECORDER: std::sync::Mutex<Option<ActiveRecorder>> = std::sync::Mutex::new(None);
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -259,6 +284,302 @@ pub fn request_tray_quit() {
             }
         }
     }
+}
+
+fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "alt+v" => Some((MOD_ALT | MOD_NOREPEAT, VK_V as u32)),
+        "ctrl+shift+v" => Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_V as u32)),
+        "f9" => Some((MOD_NOREPEAT, VK_F9 as u32)),
+        "alt+q" => Some((MOD_ALT | MOD_NOREPEAT, VK_Q as u32)),
+        "ctrl+shift+a" => Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_A as u32)),
+        "f10" => Some((MOD_NOREPEAT, VK_F10 as u32)),
+        _ => None,
+    }
+}
+
+unsafe fn apply_hotkeys_on_window(hwnd: HWND, voice: &str, ai: &str, state: &AppState) {
+    UnregisterHotKey(hwnd, HOTKEY_VOICE);
+    UnregisterHotKey(hwnd, HOTKEY_AI);
+    if let Some((mods, vk)) = parse_hotkey_spec(voice) {
+        if RegisterHotKey(hwnd, HOTKEY_VOICE, mods, vk) == 0 {
+            state.log(format!("注册语音热键 {voice} 失败（可能与其他软件冲突）"));
+        } else {
+            state.log(format!("已注册全局语音热键：{voice}"));
+        }
+    }
+    if let Some((mods, vk)) = parse_hotkey_spec(ai) {
+        if RegisterHotKey(hwnd, HOTKEY_AI, mods, vk) == 0 {
+            state.log(format!("注册 AI 助手热键 {ai} 失败（可能与其他软件冲突）"));
+        } else {
+            state.log(format!("已注册全局 AI 助手热键：{ai}"));
+        }
+    }
+}
+
+pub fn reload_hotkeys(voice: &str, ai: &str) {
+    if let Ok(mut g) = PENDING_HOTKEYS.lock() {
+        *g = Some((voice.to_string(), ai.to_string()));
+    }
+    if let Some(ctx) = WIN_CTX.get() {
+        let hwnd = ctx.hwnd.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_RELOAD_HOTKEYS, 0, 0);
+            }
+        }
+    }
+}
+
+pub fn get_foreground_window() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+fn wait_modifiers_released() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
+    let mods = [
+        VK_MENU as i32,
+        VK_CONTROL as i32,
+        VK_SHIFT as i32,
+        VK_LWIN as i32,
+        VK_RWIN as i32,
+    ];
+    while std::time::Instant::now() < deadline {
+        let any_down = unsafe { mods.iter().any(|&vk| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0) };
+        if !any_down {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+fn send_ctrl_key(vk: u16) {
+    let make_key = |code: u16, flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: code,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        make_key(VK_CONTROL, 0),
+        make_key(vk, 0),
+        make_key(vk, KEYEVENTF_KEYUP),
+        make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+pub fn capture_selected_text(state: &AppState) -> Option<String> {
+    state.suppress_clipboard_for(std::time::Duration::from_secs(2));
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
+    wait_modifiers_released();
+    send_ctrl_key(VK_C);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(240);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let seq_now = unsafe { GetClipboardSequenceNumber() };
+        if seq_now != seq_before {
+            if let Some(ClipboardContent::Text(text)) = read_clipboard_content(2 * 1024 * 1024) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(text);
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+pub fn paste_text_to_window(state: &AppState, target_hwnd: isize, text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    state.suppress_clipboard_for(std::time::Duration::from_secs(3));
+    state.mark_pulled_hash(&crate::hash::hash_text(text));
+    if !write_clipboard_text(text) {
+        return false;
+    }
+    if target_hwnd != 0 {
+        unsafe {
+            let hwnd = target_hwnd as HWND;
+            if IsWindow(hwnd) != 0 {
+                SetForegroundWindow(hwnd);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    wait_modifiers_released();
+    send_ctrl_key(VK_V);
+    true
+}
+
+pub fn start_audio_recording() -> Result<(), String> {
+    let mut guard = ACTIVE_RECORDER
+        .lock()
+        .map_err(|_| "录音状态锁异常".to_string())?;
+    if guard.is_some() {
+        return Err("已经在录音中".to_string());
+    }
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = stop_flag.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    let join = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+        const SAMPLE_RATE: u32 = 16000;
+        const CHUNK_BYTES: usize = 6400; // 200ms @ 16kHz 16-bit mono
+        const NUM_BUFS: usize = 4;
+        const MAX_PCM_BYTES: usize = 16000 * 2 * 60; // 60s max
+
+        unsafe {
+            let wfx = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 1,
+                nSamplesPerSec: SAMPLE_RATE,
+                nAvgBytesPerSec: SAMPLE_RATE * 2,
+                nBlockAlign: 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            let mut hwi: HWAVEIN = null_mut();
+            let rc = waveInOpen(
+                &mut hwi,
+                WAVE_MAPPER,
+                &wfx,
+                0,
+                0,
+                CALLBACK_NULL,
+            );
+            if rc != 0 || hwi.is_null() {
+                let err = format!("打开默认麦克风失败（winmm 错误码 {rc}）");
+                let _ = ready_tx.send(Err(err.clone()));
+                return Err(err);
+            }
+
+            let mut bufs: Vec<Box<[u8; CHUNK_BYTES]>> = (0..NUM_BUFS)
+                .map(|_| Box::new([0u8; CHUNK_BYTES]))
+                .collect();
+            let mut hdrs: Vec<Box<WAVEHDR>> = Vec::with_capacity(NUM_BUFS);
+            let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
+
+            for buf in &mut bufs {
+                let mut hdr: Box<WAVEHDR> = Box::new(std::mem::zeroed());
+                hdr.lpData = buf.as_mut_ptr() as *mut u8;
+                hdr.dwBufferLength = CHUNK_BYTES as u32;
+                let prepared = waveInPrepareHeader(hwi, &mut *hdr, hdr_size) == 0;
+                if !prepared || waveInAddBuffer(hwi, &mut *hdr, hdr_size) != 0 {
+                    let _ = waveInReset(hwi);
+                    if prepared {
+                        let _ = waveInUnprepareHeader(hwi, &mut *hdr, hdr_size);
+                    }
+                    for prev in &mut hdrs {
+                        let _ = waveInUnprepareHeader(hwi, &mut **prev, hdr_size);
+                    }
+                    let _ = waveInClose(hwi);
+                    let err = "初始化音频缓冲区失败".to_string();
+                    let _ = ready_tx.send(Err(err.clone()));
+                    return Err(err);
+                }
+                hdrs.push(hdr);
+            }
+
+            if waveInStart(hwi) != 0 {
+                let _ = waveInReset(hwi);
+                for hdr in &mut hdrs {
+                    let _ = waveInUnprepareHeader(hwi, &mut **hdr, hdr_size);
+                }
+                let _ = waveInClose(hwi);
+                let err = "启动麦克风采集失败".to_string();
+                let _ = ready_tx.send(Err(err.clone()));
+                return Err(err);
+            }
+
+            let _ = ready_tx.send(Ok(()));
+            let mut pcm_out: Vec<u8> = Vec::with_capacity(SAMPLE_RATE as usize * 2 * 5);
+
+            while !stop_clone.load(Ordering::Relaxed) && pcm_out.len() < MAX_PCM_BYTES {
+                std::sync::atomic::fence(Ordering::Acquire);
+                for (idx, hdr) in hdrs.iter_mut().enumerate() {
+                    let flags = std::ptr::read_unaligned(std::ptr::addr_of!(hdr.dwFlags));
+                    if (flags & WHDR_DONE) != 0 {
+                        let recorded =
+                            std::ptr::read_unaligned(std::ptr::addr_of!(hdr.dwBytesRecorded)) as usize;
+                        let n = recorded.min(CHUNK_BYTES);
+                        if n > 0 {
+                            pcm_out.extend_from_slice(&bufs[idx][..n]);
+                        }
+                        hdr.dwBytesRecorded = 0;
+                        hdr.dwFlags = flags & !WHDR_DONE;
+                        let _ = waveInAddBuffer(hwi, &mut **hdr, hdr_size);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+
+            let _ = waveInStop(hwi);
+            let _ = waveInReset(hwi);
+            for (idx, hdr) in hdrs.iter_mut().enumerate() {
+                let n = (hdr.dwBytesRecorded as usize).min(CHUNK_BYTES);
+                if n > 0 && pcm_out.len() < MAX_PCM_BYTES {
+                    pcm_out.extend_from_slice(&bufs[idx][..n]);
+                }
+                let _ = waveInUnprepareHeader(hwi, &mut **hdr, hdr_size);
+            }
+            let _ = waveInClose(hwi);
+            drop(hdrs);
+            drop(bufs);
+
+            if pcm_out.len() < 1600 {
+                return Err("录音时间过短，未采集到有效语音".to_string());
+            }
+            Ok(crate::ai_client::encode_wav_pcm16_mono(SAMPLE_RATE, &pcm_out))
+        }
+    });
+
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        Ok(Ok(())) => {
+            *guard = Some(ActiveRecorder { stop_flag, join });
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            let _ = join.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop_flag.store(true, Ordering::Relaxed);
+            let _ = join.join();
+            Err("麦克风初始化超时".to_string())
+        }
+    }
+}
+
+pub fn stop_audio_recording() -> Result<Vec<u8>, String> {
+    let rec = {
+        let mut guard = ACTIVE_RECORDER
+            .lock()
+            .map_err(|_| "录音状态锁异常".to_string())?;
+        guard.take()
+    };
+    let Some(rec) = rec else {
+        return Err("当前未在录音".to_string());
+    };
+    rec.stop_flag.store(true, Ordering::Relaxed);
+    rec.join
+        .join()
+        .map_err(|_| "录音线程异常退出".to_string())?
 }
 
 fn is_sensitive_clipboard_present() -> bool {
@@ -608,6 +929,28 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_HOTKEY => {
+            if let Some(ctx) = WIN_CTX.get() {
+                match wparam as i32 {
+                    HOTKEY_VOICE => {
+                        let _ = ctx.action_tx.send(TrayAction::VoiceHotkey);
+                    }
+                    HOTKEY_AI => {
+                        let _ = ctx.action_tx.send(TrayAction::AiHotkey);
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_RELOAD_HOTKEYS => {
+            if let (Some(ctx), Ok(mut g)) = (WIN_CTX.get(), PENDING_HOTKEYS.lock()) {
+                if let Some((voice, ai)) = g.take() {
+                    apply_hotkeys_on_window(hwnd, &voice, &ai, &ctx.state);
+                }
+            }
+            0
+        }
         WM_CLIPBOARDUPDATE => {
             if let Some(ctx) = WIN_CTX.get() {
                 let _ = ctx.action_tx.send(TrayAction::ClipboardChanged);
@@ -649,6 +992,8 @@ unsafe extern "system" fn wnd_proc(
                 let hmenu = CreatePopupMenu();
                 if !hmenu.is_null() {
                     AppendMenuW(hmenu, MF_STRING, MENU_OPEN_UI, to_wide("打开 EchoIME 面板").as_ptr());
+                    AppendMenuW(hmenu, MF_STRING, MENU_VOICE_INPUT, to_wide("开始/停止语音输入").as_ptr());
+                    AppendMenuW(hmenu, MF_STRING, MENU_AI_ASSISTANT, to_wide("打开 AI 助手").as_ptr());
                     AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
                     AppendMenuW(hmenu, MF_STRING, MENU_SYNC_RIME, to_wide("立即同步 Rime 词库").as_ptr());
                     AppendMenuW(hmenu, MF_STRING, MENU_PULL_SC, to_wide("立即拉取剪贴板").as_ptr());
@@ -677,6 +1022,12 @@ unsafe extern "system" fn wnd_proc(
                     MENU_OPEN_UI => {
                         let _ = ctx.action_tx.send(TrayAction::OpenUi);
                     }
+                    MENU_VOICE_INPUT => {
+                        let _ = ctx.action_tx.send(TrayAction::VoiceHotkey);
+                    }
+                    MENU_AI_ASSISTANT => {
+                        let _ = ctx.action_tx.send(TrayAction::AiHotkey);
+                    }
                     MENU_SYNC_RIME => {
                         let _ = ctx.action_tx.send(TrayAction::SyncRime);
                     }
@@ -699,6 +1050,8 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            UnregisterHotKey(hwnd, HOTKEY_VOICE);
+            UnregisterHotKey(hwnd, HOTKEY_AI);
             RemoveClipboardFormatListener(hwnd);
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -762,6 +1115,10 @@ pub fn run_tray_and_clipboard_loop(
         }
 
         AddClipboardFormatListener(hwnd);
+        {
+            let cfg = state.config.read().unwrap().clone();
+            apply_hotkeys_on_window(hwnd, &cfg.voice_hotkey, &cfg.ai_hotkey, &state);
+        }
         let icon = create_green_tray_icon();
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;

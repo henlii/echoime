@@ -21,6 +21,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Request
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
@@ -92,6 +95,13 @@ object SyncClipboardCoordinator {
     private var imeWindowVisible = false
 
     private var pollingJob: Job? = null
+    private var sseJob: Job? = null
+    @Volatile
+    private var sseActiveCall: Call? = null
+    @Volatile
+    private var sseConnected: Boolean = false
+    @Volatile
+    private var sseUnsupportedForConfig: EndpointConfig? = null
     private var cachedConfig: EndpointConfig? = null
     private var cachedClient: SyncClipboardClient? = null
 
@@ -116,8 +126,10 @@ object SyncClipboardCoordinator {
         resetClientState()
         if (imeWindowVisible && echoPrefs.scEnabled.getValue()) {
             startPolling()
+            startSse()
         } else if (!echoPrefs.scEnabled.getValue()) {
             stopPolling()
+            stopSse()
         }
     }
 
@@ -128,6 +140,11 @@ object SyncClipboardCoordinator {
         }
         ClipboardManager.addOnUpdateListener(clipboardListener)
         listOf(
+            echoPrefs.serverPrimaryUrl,
+            echoPrefs.serverBackupUrl,
+            echoPrefs.serverUsername,
+            echoPrefs.serverPassword,
+            echoPrefs.useSeparateEndpoints,
             echoPrefs.scEnabled,
             echoPrefs.scPrimaryUrl,
             echoPrefs.scBackupUrl,
@@ -154,11 +171,13 @@ object SyncClipboardCoordinator {
             pullOnceInternal(forceResetEtag = false)
         }
         startPolling()
+        startSse()
     }
 
     fun onImeWindowHidden() {
         imeWindowVisible = false
         stopPolling()
+        stopSse()
     }
 
     suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
@@ -386,10 +405,11 @@ object SyncClipboardCoordinator {
     private fun startPolling() {
         synchronized(stateLock) {
             pollingJob?.cancel()
-            val intervalSec = echoPrefs.scPollIntervalSec.getValue().coerceIn(2, 300)
             pollingJob = scope.launch {
                 while (isActive && imeWindowVisible && echoPrefs.scEnabled.getValue()) {
-                    delay(intervalSec * 1_000L)
+                    val configuredSec = echoPrefs.scPollIntervalSec.getValue().coerceIn(2, 300)
+                    val effectiveSec = if (sseConnected) maxOf(configuredSec, 30) else configuredSec
+                    delay(effectiveSec * 1_000L)
                     if (!imeWindowVisible || !echoPrefs.scEnabled.getValue()) break
                     pullOnceInternal(forceResetEtag = false)
                 }
@@ -401,6 +421,138 @@ object SyncClipboardCoordinator {
         synchronized(stateLock) {
             pollingJob?.cancel()
             pollingJob = null
+        }
+    }
+
+    internal fun parseSseClipboardEtag(dataLine: String): String? {
+        val marker = "\"etag\""
+        val idx = dataLine.indexOf(marker)
+        if (idx < 0) return null
+        val colon = dataLine.indexOf(':', idx + marker.length)
+        if (colon < 0) return null
+        val firstQuote = dataLine.indexOf('"', colon + 1)
+        if (firstQuote < 0) return null
+        val sb = StringBuilder()
+        var i = firstQuote + 1
+        while (i < dataLine.length) {
+            val ch = dataLine[i]
+            if (ch == '\\' && i + 1 < dataLine.length) {
+                sb.append(dataLine[i + 1])
+                i += 2
+                continue
+            }
+            if (ch == '"') {
+                return sb.toString().takeIf { it.isNotBlank() }
+            }
+            sb.append(ch)
+            i++
+        }
+        return null
+    }
+
+    private fun startSse() {
+        synchronized(stateLock) {
+            sseJob?.cancel()
+            sseActiveCall?.cancel()
+            sseActiveCall = null
+            sseConnected = false
+            val cfg = currentConfig()
+            if (!cfg.isConfigured() || sseUnsupportedForConfig == cfg) return
+            sseJob = scope.launch {
+                val backoffSec = longArrayOf(2L, 5L, 15L, 30L)
+                var attempt = 0
+                while (isActive && imeWindowVisible && echoPrefs.scEnabled.getValue()) {
+                    val activeCfg = currentConfig()
+                    if (!activeCfg.isConfigured() || sseUnsupportedForConfig == activeCfg) break
+                    val candidates = listOfNotNull(
+                        activeCfg.normalizedPrimary.takeIf { it.isNotEmpty() },
+                        activeCfg.normalizedBackup
+                    )
+                    var unsupported = false
+                    var connectedOnce = false
+                    for (baseUrl in candidates) {
+                        if (!isActive || !imeWindowVisible || !echoPrefs.scEnabled.getValue()) break
+                        val parsed = baseUrl.trimEnd('/').toHttpUrlOrNull() ?: continue
+                        val url = parsed.newBuilder()
+                            .addPathSegment("api")
+                            .addPathSegment("v1")
+                            .addPathSegment("events")
+                            .build()
+                        val reqBuilder = Request.Builder()
+                            .url(url)
+                            .get()
+                            .header("Accept", "text/event-stream")
+                        activeCfg.authorizationHeader()?.let { reqBuilder.header("Authorization", it) }
+                        val call = EchoHttpClients.sse.newCall(reqBuilder.build())
+                        sseActiveCall = call
+                        try {
+                            call.execute().use { resp ->
+                                when (resp.code) {
+                                    200 -> {
+                                        sseConnected = true
+                                        connectedOnce = true
+                                        attempt = 0
+                                        val source = resp.body?.source()
+                                        var currentEvent = ""
+                                        while (isActive && imeWindowVisible && source != null) {
+                                            val line = source.readUtf8Line() ?: break
+                                            when {
+                                                line.startsWith("event:") -> {
+                                                    currentEvent = line.removePrefix("event:").trim()
+                                                }
+                                                line.startsWith("data:") -> {
+                                                    val data = line.removePrefix("data:").trim()
+                                                    if (currentEvent == "clipboard") {
+                                                        val remoteEtag = parseSseClipboardEtag(data)
+                                                        val localEtag = synchronized(stateLock) { lastEtag }
+                                                        if (remoteEtag == null || remoteEtag != localEtag) {
+                                                            scope.launch {
+                                                                pullOnceInternal(forceResetEtag = false)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                line.isEmpty() -> {
+                                                    currentEvent = ""
+                                                }
+                                            }
+                                        }
+                                    }
+                                    401, 403, 404, 405 -> {
+                                        unsupported = true
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {
+                            // 网络波动或主动取消，由外层决定是否退避重连
+                        } finally {
+                            sseConnected = false
+                            if (sseActiveCall === call) {
+                                sseActiveCall = null
+                            }
+                        }
+                        if (unsupported || connectedOnce) break
+                    }
+                    if (unsupported) {
+                        sseUnsupportedForConfig = activeCfg
+                        break
+                    }
+                    if (!isActive || !imeWindowVisible || !echoPrefs.scEnabled.getValue()) break
+                    val waitSec = backoffSec[attempt.coerceAtMost(backoffSec.lastIndex)]
+                    attempt++
+                    delay(waitSec * 1_000L)
+                }
+            }
+        }
+    }
+
+    private fun stopSse() {
+        synchronized(stateLock) {
+            sseJob?.cancel()
+            sseJob = null
+            sseActiveCall?.cancel()
+            sseActiveCall = null
+            sseConnected = false
         }
     }
 
@@ -715,12 +867,7 @@ object SyncClipboardCoordinator {
         }
     }
 
-    private fun currentConfig(): EndpointConfig = EndpointConfig(
-        primaryUrl = echoPrefs.scPrimaryUrl.getValue(),
-        backupUrl = echoPrefs.scBackupUrl.getValue(),
-        username = echoPrefs.scUsername.getValue(),
-        password = echoPrefs.scPassword.getValue()
-    )
+    private fun currentConfig(): EndpointConfig = EchoSyncEndpoints.resolveClipboardConfig(echoPrefs)
 
     private fun getOrCreateClient(): SyncClipboardClient? {
         val config = currentConfig()
@@ -740,6 +887,7 @@ object SyncClipboardCoordinator {
             cachedConfig = null
             cachedClient = null
             lastEtag = null
+            sseUnsupportedForConfig = null
         }
         pushSeq.value = pushSeq.value + 1L
     }

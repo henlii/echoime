@@ -21,6 +21,12 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SafeConfigView {
+    server_primary_url: String,
+    server_backup_url: String,
+    server_username: String,
+    server_has_password: bool,
+    use_separate_endpoints: bool,
+
     sc_enabled: bool,
     sc_primary_url: String,
     sc_backup_url: String,
@@ -49,6 +55,12 @@ struct SafeConfigView {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigPatch {
+    server_primary_url: Option<String>,
+    server_backup_url: Option<String>,
+    server_username: Option<String>,
+    server_password: Option<String>,
+    use_separate_endpoints: Option<bool>,
+
     sc_enabled: Option<bool>,
     sc_primary_url: Option<String>,
     sc_backup_url: Option<String>,
@@ -219,6 +231,11 @@ fn handle_request(state: Arc<AppState>, mut req: Request) {
         (&Method::Get, "/api/config") => {
             let cfg = state.config.read().unwrap().clone();
             let view = SafeConfigView {
+                server_primary_url: cfg.server_primary_url,
+                server_backup_url: cfg.server_backup_url,
+                server_username: cfg.server_username,
+                server_has_password: !cfg.server_password.is_empty(),
+                use_separate_endpoints: cfg.use_separate_endpoints,
                 sc_enabled: cfg.sc_enabled,
                 sc_primary_url: cfg.sc_primary_url,
                 sc_backup_url: cfg.sc_backup_url,
@@ -250,6 +267,13 @@ fn handle_request(state: Arc<AppState>, mut req: Request) {
             match serde_json::from_str::<ConfigPatch>(&body) {
                 Ok(patch) => {
                     let mut cfg = state.config.write().unwrap();
+                    if let Some(v) = patch.server_primary_url { cfg.server_primary_url = v.trim().to_string(); }
+                    if let Some(v) = patch.server_backup_url { cfg.server_backup_url = v.trim().to_string(); }
+                    if let Some(v) = patch.server_username { cfg.server_username = v.trim().to_string(); }
+                    if let Some(v) = patch.server_password {
+                        if !v.is_empty() { cfg.server_password = v; }
+                    }
+                    if let Some(v) = patch.use_separate_endpoints { cfg.use_separate_endpoints = v; }
                     if let Some(v) = patch.sc_enabled { cfg.sc_enabled = v; }
                     if let Some(v) = patch.sc_primary_url { cfg.sc_primary_url = v.trim().to_string(); }
                     if let Some(v) = patch.sc_backup_url { cfg.sc_backup_url = v.trim().to_string(); }
@@ -292,6 +316,92 @@ fn handle_request(state: Arc<AppState>, mut req: Request) {
                 }
                 Err(e) => {
                     let _ = req.respond(json_resp(400, serde_json::json!({"error": format!("配置格式无效：{e}")})));
+                }
+            }
+        }
+        (&Method::Post, "/api/server/test") => {
+            let ep = state.unified_endpoint();
+            if !ep.is_configured() {
+                let _ = req.respond(json_resp(400, serde_json::json!({"error": "请先配置同步服务器主地址"})));
+                return;
+            }
+            let failover = crate::failover::EndpointFailover::new(ep.clone());
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(8))
+                .build();
+            let health_res = client.ok().map(|c| {
+                failover.execute(
+                    |base_url| {
+                        let url = format!("{}/api/v1/health", base_url.trim_end_matches('/'));
+                        let mut rb = c.get(&url);
+                        if let Some(auth) = ep.basic_auth_header() {
+                            rb = rb.header("Authorization", auth);
+                        }
+                        rb.send().map_err(|e| crate::failover::SyncError::Retryable(e.to_string()))
+                    },
+                    |resp, endpoint, used_backup| {
+                        let code = resp.status().as_u16();
+                        match code {
+                            200 => {
+                                let body = resp.text().unwrap_or_default();
+                                let has_sse = body.contains("\"sse\"");
+                                let route = if used_backup { "备用地址" } else { "主地址" };
+                                let detail = if has_sse { "统一同步服务，支持实时推送" } else { "统一同步服务" };
+                                Ok(Some(format!("连接成功（{route}：{endpoint}，{detail}）")))
+                            }
+                            401 | 403 => Err(crate::failover::SyncError::NonRetryable(format!(
+                                "认证失败（HTTP {code}），请检查账号密码或令牌"
+                            ))),
+                            404 | 405 => Ok(None),
+                            400..=499 => Err(crate::failover::SyncError::NonRetryable(format!(
+                                "服务端拒绝请求（HTTP {code}）"
+                            ))),
+                            _ => Err(crate::failover::SyncError::Retryable(format!("HTTP {code}"))),
+                        }
+                    },
+                )
+            });
+            match health_res {
+                Some(Ok(att)) => {
+                    if let Some(msg) = att.value {
+                        state.sc_healthy.store(true, Ordering::Relaxed);
+                        state.webdav_healthy.store(true, Ordering::Relaxed);
+                        *state.sc_status.write().unwrap() = msg.clone();
+                        *state.rime_status.write().unwrap() = msg.clone();
+                        let _ = req.respond(json_resp(200, serde_json::json!({"ok": true, "message": msg})));
+                    } else {
+                        // 兼容第三方服务端回退测试
+                        let max_b = state.config.read().unwrap().sc_auto_sync_max_bytes;
+                        let sc_ok = SyncClipboardClient::new(ep.clone(), max_b)
+                            .and_then(|c| c.test_connection());
+                        let dav_ok = WebDavClient::new(ep).and_then(|c| c.test_connection());
+                        let mut parts = Vec::new();
+                        if let Ok((_, _, c)) = &sc_ok {
+                            state.sc_healthy.store(true, Ordering::Relaxed);
+                            parts.push(format!("剪贴板 HTTP {c}"));
+                        }
+                        if let Ok(m) = &dav_ok {
+                            state.webdav_healthy.store(true, Ordering::Relaxed);
+                            parts.push(format!("WebDAV HTTP {}", m.http_code));
+                        }
+                        if !parts.is_empty() {
+                            let msg = format!("连接成功（兼容模式：{}）", parts.join(" / "));
+                            let _ = req.respond(json_resp(200, serde_json::json!({"ok": true, "message": msg})));
+                        } else {
+                            let err = sc_ok.err().or_else(|| dav_ok.err())
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| "连接失败".to_string());
+                            let _ = req.respond(json_resp(502, serde_json::json!({"error": format!("连接失败：{err}")})));
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    state.sc_healthy.store(false, Ordering::Relaxed);
+                    state.webdav_healthy.store(false, Ordering::Relaxed);
+                    let _ = req.respond(json_resp(502, serde_json::json!({"error": format!("连接失败：{e}")})));
+                }
+                None => {
+                    let _ = req.respond(json_resp(500, serde_json::json!({"error": "初始化 HTTP 客户端失败"})));
                 }
             }
         }

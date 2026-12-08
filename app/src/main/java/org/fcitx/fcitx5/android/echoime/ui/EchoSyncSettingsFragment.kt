@@ -17,6 +17,7 @@ import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.echoime.rime.RimeBootstrap
 import org.fcitx.fcitx5.android.echoime.rime.RimeSyncController
+import org.fcitx.fcitx5.android.echoime.sync.EchoSyncEndpoints
 import org.fcitx.fcitx5.android.echoime.sync.RimeSyncWorker
 import org.fcitx.fcitx5.android.echoime.sync.RimeWebDavSyncEngine
 import org.fcitx.fcitx5.android.echoime.sync.SyncClipboardCoordinator
@@ -34,41 +35,65 @@ class EchoSyncSettingsFragment : PaddingPreferenceFragment() {
 
     private val echoPrefs get() = AppPrefs.getInstance().echoSync
 
+    private var serverStatusPref: Preference? = null
     private var scStatusPref: Preference? = null
     private var rimeStatusPref: Preference? = null
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+        EchoSyncEndpoints.ensureMigrated(echoPrefs)
+        rebuildPreferences()
+    }
+
+    private fun rebuildPreferences() {
         val ctx = requireContext()
+        val useSeparate = echoPrefs.useSeparateEndpoints.getValue()
         preferenceScreen = preferenceManager.createPreferenceScreen(ctx).apply {
             addPreference(
                 R.string.echo_sync_security_notice_title,
                 R.string.echo_sync_security_notice_summary
             )
 
+            addHelpCategory(R.string.echo_sync_server_category, EchoHelpCatalog.SYNC_CLIPBOARD) {
+                addTextPref(
+                    title = R.string.echo_sync_server_primary_url,
+                    pref = echoPrefs.serverPrimaryUrl,
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                ) {
+                    RimeSyncWorker.syncScheduleFromPrefs(ctx)
+                }
+                addTextPref(
+                    title = R.string.echo_sync_server_backup_url,
+                    pref = echoPrefs.serverBackupUrl,
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                )
+                addTextPref(
+                    title = R.string.echo_sync_server_username,
+                    pref = echoPrefs.serverUsername,
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                )
+                addPasswordPref(
+                    title = R.string.echo_sync_server_password,
+                    pref = echoPrefs.serverPassword
+                )
+                addPreference(R.string.echo_sync_server_test) {
+                    runAsyncAction(serverStatusPref) {
+                        EchoSyncEndpoints.testUnifiedConnection(echoPrefs)
+                    }
+                }
+                serverStatusPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    setTitle(R.string.echo_sync_server_status)
+                    summary = echoPrefs.serverLastStatus.getValue()
+                        .ifBlank { getString(R.string.echo_sync_status_none) }
+                }.also { addPreference(it) }
+            }
+
             addHelpCategory(R.string.echo_sc_category, EchoHelpCatalog.SYNC_CLIPBOARD) {
                 addSwitchPref(
                     title = R.string.echo_sc_enabled,
                     summary = R.string.echo_sc_enabled_summary,
                     pref = echoPrefs.scEnabled
-                )
-                addTextPref(
-                    title = R.string.echo_sc_primary_url,
-                    pref = echoPrefs.scPrimaryUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                )
-                addTextPref(
-                    title = R.string.echo_sc_backup_url,
-                    pref = echoPrefs.scBackupUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                )
-                addTextPref(
-                    title = R.string.echo_sc_username,
-                    pref = echoPrefs.scUsername,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                )
-                addPasswordPref(
-                    title = R.string.echo_sc_password,
-                    pref = echoPrefs.scPassword
                 )
                 addSwitchPref(
                     title = R.string.echo_sc_auto_push,
@@ -87,11 +112,6 @@ class EchoSyncSettingsFragment : PaddingPreferenceFragment() {
                     summary = R.string.echo_sc_download_files_summary,
                     pref = echoPrefs.scDownloadFiles
                 )
-                addPreference(R.string.echo_sc_test_connection) {
-                    runAsyncAction(scStatusPref) {
-                        SyncClipboardCoordinator.testConnection()
-                    }
-                }
                 addPreference(R.string.echo_sc_pull_now) {
                     runAsyncAction(scStatusPref) {
                         SyncClipboardCoordinator.pullNow()
@@ -114,27 +134,6 @@ class EchoSyncSettingsFragment : PaddingPreferenceFragment() {
                 ) {
                     RimeSyncWorker.syncScheduleFromPrefs(ctx)
                 }
-                addTextPref(
-                    title = R.string.echo_rime_primary_url,
-                    pref = echoPrefs.rimePrimaryUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                ) {
-                    RimeSyncWorker.syncScheduleFromPrefs(ctx)
-                }
-                addTextPref(
-                    title = R.string.echo_rime_backup_url,
-                    pref = echoPrefs.rimeBackupUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                )
-                addTextPref(
-                    title = R.string.echo_rime_username,
-                    pref = echoPrefs.rimeUsername,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                )
-                addPasswordPref(
-                    title = R.string.echo_rime_password,
-                    pref = echoPrefs.rimePassword
-                )
                 addDeviceIdPref()
                 addBoundedIntPref(
                     title = R.string.echo_rime_sync_interval,
@@ -144,11 +143,6 @@ class EchoSyncSettingsFragment : PaddingPreferenceFragment() {
                     unit = "min"
                 ) {
                     RimeSyncWorker.syncScheduleFromPrefs(ctx)
-                }
-                addPreference(R.string.echo_rime_test_connection) {
-                    runAsyncAction(rimeStatusPref) {
-                        RimeWebDavSyncEngine.testConnection()
-                    }
                 }
                 addPreference(R.string.echo_rime_sync_now) {
                     runAsyncAction(rimeStatusPref) {
@@ -168,6 +162,69 @@ class EchoSyncSettingsFragment : PaddingPreferenceFragment() {
                         .ifBlank { getString(R.string.echo_sync_status_none) }
                 }.also { addPreference(it) }
             }
+
+            addCategory(R.string.echo_sync_advanced_category) {
+                addSwitchPref(
+                    title = R.string.echo_sync_use_separate,
+                    summary = R.string.echo_sync_use_separate_summary,
+                    pref = echoPrefs.useSeparateEndpoints
+                ) {
+                    RimeSyncWorker.syncScheduleFromPrefs(ctx)
+                    rebuildPreferences()
+                }
+                if (useSeparate) {
+                    addTextPref(
+                        title = R.string.echo_sc_primary_url,
+                        pref = echoPrefs.scPrimaryUrl,
+                        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                    )
+                    addTextPref(
+                        title = R.string.echo_sc_backup_url,
+                        pref = echoPrefs.scBackupUrl,
+                        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                    )
+                    addTextPref(
+                        title = R.string.echo_sc_username,
+                        pref = echoPrefs.scUsername,
+                        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    )
+                    addPasswordPref(
+                        title = R.string.echo_sc_password,
+                        pref = echoPrefs.scPassword
+                    )
+                    addPreference(R.string.echo_sc_test_connection) {
+                        runAsyncAction(scStatusPref) {
+                            SyncClipboardCoordinator.testConnection()
+                        }
+                    }
+                    addTextPref(
+                        title = R.string.echo_rime_primary_url,
+                        pref = echoPrefs.rimePrimaryUrl,
+                        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                    ) {
+                        RimeSyncWorker.syncScheduleFromPrefs(ctx)
+                    }
+                    addTextPref(
+                        title = R.string.echo_rime_backup_url,
+                        pref = echoPrefs.rimeBackupUrl,
+                        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                    )
+                    addTextPref(
+                        title = R.string.echo_rime_username,
+                        pref = echoPrefs.rimeUsername,
+                        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    )
+                    addPasswordPref(
+                        title = R.string.echo_rime_password,
+                        pref = echoPrefs.rimePassword
+                    )
+                    addPreference(R.string.echo_rime_test_connection) {
+                        runAsyncAction(rimeStatusPref) {
+                            RimeWebDavSyncEngine.testConnection()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -178,6 +235,8 @@ class EchoSyncSettingsFragment : PaddingPreferenceFragment() {
 
     private fun refreshStatuses() {
         if (!isAdded) return
+        serverStatusPref?.summary = echoPrefs.serverLastStatus.getValue()
+            .ifBlank { getString(R.string.echo_sync_status_none) }
         scStatusPref?.summary = echoPrefs.scLastStatus.getValue()
             .ifBlank { getString(R.string.echo_sync_status_none) }
         rimeStatusPref?.summary = echoPrefs.rimeLastSyncStatus.getValue()

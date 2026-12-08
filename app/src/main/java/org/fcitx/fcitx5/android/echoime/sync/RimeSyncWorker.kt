@@ -27,8 +27,8 @@ class RimeSyncWorker(
 
     override suspend fun doWork(): Result {
         val prefs = AppPrefs.getInstance().echoSync
-        if (prefs.rimePrimaryUrl.getValue().isBlank()) {
-            Timber.d("RimeSyncWorker skipped: primary WebDAV URL is empty")
+        if (!EchoSyncEndpoints.resolveWebDavConfig(prefs).isConfigured()) {
+            Timber.d("RimeSyncWorker skipped: WebDAV server URL is empty")
             return Result.success()
         }
         val result = RimeWebDavSyncEngine.syncNow()
@@ -57,7 +57,7 @@ class RimeSyncWorker(
         fun syncScheduleFromPrefs(context: Context) {
             val prefs = AppPrefs.getInstance().echoSync
             val workManager = WorkManager.getInstance(context.applicationContext)
-            if (!prefs.rimeSyncEnabled.getValue() || prefs.rimePrimaryUrl.getValue().isBlank()) {
+            if (!prefs.rimeSyncEnabled.getValue() || !EchoSyncEndpoints.resolveWebDavConfig(prefs).isConfigured()) {
                 workManager.cancelUniqueWork(UNIQUE_PERIODIC_WORK_NAME)
                 Timber.d("Cancelled periodic Rime WebDAV sync work")
                 return

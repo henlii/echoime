@@ -325,6 +325,16 @@
     <string name="echo_sync">云同步（EchoIME）</string>
     <string name="echo_sync_security_notice_title">网络安全提示</string>
     <string name="echo_sync_security_notice_summary">为兼容自建局域网或内网组网，已允许明文 HTTP；公网部署请务必使用 HTTPS 地址。</string>
+    <string name="echo_sync_server_category">同步服务器（统一配置）</string>
+    <string name="echo_sync_server_primary_url">主服务器地址</string>
+    <string name="echo_sync_server_backup_url">备用服务器地址（可选）</string>
+    <string name="echo_sync_server_username">用户名（使用令牌认证时留空）</string>
+    <string name="echo_sync_server_password">密码或访问令牌</string>
+    <string name="echo_sync_server_test">测试服务器连接</string>
+    <string name="echo_sync_server_status">服务器状态</string>
+    <string name="echo_sync_advanced_category">高级：独立服务器覆盖</string>
+    <string name="echo_sync_use_separate">为剪贴板与 WebDAV 分别指定不同服务器</string>
+    <string name="echo_sync_use_separate_summary">使用统一 EchoIME 同步服务端时保持关闭；仅在分别对接两个外部第三方服务时开启</string>
     <string name="echo_sc_category">SyncClipboard 剪贴板同步</string>
     <string name="echo_sc_enabled">启用 SyncClipboard</string>
     <string name="echo_sc_enabled_summary">在输入法活跃期间自动进行剪贴板双向同步</string>

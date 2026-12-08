@@ -34,11 +34,15 @@ impl EndpointConfig {
     }
 
     pub fn basic_auth_header(&self) -> Option<String> {
-        if self.username.is_empty() && self.password.is_empty() {
-            return None;
+        if !self.username.trim().is_empty() {
+            let raw = format!("{}:{}", self.username, self.password);
+            return Some(format!("Basic {}", STANDARD.encode(raw.as_bytes())));
         }
-        let raw = format!("{}:{}", self.username, self.password);
-        Some(format!("Basic {}", STANDARD.encode(raw.as_bytes())))
+        let token = self.password.trim();
+        if !token.is_empty() {
+            return Some(format!("Bearer {token}"));
+        }
+        None
     }
 }
 

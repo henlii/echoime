@@ -14,6 +14,17 @@ pub const DEFAULT_UI_PORT: u16 = 18533;
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default)]
+    pub server_primary_url: String,
+    #[serde(default)]
+    pub server_backup_url: String,
+    #[serde(default)]
+    pub server_username: String,
+    #[serde(default)]
+    pub server_password: String,
+    #[serde(default)]
+    pub use_separate_endpoints: bool,
+
+    #[serde(default)]
     pub sc_enabled: bool,
     #[serde(default)]
     pub sc_primary_url: String,
@@ -83,6 +94,11 @@ fn default_ui_port() -> u16 {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            server_primary_url: String::new(),
+            server_backup_url: String::new(),
+            server_username: String::new(),
+            server_password: String::new(),
+            use_separate_endpoints: false,
             sc_enabled: false,
             sc_primary_url: String::new(),
             sc_backup_url: String::new(),
@@ -110,7 +126,86 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn migrate_legacy_endpoints(&mut self) {
+        if !self.server_primary_url.trim().is_empty() {
+            return;
+        }
+        let sc_p = self.sc_primary_url.trim().to_string();
+        let rime_p = self.rime_primary_url.trim().to_string();
+        if sc_p.is_empty() && rime_p.is_empty() {
+            return;
+        }
+        if !sc_p.is_empty() && rime_p.is_empty() {
+            self.server_primary_url = sc_p;
+            self.server_backup_url = self.sc_backup_url.trim().to_string();
+            self.server_username = self.sc_username.clone();
+            self.server_password = self.sc_password.clone();
+            self.use_separate_endpoints = false;
+            return;
+        }
+        if !rime_p.is_empty() && sc_p.is_empty() {
+            self.server_primary_url = rime_p;
+            self.server_backup_url = self.rime_backup_url.trim().to_string();
+            self.server_username = self.rime_username.clone();
+            self.server_password = self.rime_password.clone();
+            self.use_separate_endpoints = false;
+            return;
+        }
+        let same_url = sc_p.trim_end_matches('/').eq_ignore_ascii_case(rime_p.trim_end_matches('/'));
+        let same_user = self.sc_username.trim() == self.rime_username.trim();
+        let same_pass = self.sc_password == self.rime_password;
+        self.server_primary_url = rime_p;
+        self.server_backup_url = if !self.rime_backup_url.trim().is_empty() {
+            self.rime_backup_url.trim().to_string()
+        } else {
+            self.sc_backup_url.trim().to_string()
+        };
+        self.server_username = self.rime_username.clone();
+        self.server_password = if !self.rime_password.is_empty() {
+            self.rime_password.clone()
+        } else {
+            self.sc_password.clone()
+        };
+        self.use_separate_endpoints = !(same_url && same_user && same_pass);
+    }
+
+    pub fn unified_endpoint(&self) -> crate::failover::EndpointConfig {
+        crate::failover::EndpointConfig::new(
+            &self.server_primary_url,
+            &self.server_backup_url,
+            &self.server_username,
+            &self.server_password,
+        )
+    }
+
+    pub fn effective_clipboard_endpoint(&self) -> crate::failover::EndpointConfig {
+        if self.use_separate_endpoints && !self.sc_primary_url.trim().is_empty() {
+            crate::failover::EndpointConfig::new(
+                &self.sc_primary_url,
+                &self.sc_backup_url,
+                &self.sc_username,
+                &self.sc_password,
+            )
+        } else {
+            self.unified_endpoint()
+        }
+    }
+
+    pub fn effective_webdav_endpoint(&self) -> crate::failover::EndpointConfig {
+        if self.use_separate_endpoints && !self.rime_primary_url.trim().is_empty() {
+            crate::failover::EndpointConfig::new(
+                &self.rime_primary_url,
+                &self.rime_backup_url,
+                &self.rime_username,
+                &self.rime_password,
+            )
+        } else {
+            self.unified_endpoint()
+        }
+    }
+
     pub fn resolve_defaults(&mut self) {
+        self.migrate_legacy_endpoints();
         if self.sc_poll_interval_sec < 2 {
             self.sc_poll_interval_sec = 2;
         } else if self.sc_poll_interval_sec > 300 {

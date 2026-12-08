@@ -387,6 +387,13 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
     }
 
     inner class EchoSync : ManagedPreferenceInternal(sharedPreferences) {
+        val serverPrimaryUrl = string("echo_sync_server_primary_url", "")
+        val serverBackupUrl = string("echo_sync_server_backup_url", "")
+        val serverUsername = string("echo_sync_server_username", "")
+        val serverPassword = string("echo_sync_server_password", "")
+        val useSeparateEndpoints = bool("echo_sync_use_separate_endpoints", false)
+        val serverLastStatus = string("echo_sync_server_last_status", "")
+
         val scEnabled = bool("echo_sc_enabled", false)
         val scPrimaryUrl = string("echo_sc_primary_url", "")
         val scBackupUrl = string("echo_sc_backup_url", "")

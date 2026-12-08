@@ -28,6 +28,7 @@ pub struct StatusSnapshot {
     pub sc_status: String,
     pub rime_enabled: bool,
     pub webdav_healthy: bool,
+    pub sse_connected: bool,
     pub rime_status: String,
     pub self_node: SyncNetworkNode,
     pub nodes: Vec<SyncNetworkNode>,
@@ -68,6 +69,7 @@ pub struct AppState {
 
     pub sc_healthy: AtomicBool,
     pub webdav_healthy: AtomicBool,
+    pub sse_connected: AtomicBool,
     pub sc_status: RwLock<String>,
     pub rime_status: RwLock<String>,
 
@@ -92,6 +94,7 @@ impl AppState {
             shutdown: AtomicBool::new(false),
             sc_healthy: AtomicBool::new(false),
             webdav_healthy: AtomicBool::new(false),
+            sse_connected: AtomicBool::new(false),
             sc_status: RwLock::new("等待首次同步".to_string()),
             rime_status: RwLock::new("等待首次同步".to_string()),
             nodes: RwLock::new(Vec::new()),
@@ -106,24 +109,16 @@ impl AppState {
         })
     }
 
+    pub fn unified_endpoint(&self) -> EndpointConfig {
+        self.config.read().unwrap().unified_endpoint()
+    }
+
     pub fn sc_endpoint(&self) -> EndpointConfig {
-        let cfg = self.config.read().unwrap();
-        EndpointConfig::new(
-            &cfg.sc_primary_url,
-            &cfg.sc_backup_url,
-            &cfg.sc_username,
-            &cfg.sc_password,
-        )
+        self.config.read().unwrap().effective_clipboard_endpoint()
     }
 
     pub fn webdav_endpoint(&self) -> EndpointConfig {
-        let cfg = self.config.read().unwrap();
-        EndpointConfig::new(
-            &cfg.rime_primary_url,
-            &cfg.rime_backup_url,
-            &cfg.rime_username,
-            &cfg.rime_password,
-        )
+        self.config.read().unwrap().effective_webdav_endpoint()
     }
 
     pub fn sc_cache_dir(&self) -> PathBuf {
@@ -193,6 +188,7 @@ impl AppState {
             sc_status: self.sc_status.read().unwrap().clone(),
             rime_enabled: cfg.rime_enabled,
             webdav_healthy: self.webdav_healthy.load(Ordering::Relaxed),
+            sse_connected: self.sse_connected.load(Ordering::Relaxed),
             rime_status: self.rime_status.read().unwrap().clone(),
             self_node: SyncNetworkNode {
                 node_id: cfg.device_id.clone(),

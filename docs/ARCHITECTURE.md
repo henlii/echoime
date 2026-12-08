@@ -64,7 +64,8 @@ Kotlin 层无需改动 `native-lib.cpp`，直接调用 `fcitx.setAddonSubConfig(
 
 - `AndroidManifest.xml` 声明 `android.permission.INTERNET`、`android.permission.ACCESS_NETWORK_STATE`，并配置 `android:networkSecurityConfig="@xml/network_security_config"`。由于 Android `network_security_config` 不支持按 CIDR 网段放行，需在说明文档与设置页明确提示：配置为允许明文 HTTP 以兼容用户自建的局域网或内网组网（Tailscale / EasyTier / WireGuard）同步端点，公网环境强烈建议用户填写 `https://`。
 - 网络栈引入 `com.squareup.okhttp3:okhttp`（JDK `HttpURLConnection` 拒绝 WebDAV `PROPFIND` / `MKCOL` 动词，同时 OkHttp 复用于 M2 的 HTTP/WebSocket AI 接口）。
-- 主备端点切换器（`EndpointFailover`）：每项同步服务支持填写「主服务器地址」与可选「备用服务器地址」（例如内网组网主链路与备用隧道链路）。单次请求优先连主地址，遇到连接超时、DNS 失败或 5xx 错误时自动回退备用地址，并在连续失败窗口内缓存当前健康地址以降低延迟。
+- 主备端点切换器（`EndpointFailover`）：同步服务支持统一填写一套「主服务器地址 / 备用服务器地址 / 用户名与密码（或留空用户名填访问令牌走 Bearer 认证）」，也保留折叠的独立覆盖项以兼容外部第三方 SyncClipboard / WebDAV 服务端。单次请求优先连主地址，遇到连接超时、DNS 失败或 5xx 错误时自动回退备用地址，并在连续失败窗口内缓存当前健康地址以降低延迟。
+- 统一 Rust 同步服务端（`server/`，`echoime-sync-server`）：单二进制轻量服务，单端口同时提供 `/api/v1/health` 探测、`/SyncClipboard.json` 与 `/file/{name}`（写入 `<data_dir>/clipboard/` 并自动清理孤儿附件）、RFC 4918 WebDAV（映射 `<data_dir>/dav/`，与剪贴板磁盘物理隔离，承接 Rime 词库与 `echoime-transfer/` 大文件中转并兼容 `rclone`）、`/api/v1/events` SSE 实时推送（剪贴板与收件箱秒级到达，客户端遇 404/405 自动回退轮询）以及每小时后台过期中转文件清理（绝不触碰 Rime 词库目录）。
 
 ### 3.2 内置 SyncClipboard 客户端
 

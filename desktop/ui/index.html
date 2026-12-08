@@ -76,6 +76,7 @@
     <div class="pills">
       <span class="pill" id="scPill">剪贴板：检测中</span>
       <span class="pill" id="wdPill">WebDAV：检测中</span>
+      <span class="pill" id="ssePill">实时推送：轮询</span>
       <button class="btn ghost" onclick="togglePause()" id="pauseBtn">暂停同步</button>
     </div>
   </div>
@@ -164,22 +165,36 @@
   </div>
   <div class="card">
     <div class="grid">
+      <div><label>同步服务器主地址</label><input type="text" id="c_serverPrimaryUrl" placeholder="http://192.168.1.10:5034" /></div>
+      <div><label>同步服务器备用地址（可选）</label><input type="text" id="c_serverBackupUrl" /></div>
+      <div><label>用户名（令牌认证可留空）</label><input type="text" id="c_serverUsername" /></div>
+      <div><label>密码或访问令牌（留空不修改）</label><input type="password" id="c_serverPassword" placeholder="已配置" /></div>
       <div><label>本机节点显示名称</label><input type="text" id="c_displayName" /></div>
       <div><label>Rime 设备 ID</label><input type="text" id="c_deviceId" /></div>
-      <div><label>SyncClipboard 主地址</label><input type="text" id="c_scPrimaryUrl" placeholder="http://192.168.1.10:5033" /></div>
-      <div><label>SyncClipboard 备用地址</label><input type="text" id="c_scBackupUrl" /></div>
-      <div><label>SyncClipboard 用户名</label><input type="text" id="c_scUsername" /></div>
-      <div><label>SyncClipboard 密码（留空不修改）</label><input type="password" id="c_scPassword" placeholder="已配置" /></div>
-      <div><label>WebDAV 主地址</label><input type="text" id="c_rimePrimaryUrl" placeholder="http://192.168.1.10:5034" /></div>
-      <div><label>WebDAV 备用地址</label><input type="text" id="c_rimeBackupUrl" /></div>
-      <div><label>WebDAV 用户名</label><input type="text" id="c_rimeUsername" /></div>
-      <div><label>WebDAV 密码（留空不修改）</label><input type="password" id="c_rimePassword" placeholder="已配置" /></div>
       <div><label>词库自动同步间隔（分钟）</label><input type="number" id="c_rimeSyncIntervalMin" min="5" max="1440" /></div>
       <div><label>文件接收目录</label><input type="text" id="c_downloadsDir" /></div>
       <div style="display:flex;align-items:center;gap:8px;padding-top:6px"><input type="checkbox" id="c_scEnabled" /><label for="c_scEnabled" style="margin:0;color:var(--text)">启用剪贴板自动同步</label></div>
       <div style="display:flex;align-items:center;gap:8px;padding-top:6px"><input type="checkbox" id="c_rimeEnabled" /><label for="c_rimeEnabled" style="margin:0;color:var(--text)">启用 Rime 词库定时同步</label></div>
     </div>
-    <div style="margin-top:14px;display:flex;justify-content:flex-end">
+    <details id="advEndpoints" style="margin-top:12px">
+      <summary style="cursor:pointer;font-size:12px;color:var(--muted)">高级：分别指定剪贴板与 WebDAV 服务器（默认共用上方统一配置）</summary>
+      <div style="display:flex;align-items:center;gap:8px;margin:10px 0 8px">
+        <input type="checkbox" id="c_useSeparateEndpoints" />
+        <label for="c_useSeparateEndpoints" style="margin:0;color:var(--text)">启用独立服务器覆盖</label>
+      </div>
+      <div class="grid">
+        <div><label>SyncClipboard 主地址</label><input type="text" id="c_scPrimaryUrl" placeholder="http://192.168.1.10:5033" /></div>
+        <div><label>SyncClipboard 备用地址</label><input type="text" id="c_scBackupUrl" /></div>
+        <div><label>SyncClipboard 用户名</label><input type="text" id="c_scUsername" /></div>
+        <div><label>SyncClipboard 密码（留空不修改）</label><input type="password" id="c_scPassword" placeholder="已配置" /></div>
+        <div><label>WebDAV 主地址</label><input type="text" id="c_rimePrimaryUrl" placeholder="http://192.168.1.10:5034" /></div>
+        <div><label>WebDAV 备用地址</label><input type="text" id="c_rimeBackupUrl" /></div>
+        <div><label>WebDAV 用户名</label><input type="text" id="c_rimeUsername" /></div>
+        <div><label>WebDAV 密码（留空不修改）</label><input type="password" id="c_rimePassword" placeholder="已配置" /></div>
+      </div>
+    </details>
+    <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:8px">
+      <button class="btn ghost" onclick="apiPost('/api/server/test')">测试服务器</button>
       <button class="btn" onclick="saveConfig()">保存配置</button>
     </div>
   </div>
@@ -287,6 +302,11 @@ async function refreshStatus(){
   const wdPill = document.getElementById('wdPill');
   wdPill.textContent = s.webdavHealthy ? 'WebDAV：已连通' : 'WebDAV：待连接';
   wdPill.className = 'pill' + (s.webdavHealthy ? ' ok' : '');
+  const ssePill = document.getElementById('ssePill');
+  if(ssePill){
+    ssePill.textContent = s.sseConnected ? '实时推送：已连接' : '实时推送：轮询';
+    ssePill.className = 'pill' + (s.sseConnected ? ' ok' : '');
+  }
   document.getElementById('pauseBtn').textContent = s.paused ? '恢复同步' : '暂停同步';
   document.getElementById('scStatusText').textContent = s.scStatus;
   document.getElementById('rimeStatusText').textContent = s.rimeStatus;
@@ -360,14 +380,21 @@ async function refreshStatus(){
 async function loadConfig(){
   const r = await fetch('/api/config'); if(!r.ok) return;
   const c = await r.json();
-  for(const k of ['displayName','deviceId','scPrimaryUrl','scBackupUrl','scUsername','rimePrimaryUrl','rimeBackupUrl','rimeUsername','rimeSyncIntervalMin','downloadsDir']){
+  for(const k of ['serverPrimaryUrl','serverBackupUrl','serverUsername','displayName','deviceId','scPrimaryUrl','scBackupUrl','scUsername','rimePrimaryUrl','rimeBackupUrl','rimeUsername','rimeSyncIntervalMin','downloadsDir']){
     const el = document.getElementById('c_' + k); if(el) el.value = c[k] ?? '';
   }
+  document.getElementById('c_useSeparateEndpoints').checked = !!c.useSeparateEndpoints;
+  if(c.useSeparateEndpoints){ document.getElementById('advEndpoints').open = true; }
   document.getElementById('c_scEnabled').checked = !!c.scEnabled;
   document.getElementById('c_rimeEnabled').checked = !!c.rimeEnabled;
 }
 async function saveConfig(){
   const body = {
+    serverPrimaryUrl: document.getElementById('c_serverPrimaryUrl').value,
+    serverBackupUrl: document.getElementById('c_serverBackupUrl').value,
+    serverUsername: document.getElementById('c_serverUsername').value,
+    serverPassword: document.getElementById('c_serverPassword').value,
+    useSeparateEndpoints: document.getElementById('c_useSeparateEndpoints').checked,
     scEnabled: document.getElementById('c_scEnabled').checked,
     rimeEnabled: document.getElementById('c_rimeEnabled').checked,
     displayName: document.getElementById('c_displayName').value,
@@ -385,7 +412,7 @@ async function saveConfig(){
   };
   const r = await fetch('/api/config', { method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
   const d = await r.json();
-  if(r.ok){ toast('配置已保存'); document.getElementById('c_scPassword').value=''; document.getElementById('c_rimePassword').value=''; refreshStatus(); }
+  if(r.ok){ toast('配置已保存'); document.getElementById('c_serverPassword').value=''; document.getElementById('c_scPassword').value=''; document.getElementById('c_rimePassword').value=''; refreshStatus(); }
   else toast(d.error || '保存失败');
 }
 async function uploadFiles(files){

@@ -847,4 +847,84 @@ class EchoSyncProtocolTest {
         assertEquals(null, supersededRes)
         assertEquals(1, supersededAttempts)
     }
+
+    @Test
+    fun unifiedEndpointsMigrationAuthAndSseParsing() {
+        // 1. 同一地址自动合并到统一配置
+        val merged = EchoSyncEndpoints.computeLegacyMigration(
+            EchoSyncEndpoints.LegacyMigrationInput(
+                serverPrimary = "",
+                serverBackup = "",
+                serverUser = "",
+                serverPass = "",
+                useSeparate = false,
+                scPrimary = "http://192.168.1.10:5034/",
+                scBackup = "http://192.168.1.11:5034",
+                scUser = "alice",
+                scPass = "pw",
+                rimePrimary = "http://192.168.1.10:5034",
+                rimeBackup = "",
+                rimeUser = "alice",
+                rimePass = "pw"
+            )
+        )
+        assertTrue(merged.changed)
+        assertFalse(merged.useSeparate)
+        assertEquals("http://192.168.1.10:5034", merged.serverPrimary)
+        assertEquals("http://192.168.1.11:5034", merged.serverBackup)
+
+        // 2. 不同地址自动开启独立覆盖模式
+        val split = EchoSyncEndpoints.computeLegacyMigration(
+            EchoSyncEndpoints.LegacyMigrationInput(
+                serverPrimary = "",
+                serverBackup = "",
+                serverUser = "",
+                serverPass = "",
+                useSeparate = false,
+                scPrimary = "http://192.168.1.10:5033",
+                scBackup = "",
+                scUser = "u1",
+                scPass = "p1",
+                rimePrimary = "http://192.168.1.10:5034",
+                rimeBackup = "",
+                rimeUser = "u2",
+                rimePass = "p2"
+            )
+        )
+        assertTrue(split.changed)
+        assertTrue(split.useSeparate)
+
+        // 2b. 同地址同用户名但不同密码/令牌，必须开启独立覆盖防止 401
+        val splitPass = EchoSyncEndpoints.computeLegacyMigration(
+            EchoSyncEndpoints.LegacyMigrationInput(
+                serverPrimary = "",
+                serverBackup = "",
+                serverUser = "",
+                serverPass = "",
+                useSeparate = false,
+                scPrimary = "http://192.168.1.10:5034",
+                scBackup = "",
+                scUser = "",
+                scPass = "token-a",
+                rimePrimary = "http://192.168.1.10:5034",
+                rimeBackup = "",
+                rimeUser = "",
+                rimePass = "token-b"
+            )
+        )
+        assertTrue(splitPass.changed)
+        assertTrue(splitPass.useSeparate)
+
+        // 3. Basic 与 Bearer 认证头
+        val basicCfg = EndpointConfig("http://192.168.1.10:5034", username = "alice", password = "pw")
+        assertTrue(basicCfg.authorizationHeader()?.startsWith("Basic ") == true)
+        val bearerCfg = EndpointConfig("http://192.168.1.10:5034", username = "", password = "my-token-123")
+        assertEquals("Bearer my-token-123", bearerCfg.authorizationHeader())
+
+        // 4. SSE clipboard etag 解析
+        val etag = SyncClipboardCoordinator.parseSseClipboardEtag(
+            """{"kind":"clipboard","etag":"\"abc123\"","hash":"XYZ","type":"Text","ts":1}"""
+        )
+        assertEquals("\"abc123\"", etag)
+    }
 }

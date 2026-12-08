@@ -260,6 +260,7 @@ object RimeWebDavSyncEngine {
         return entry.isDirectory &&
             entry.name != selfId &&
             !entry.name.equals(EchoFileTransferEngine.WEBDAV_TRANSFER_DIR, ignoreCase = true) &&
+            !entry.name.equals("clipboard", ignoreCase = true) &&
             RimeBootstrap.isValidInstallationId(entry.name)
     }
 
@@ -388,12 +389,7 @@ object RimeWebDavSyncEngine {
             !name.contains('\u0000')
     }
 
-    private fun currentConfig(): EndpointConfig = EndpointConfig(
-        primaryUrl = echoPrefs.rimePrimaryUrl.getValue(),
-        backupUrl = echoPrefs.rimeBackupUrl.getValue(),
-        username = echoPrefs.rimeUsername.getValue(),
-        password = echoPrefs.rimePassword.getValue()
-    )
+    private fun currentConfig(): EndpointConfig = EchoSyncEndpoints.resolveWebDavConfig(echoPrefs)
 
     private fun recordStatus(message: String) {
         val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())

@@ -29,10 +29,18 @@ data class EndpointConfig(
 
     fun isConfigured(): Boolean = normalizedPrimary.isNotEmpty()
 
-    fun basicAuthHeader(): String? {
-        if (username.isEmpty() && password.isEmpty()) return null
-        return Credentials.basic(username, password, Charsets.UTF_8)
+    fun authorizationHeader(): String? {
+        if (username.isNotBlank()) {
+            return Credentials.basic(username, password, Charsets.UTF_8)
+        }
+        val trimmedToken = password.trim()
+        if (trimmedToken.isNotEmpty()) {
+            return "Bearer $trimmedToken"
+        }
+        return null
     }
+
+    fun basicAuthHeader(): String? = authorizationHeader()
 }
 
 object EchoHttpClients {
@@ -50,6 +58,14 @@ object EchoHttpClients {
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
+
+    val sse: OkHttpClient by lazy {
+        shared.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .build()
     }
 }

@@ -1103,17 +1103,9 @@ object EchoFileTransferEngine {
         return isoUtc ?: 0L
     }
 
-    private fun currentSyncClipboardConfig(): EndpointConfig = EndpointConfig(
-        primaryUrl = echoPrefs.scPrimaryUrl.getValue(),
-        backupUrl = echoPrefs.scBackupUrl.getValue(),
-        username = echoPrefs.scUsername.getValue(),
-        password = echoPrefs.scPassword.getValue()
-    )
+    private fun currentSyncClipboardConfig(): EndpointConfig =
+        EchoSyncEndpoints.resolveClipboardConfig(echoPrefs)
 
-    private fun currentWebDavConfig(): EndpointConfig = EndpointConfig(
-        primaryUrl = echoPrefs.rimePrimaryUrl.getValue(),
-        backupUrl = echoPrefs.rimeBackupUrl.getValue(),
-        username = echoPrefs.rimeUsername.getValue(),
-        password = echoPrefs.rimePassword.getValue()
-    )
+    private fun currentWebDavConfig(): EndpointConfig =
+        EchoSyncEndpoints.resolveWebDavConfig(echoPrefs)
 }

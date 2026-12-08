@@ -325,6 +325,16 @@
     <string name="echo_sync">Cloud Sync (EchoIME)</string>
     <string name="echo_sync_security_notice_title">Network Security Note</string>
     <string name="echo_sync_security_notice_summary">HTTP is allowed for self-hosted LAN or private mesh networks; always use HTTPS over the public internet.</string>
+    <string name="echo_sync_server_category">Sync Server (Unified)</string>
+    <string name="echo_sync_server_primary_url">Primary Server URL</string>
+    <string name="echo_sync_server_backup_url">Backup Server URL (Optional)</string>
+    <string name="echo_sync_server_username">Username (Leave blank for token auth)</string>
+    <string name="echo_sync_server_password">Password or Access Token</string>
+    <string name="echo_sync_server_test">Test Server Connection</string>
+    <string name="echo_sync_server_status">Server Status</string>
+    <string name="echo_sync_advanced_category">Advanced: Separate Server Override</string>
+    <string name="echo_sync_use_separate">Use separate servers for Clipboard and WebDAV</string>
+    <string name="echo_sync_use_separate_summary">Keep off for the unified EchoIME sync server; turn on only if using two different third-party services</string>
     <string name="echo_sc_category">SyncClipboard</string>
     <string name="echo_sc_enabled">Enable SyncClipboard</string>
     <string name="echo_sc_enabled_summary">Automatically sync clipboard items while EchoIME is active</string>

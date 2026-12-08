@@ -108,12 +108,7 @@ fn main() {
     let cfg = AppConfig::load_or_default(&config_path);
 
     if sync_rime_once {
-        let ep = failover::EndpointConfig::new(
-            &cfg.rime_primary_url,
-            &cfg.rime_backup_url,
-            &cfg.rime_username,
-            &cfg.rime_password,
-        );
+        let ep = cfg.effective_webdav_endpoint();
         match sync_rime_webdav(
             &ep,
             &cfg.device_id,
@@ -167,6 +162,12 @@ fn main() {
     {
         let st = state.clone();
         thread::spawn(move || webdav_and_rime_loop(st));
+    }
+
+    // 3b. Unified SSE real-time push listener (clipboard & transfer)
+    {
+        let st = state.clone();
+        thread::spawn(move || sse_event_loop(st));
     }
 
     // 4. Tray & clipboard action handler thread
@@ -387,7 +388,12 @@ fn poll_sc_once(state: &Arc<AppState>, force: bool) -> bool {
 fn sc_poll_loop(state: Arc<AppState>) {
     let mut backoff_sec = 0u64;
     while !state.shutdown.load(Ordering::Relaxed) {
-        let base_sec = state.config.read().unwrap().sc_poll_interval_sec.max(2);
+        let configured_sec = state.config.read().unwrap().sc_poll_interval_sec.max(2);
+        let base_sec = if state.sse_connected.load(Ordering::Relaxed) {
+            configured_sec.max(30)
+        } else {
+            configured_sec
+        };
         if !state.paused.load(Ordering::Relaxed) {
             if poll_sc_once(&state, false) {
                 backoff_sec = 0;
@@ -402,6 +408,129 @@ fn sc_poll_loop(state: Arc<AppState>) {
             }
             thread::sleep(Duration::from_secs(1));
         }
+    }
+}
+
+fn sse_event_loop(state: Arc<AppState>) {
+    use std::io::{BufRead, BufReader};
+    let mut unsupported_key: Option<(String, Option<String>, String, String)> = None;
+    let mut backoff_sec = 2u64;
+
+    while !state.shutdown.load(Ordering::Relaxed) {
+        if state.paused.load(Ordering::Relaxed) {
+            state.sse_connected.store(false, Ordering::Relaxed);
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+        let ep = state.sc_endpoint();
+        if !ep.is_configured() {
+            state.sse_connected.store(false, Ordering::Relaxed);
+            thread::sleep(Duration::from_secs(3));
+            continue;
+        }
+        let cur_key = (
+            ep.primary_url.clone(),
+            ep.backup_url.clone(),
+            ep.username.clone(),
+            ep.password.clone(),
+        );
+        if unsupported_key.as_ref() == Some(&cur_key) {
+            thread::sleep(Duration::from_secs(5));
+            continue;
+        }
+
+        let mut candidates = vec![ep.primary_url.clone()];
+        if let Some(ref b) = ep.backup_url {
+            candidates.push(b.clone());
+        }
+        let Ok(client) = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(6))
+            .tcp_keepalive(Some(Duration::from_secs(20)))
+            .timeout(Duration::from_secs(300))
+            .build()
+        else {
+            thread::sleep(Duration::from_secs(5));
+            continue;
+        };
+
+        let mut got_unsupported = false;
+        for base in candidates {
+            if state.shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+            let url = format!("{}/api/v1/events", base.trim_end_matches('/'));
+            let mut rb = client.get(&url).header("Accept", "text/event-stream");
+            if let Some(auth) = ep.basic_auth_header() {
+                rb = rb.header("Authorization", auth);
+            }
+            match rb.send() {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if status == 200 {
+                        state.sse_connected.store(true, Ordering::Relaxed);
+                        state.sc_healthy.store(true, Ordering::Relaxed);
+                        backoff_sec = 2;
+                        let reader = BufReader::new(resp);
+                        let mut current_event = String::new();
+                        for line in reader.lines() {
+                            if state.shutdown.load(Ordering::Relaxed) {
+                                state.sse_connected.store(false, Ordering::Relaxed);
+                                return;
+                            }
+                            let Ok(line) = line else { break };
+                            if let Some(ev) = line.strip_prefix("event:") {
+                                current_event = ev.trim().to_string();
+                            } else if let Some(data) = line.strip_prefix("data:") {
+                                let data = data.trim();
+                                if current_event == "clipboard" && !state.paused.load(Ordering::Relaxed) {
+                                    let _ = poll_sc_once(&state, false);
+                                } else if current_event == "transfer" && !state.paused.load(Ordering::Relaxed) {
+                                    let self_id = state.config.read().unwrap().device_id.clone();
+                                    let dav_ep = state.webdav_endpoint();
+                                    if dav_ep.is_configured() {
+                                        if let Ok(list) = TransferEngine::list_incoming(&dav_ep, &self_id) {
+                                            let mut seen = state.notified_inbox_paths.lock().unwrap();
+                                            for item in &list {
+                                                if item.bucket == "inbox" && !seen.contains(&item.remote_path) {
+                                                    seen.insert(item.remote_path.clone());
+                                                    platform::show_balloon(
+                                                        "EchoIME 收到新文件",
+                                                        &format!("{}（点击托盘打开接收）", item.name),
+                                                    );
+                                                    state.log(format!("收到发给本机的新文件：{}", item.name));
+                                                }
+                                            }
+                                            *state.incoming.write().unwrap() = list;
+                                        }
+                                    }
+                                    let _ = data;
+                                }
+                            } else if line.is_empty() {
+                                current_event.clear();
+                            }
+                        }
+                        state.sse_connected.store(false, Ordering::Relaxed);
+                        break;
+                    } else if matches!(status, 401 | 403 | 404 | 405) {
+                        got_unsupported = true;
+                        break;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        state.sse_connected.store(false, Ordering::Relaxed);
+        if got_unsupported {
+            unsupported_key = Some(cur_key);
+            continue;
+        }
+        for _ in 0..backoff_sec {
+            if state.shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        backoff_sec = (backoff_sec * 2).min(30);
     }
 }
 

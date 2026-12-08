@@ -13,6 +13,7 @@ import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.navigation.fragment.findNavController
 import androidx.preference.EditTextPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceCategory
@@ -24,9 +25,13 @@ import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.echoime.ai.EchoAsrClient
 import org.fcitx.fcitx5.android.echoime.ai.EchoLlmClient
+import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelCatalog
+import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelManager
 import org.fcitx.fcitx5.android.echoime.ai.EchoPredictionHistoryStore
+import org.fcitx.fcitx5.android.echoime.voice.EchoOfflineAsrClient
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
 import org.fcitx.fcitx5.android.ui.main.modified.MySwitchPreference
+import org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute
 import org.fcitx.fcitx5.android.utils.addPreference
 import org.fcitx.fcitx5.android.utils.toast
 
@@ -42,6 +47,9 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
     private val keyboardPrefs get() = AppPrefs.getInstance().keyboard
 
     private var micPermPref: Preference? = null
+    private var asrModePref: Preference? = null
+    private var offlineAsrModelPref: Preference? = null
+    private var offlineModelsEntryPref: Preference? = null
     private var asrStatusPref: Preference? = null
     private var llmStatusPref: Preference? = null
     private var predHistoryClearPref: Preference? = null
@@ -73,6 +81,36 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     setTitle(R.string.echo_voice_mic_permission)
                     setOnPreferenceClickListener {
                         requestMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        true
+                    }
+                }.also { addPreference(it) }
+
+                asrModePref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    setTitle(R.string.echo_voice_asr_mode_title)
+                    setOnPreferenceClickListener {
+                        showAsrModePicker()
+                        true
+                    }
+                }.also { addPreference(it) }
+
+                offlineAsrModelPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    setTitle(R.string.echo_voice_offline_model_title)
+                    setOnPreferenceClickListener {
+                        showOfflineAsrModelPicker()
+                        true
+                    }
+                }.also { addPreference(it) }
+
+                offlineModelsEntryPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    setTitle(R.string.echo_offline_models)
+                    setOnPreferenceClickListener {
+                        findNavController().navigate(SettingsRoute.EchoOfflineModels)
                         true
                     }
                 }.also { addPreference(it) }
@@ -267,6 +305,11 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
         micPermPref?.setSummary(
             if (hasMic) R.string.echo_voice_mic_granted else R.string.echo_voice_mic_denied
         )
+        val isOfflineMode = voicePrefs.asrEngineMode.getValue() == "offline"
+        asrModePref?.setSummary(
+            if (isOfflineMode) R.string.echo_voice_asr_mode_offline
+            else R.string.echo_voice_asr_mode_online
+        )
         asrStatusPref?.summary = voicePrefs.asrLastStatus.getValue()
             .ifBlank { getString(R.string.echo_sync_status_none) }
         llmStatusPref?.summary = voicePrefs.llmLastStatus.getValue()
@@ -274,8 +317,13 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
         val ctx = context ?: return
         if (view == null) return
         viewLifecycleOwner.lifecycleScope.launch {
-            val (phrases, transitions) = withContext(Dispatchers.IO) {
-                EchoPredictionHistoryStore.getInstance(ctx).stats()
+            val (phrases, transitions, installedAsr, installedGrammar, totalBytes, activeAsr) = withContext(Dispatchers.IO) {
+                val (p, t) = EchoPredictionHistoryStore.getInstance(ctx).stats()
+                val asrList = EchoOfflineModelManager.installedAsrModels(ctx)
+                val gramList = EchoOfflineModelManager.installedGrammarModels(ctx)
+                val total = EchoOfflineModelManager.totalInstalledBytes(ctx)
+                val active = EchoOfflineModelManager.resolveActiveAsrModel(ctx)?.first
+                RefreshStats(p, t, asrList.size, gramList.size, total, active)
             }
             if (isAdded) {
                 predHistoryClearPref?.summary = getString(
@@ -283,9 +331,99 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     phrases,
                     transitions
                 )
+                offlineAsrModelPref?.summary = activeAsr?.displayName
+                    ?: getString(R.string.echo_voice_offline_model_none)
+                offlineModelsEntryPref?.summary = getString(
+                    R.string.echo_offline_models_entry_summary,
+                    installedAsr,
+                    installedGrammar,
+                    EchoOfflineModelsFragment.formatMb(totalBytes)
+                )
             }
         }
     }
+
+    private fun showAsrModePicker() {
+        val ctx = context ?: return
+        val appCtx = ctx.applicationContext
+        val labels = arrayOf(
+            getString(R.string.echo_voice_asr_mode_online),
+            getString(R.string.echo_voice_asr_mode_offline)
+        )
+        val currentIdx = if (voicePrefs.asrEngineMode.getValue() == "offline") 1 else 0
+        AlertDialog.Builder(ctx)
+            .setTitle(R.string.echo_voice_asr_mode_title)
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                dialog.dismiss()
+                if (which == 1) {
+                    viewLifecycleOwner.lifecycleScope.launch {
+                        val installed = withContext(Dispatchers.IO) {
+                            EchoOfflineModelManager.installedAsrModels(appCtx)
+                        }
+                        if (!isAdded) return@launch
+                        if (installed.isEmpty()) {
+                            appCtx.toast(R.string.echo_voice_need_offline_model)
+                            findNavController().navigate(SettingsRoute.EchoOfflineModels)
+                            return@launch
+                        }
+                        if (voicePrefs.offlineAsrModelId.getValue().isBlank()) {
+                            voicePrefs.offlineAsrModelId.setValue(installed.first().id)
+                        }
+                        voicePrefs.asrEngineMode.setValue("offline")
+                        refreshStatuses()
+                    }
+                } else {
+                    voicePrefs.asrEngineMode.setValue("online")
+                    refreshStatuses()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun showOfflineAsrModelPicker() {
+        val ctx = context ?: return
+        val appCtx = ctx.applicationContext
+        viewLifecycleOwner.lifecycleScope.launch {
+            val installed = withContext(Dispatchers.IO) {
+                EchoOfflineModelManager.installedAsrModels(appCtx)
+            }
+            if (!isAdded) return@launch
+            if (installed.isEmpty()) {
+                findNavController().navigate(SettingsRoute.EchoOfflineModels)
+                return@launch
+            }
+            val names = installed.map { it.displayName }.toTypedArray()
+            val activeId = voicePrefs.offlineAsrModelId.getValue()
+            val checked = installed.indexOfFirst { it.id == activeId }.coerceAtLeast(0)
+            AlertDialog.Builder(ctx)
+                .setTitle(R.string.echo_voice_offline_model_title)
+                .setSingleChoiceItems(names, checked) { dialog, which ->
+                    dialog.dismiss()
+                    val chosen = installed[which]
+                    if (chosen.id != activeId) {
+                        voicePrefs.offlineAsrModelId.setValue(chosen.id)
+                        EchoOfflineAsrClient.unloadModel(appCtx)
+                    }
+                    voicePrefs.asrEngineMode.setValue("offline")
+                    refreshStatuses()
+                }
+                .setNeutralButton(R.string.echo_offline_models) { _, _ ->
+                    findNavController().navigate(SettingsRoute.EchoOfflineModels)
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+    }
+
+    private data class RefreshStats(
+        val phrases: Int,
+        val transitions: Int,
+        val installedAsr: Int,
+        val installedGrammar: Int,
+        val totalBytes: Long,
+        val activeAsr: org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelSpec?
+    )
 
     private fun runAsyncTest(
         statusPref: Preference?,

@@ -156,16 +156,18 @@ EchoIME 区分「10 MB 以内自动剪贴板同步」与「超 10 MB / 多文件
 - **LLM Profile 列表**：支持配置多个 OpenAI 兼容档案（Base URL 指向 `/v1/chat/completions`、API Key、Model 名称、Temperature 与超时），供文本润色、语音后处理和边写边译复用。
 - **提示词模板**：内置「语音口语顺句加标点」「错别字纠错」「中英互译」默认模板，同时允许用户新增、编辑与切换自定义 Prompt。
 
-## 5. M3：端侧离线语音与 `:voice` 进程隔离
+## 5. M3：离线模型管理、`:voice` 独立推理进程与 Rime 语法模型
 
-实测多语种端侧语音模型（如 `sherpa-onnx` 的 SenseVoice INT8，模型文件约 239 MB）在 Android 运行时常驻内存可达 570 MB 至 730 MB（含）。若直接在输入法主进程加载，极易触发系统低内存查杀（LMK）导致键盘闪退或卡顿。
+为避免主 APK 体积膨胀与大内存模型拖垮输入法主进程，EchoIME 通过统一「离线模型管理页」（`EchoOfflineModelsFragment`）与独立 `:voice` 子进程落地端侧模型能力：
 
-EchoIME 采用独立子进程与按需加载机制隔离风险：
-
-1. **按需下载**：主 APK 不包含离线模型权重。用户可在设置页按需下载流式双语 `Zipformer INT8`（体积更小、支持逐字流式上屏）或 `SenseVoice INT8`（多语种与标点识别精度更高），下载后做 SHA-256 校验并存放于 `<extData>/models/asr/`。
-2. **`:voice` 子进程宿主**：在 `AndroidManifest.xml` 中注册专用 `VoiceRecognitionService` 并声明 `android:process=":voice"`，通过 AIDL/Messenger 与主键盘进程通信，按固定 PCM 帧传输音频流并回传增量转写结果。
-3. **空闲自动回收**：录音结束且超过空闲阈值（默认 30 秒）无新请求时，主进程解绑服务且 `:voice` 子进程主动退出并释放全部模型内存；下一次触发离线语音时按需拉起。
-4. **自动回退**：用户启用了在线/局域网主 ASR 且本机已下载离线模型时，若主 ASR 建连超时或无网络，语音调度器自动降级到 `:voice` 本地模型继续完成转写。
+1. **构建期按需拉取运行时**：主仓不提交大体积 `.aar`；构建前通过 `scripts/fetch-sherpa-onnx.sh` 拉取官方 `sherpa-onnx-static-link-onnxruntime-2.0.3.aar` 至 `app/libs/`（已由 `.gitignore` 忽略）。
+2. **统一离线模型管理（应用私有目录，卸载自动清除）**：
+   - `EchoOfflineModelCatalog` 收录 4 个精选端侧语音模型（`X-ASR 160ms 中英流式+标点`、`SenseVoice FunASR-Nano`、`Moonshine Base 中文量化版`、`Zipformer-zh-14M`）与 2 个 Rime 万象拼音语法模型（`wanxiang-lts-zh-hans.gram`、`wanxiang-lts-zh-hant.gram`），并支持自定义下载镜像前缀。
+   - `EchoOfflineModelManager` 负责流式下载、防 tar-slip 路径穿越解压（`commons-compress`）、FP32 冗余权重清理、启用切换与删除；所有模型存于应用私有目录（`filesDir/echoime/models/asr/` 与 `<extData>/data/rime/`）并在 `full_backup_content.xml` / `data_extraction_rules.xml` 中排除云备份，卸载 App 时系统同步彻底清理。
+3. **`:voice` 子进程宿主与在线/离线切换**：
+   - `EchoOfflineAsrService` 声明于 `android:process=":voice"`，通过 `Messenger` 与临时 PCM 文件（规避 1 MB Binder 上限）接收主进程 `EchoOfflineAsrClient` 请求，由 `EchoOfflineAsrEngine` 串行调用 `sherpa-onnx` 原生推理，闲置 90 秒自动卸载模型释放内存。
+   - 用户可在「语音与 AI」设置页随时切换「在线语音接口（ASR API）」或「离线端侧模型」，并在已安装的端侧模型间切换。
+4. **Rime 万象语法模型（Octagram）**：复用随包内置的 `librime-octagram` 能力，`RimeGrammarManager` 以带起止标记的受控补丁块写入 `rime_ice.custom.yaml` 并调用 `RimeSyncController.triggerDeploy()` 自动重新部署，删除时同步清除配置并恢复默认。
 
 ## 6. 桌面端架构（Windows：C++ 小狼毫 + Rust 伴侣）
 

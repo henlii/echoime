@@ -410,6 +410,10 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
     inner class EchoVoice : ManagedPreferenceInternal(sharedPreferences) {
         val useBuiltInVoice = bool("echo_voice_builtin_enabled", true)
         val livePreviewEnabled = bool("echo_voice_live_preview", false)
+        val asrEngineMode = string("echo_asr_engine_mode", "online")
+        val offlineAsrModelId = string("echo_offline_asr_model_id", "")
+        val offlineRimeGrammarId = string("echo_offline_rime_grammar_id", "")
+        val modelMirrorPrefix = string("echo_model_mirror_prefix", "")
 
         val asrPrimaryUrl = string("echo_asr_primary_url", "")
         val asrBackupUrl = string("echo_asr_backup_url", "")

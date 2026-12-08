@@ -386,4 +386,27 @@ object EchoHelpCatalog {
             )
         )
     )
+
+    val OFFLINE_MODELS = EchoHelpSection(
+        title = "离线模型管理",
+        subtitle = "按需下载端侧语音与拼音语法模型，卸载 App 时同步彻底清理",
+        illustrationRes = R.drawable.illus_echo_voice_ai,
+        items = listOf(
+            EchoHelpItem(
+                title = "端侧语音识别（ASR）",
+                badge = "独立进程",
+                detail = "基于 sherpa-onnx 在独立 :voice 子进程离线运行，闲置 90 秒自动卸载释放内存；安装后可在「语音与 AI」中随时切换在线接口或离线模型。"
+            ),
+            EchoHelpItem(
+                title = "万象拼音语法模型",
+                badge = "零额外引擎",
+                detail = "复用内置 Rime Octagram 引擎，安装后自动写入雾凇拼音配置并重新部署，大幅提升长句整句选词准确度。"
+            ),
+            EchoHelpItem(
+                title = "私有存储与卸载同步删除",
+                badge = "不留残留",
+                detail = "所有模型保存在应用私有目录且排除在系统云备份之外；点删除立即释放空间，卸载 EchoIME 时系统自动清空全部模型。"
+            )
+        )
+    )
 }

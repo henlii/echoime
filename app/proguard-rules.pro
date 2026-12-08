@@ -32,6 +32,9 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
+# Keep sherpa-onnx Kotlin JNI bridge classes & fields
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+
 # remove kotlin null checks
 -processkotlinnullchecks remove
 

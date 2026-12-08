@@ -116,6 +116,8 @@ dependencies {
     implementation(libs.androidx.viewpager2)
     implementation(libs.androidx.work.runtime)
     implementation(libs.okhttp)
+    implementation(libs.commons.compress)
+    implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.3.aar"))
     implementation(libs.material)
     implementation(libs.arrow.core)
     implementation(libs.arrow.functions)

@@ -21,13 +21,18 @@ import kotlin.math.sqrt
 class EchoAudioRecorder {
 
     sealed interface StopResult {
-        data class Ready(val wavBytes: ByteArray, val durationMs: Long) : StopResult
+        data class Ready(
+            val wavBytes: ByteArray,
+            val pcmBytes: ByteArray,
+            val durationMs: Long
+        ) : StopResult
         data object TooShort : StopResult
         data object Empty : StopResult
     }
 
     data class WavSnapshot(
         val wavBytes: ByteArray,
+        val pcmBytes: ByteArray,
         val pcmBytesCount: Int,
         val durationMs: Long
     )
@@ -123,7 +128,7 @@ class EchoAudioRecorder {
         }
         if (rawPcm.isEmpty()) return StopResult.Empty
         if (durationMs < minDurationMs) return StopResult.TooShort
-        return StopResult.Ready(encodeWav(rawPcm, SAMPLE_RATE), durationMs)
+        return StopResult.Ready(encodeWav(rawPcm, SAMPLE_RATE), rawPcm, durationMs)
     }
 
     fun cancel() {
@@ -156,6 +161,7 @@ class EchoAudioRecorder {
         val durationMs = (pcmCopy.size.toLong() * 1000L) / (SAMPLE_RATE * BYTES_PER_SAMPLE)
         return WavSnapshot(
             wavBytes = encodeWav(pcmCopy, SAMPLE_RATE),
+            pcmBytes = pcmCopy,
             pcmBytesCount = pcmCopy.size,
             durationMs = durationMs
         )

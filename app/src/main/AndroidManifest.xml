@@ -168,6 +168,11 @@
         </service>
 
         <service
+            android:name=".echoime.voice.EchoOfflineAsrService"
+            android:exported="false"
+            android:process=":voice" />
+
+        <service
             android:name=".FcitxRemoteService"
             android:exported="true"
             android:permission="${applicationId}.permission.IPC"

@@ -325,6 +325,125 @@ pub fn merged_model_providers(cfg: &AppConfig) -> Vec<ModelProviderConfig> {
     result
 }
 
+pub fn build_models_url(base_url: &str) -> Result<String, String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("接口地址须以 http:// 或 https:// 开头".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = if lower.ends_with("/chat/completions") {
+        &trimmed[..trimmed.len() - "/chat/completions".len()]
+    } else if lower.ends_with("/audio/transcriptions") {
+        &trimmed[..trimmed.len() - "/audio/transcriptions".len()]
+    } else if lower.ends_with("/models") {
+        &trimmed[..trimmed.len() - "/models".len()]
+    } else {
+        trimmed
+    };
+    Ok(format!("{}/models", stripped.trim_end_matches('/')))
+}
+
+pub fn parse_models_list_json(raw: &str) -> Result<Vec<String>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(raw.trim()).map_err(|e| format!("模型列表 JSON 解析失败：{e}"))?;
+    let arr = v
+        .get("data")
+        .and_then(|x| x.as_array())
+        .or_else(|| v.get("models").and_then(|x| x.as_array()))
+        .or_else(|| v.as_array())
+        .ok_or_else(|| "响应中未找到模型列表字段（data / models）".to_string())?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        let candidate = if let Some(s) = item.as_str() {
+            Some(s.trim().to_string())
+        } else if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
+            Some(id.trim().to_string())
+        } else if let Some(name) = item.get("name").and_then(|x| x.as_str()) {
+            let t = name.trim();
+            Some(t.strip_prefix("models/").unwrap_or(t).trim().to_string())
+        } else {
+            None
+        };
+        if let Some(id) = candidate {
+            if !id.is_empty() && seen.insert(id.clone()) {
+                out.push(id);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b)));
+    Ok(out)
+}
+
+pub fn fetch_provider_models(
+    base_url: &str,
+    backup_url: &str,
+    api_key: &str,
+    timeout_sec: u64,
+) -> Result<(Vec<String>, String, u128), String> {
+    let primary = base_url.trim();
+    if primary.is_empty() {
+        return Err("请先填写 API 接口地址".to_string());
+    }
+    let _ = build_models_url(primary)?;
+    let ep = EndpointConfig::new(primary, backup_url.trim(), "", api_key.trim());
+    let failover = EndpointFailover::new(ep.clone());
+    let t = timeout_sec.clamp(5, 60);
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(t.min(10)))
+        .timeout(Duration::from_secs(t))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
+    let started = Instant::now();
+    let attempt = failover
+        .execute(
+            |base| {
+                let url = build_models_url(base).map_err(SyncError::NonRetryable)?;
+                let mut rb = client.get(&url);
+                if !ep.password.trim().is_empty() {
+                    rb = rb.header("Authorization", format!("Bearer {}", ep.password.trim()));
+                }
+                rb.send()
+                    .map_err(|e| SyncError::Retryable(format!("连接失败：{e}")))
+            },
+            |resp, _endpoint, used_backup| {
+                let code = resp.status().as_u16();
+                let route = if used_backup { "备用地址" } else { "主地址" }.to_string();
+                let ms = started.elapsed().as_millis();
+                match code {
+                    200..=299 => {
+                        use std::io::Read;
+                        let mut buf = Vec::new();
+                        resp.take(8 * 1024 * 1024)
+                            .read_to_end(&mut buf)
+                            .map_err(|e| SyncError::Retryable(format!("读取模型列表失败：{e}")))?;
+                        let raw = String::from_utf8_lossy(&buf);
+                        let models =
+                            parse_models_list_json(&raw).map_err(SyncError::NonRetryable)?;
+                        if models.is_empty() {
+                            return Err(SyncError::NonRetryable(
+                                "接口已连通，但未返回任何模型".to_string(),
+                            ));
+                        }
+                        Ok((models, route, ms))
+                    }
+                    401 | 403 => Err(SyncError::NonRetryable(format!(
+                        "认证失败（HTTP {code}），请检查 API Key"
+                    ))),
+                    404 | 405 => Err(SyncError::NonRetryable(format!(
+                        "该服务商未开放 /models 列表接口（HTTP {code}），可手动输入模型名"
+                    ))),
+                    400..=499 => Err(SyncError::NonRetryable(format!(
+                        "获取模型列表失败（HTTP {code}）"
+                    ))),
+                    _ => Err(SyncError::Retryable(format!("服务端错误（HTTP {code}）"))),
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(attempt.value)
+}
+
 pub fn test_provider_endpoint(
     base_url: &str,
     backup_url: &str,
@@ -1405,5 +1524,39 @@ mod tests {
         assert_eq!(mask_api_key(""), "");
         assert_eq!(mask_api_key("123456"), "••••");
         assert_eq!(mask_api_key("sk-1234567890abcd"), "sk-••••abcd");
+    }
+
+    #[test]
+    fn build_models_url_and_parse_models_json() {
+        assert_eq!(
+            build_models_url("https://api.example.com/v1/").unwrap(),
+            "https://api.example.com/v1/models"
+        );
+        assert_eq!(
+            build_models_url("https://api.example.com/v1/chat/completions").unwrap(),
+            "https://api.example.com/v1/models"
+        );
+        assert_eq!(
+            build_models_url("https://api.example.com/v1/models").unwrap(),
+            "https://api.example.com/v1/models"
+        );
+        assert!(build_models_url("ftp://example.com/v1").is_err());
+
+        let parsed = parse_models_list_json(
+            r#"{"object":"list","data":[{"id":"gpt-4o-mini"},{"id":"deepseek-chat"},{"id":"gpt-4o-mini"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed, vec!["deepseek-chat", "gpt-4o-mini"]);
+
+        let gemini = parse_models_list_json(
+            r#"{"models":[{"name":"models/gemini-2.5-flash"},{"id":"gemini-2.0-flash"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(gemini, vec!["gemini-2.0-flash", "gemini-2.5-flash"]);
+
+        let arr = parse_models_list_json(r#"["qwen2.5:7b","llama3.2"]"#).unwrap();
+        assert_eq!(arr, vec!["llama3.2", "qwen2.5:7b"]);
+
+        assert!(parse_models_list_json("not-json").is_err());
     }
 }

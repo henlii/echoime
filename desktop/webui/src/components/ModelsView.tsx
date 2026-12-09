@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
-import { useEffect, useState } from "react";
-import { Check, Download, Plus, Trash2, Zap } from "lucide-react";
-import { AppSnapshot, DesktopConfig, ModelProvider, invoke } from "../bridge";
+import { useEffect, useRef, useState } from "react";
+import { Check, Download, Plus, RefreshCw, Trash2, Zap } from "lucide-react";
+import { AppSnapshot, DesktopConfig, ModelProvider, invoke, onHostEvent } from "../bridge";
 import {
   CollapsibleSection,
   PillButton,
@@ -13,6 +13,15 @@ import {
   TextInput,
   ToggleSwitch,
 } from "./SettingUi";
+
+const ASR_MODEL_RE =
+  /whisper|asr|transcribe|sensevoice|speech|audio|stt|paraformer|funasr|telespeech|voxtral/i;
+
+function isLikelyAsrModel(id: string): boolean {
+  return ASR_MODEL_RE.test(id);
+}
+
+const MAX_RENDERED_REMOTE_MODELS = 120;
 
 export function ModelsView({
   snap,
@@ -47,10 +56,43 @@ export function ModelsView({
   const [supportsAsr, setSupportsAsr] = useState(false);
   const [language, setLanguage] = useState("zh");
   const [timeoutSec, setTimeoutSec] = useState(20);
+  const [fetchedByKey, setFetchedByKey] = useState<Record<string, string[]>>({});
+  const [fetchingKey, setFetchingKey] = useState<string | null>(null);
+  const [llmSearch, setLlmSearch] = useState("");
+  const [asrSearch, setAsrSearch] = useState("");
+  const [asrOnlyAudio, setAsrOnlyAudio] = useState(true);
+  const fetchReqIdRef = useRef(0);
 
   const selected: ModelProvider | undefined = creatingNew
     ? undefined
     : providers.find((p) => p.id === selectedId) ?? providers[0];
+  const currentProviderKey = creatingNew ? "__new__" : selected?.id || "__none__";
+  const remoteModels = fetchedByKey[currentProviderKey] ?? [];
+  const isFetchingCurrent = fetchingKey === currentProviderKey;
+
+  useEffect(() => {
+    const off = onHostEvent((ev) => {
+      if (ev.type !== "provider_models") return;
+      const p = ev.payload as {
+        requestId?: string;
+        providerKey?: string;
+        ok?: boolean;
+        models?: string[];
+      };
+      const key = p?.providerKey || "";
+      setFetchingKey((cur) => (cur === key ? null : cur));
+      if (p?.ok && Array.isArray(p.models) && key) {
+        const list = p.models;
+        setFetchedByKey((prev) => ({ ...prev, [key]: list }));
+        if (key === currentProviderKey) {
+          setLlmSearch("");
+          setAsrSearch("");
+          setAsrOnlyAudio(list.some(isLikelyAsrModel));
+        }
+      }
+    });
+    return off;
+  }, [currentProviderKey]);
 
   useEffect(() => {
     if (creatingNew) return;
@@ -160,6 +202,41 @@ export function ModelsView({
       apiKey: apiKeyInput.trim(),
     });
   };
+
+  const handleFetchModels = async () => {
+    const trimmedUrl = baseUrl.trim();
+    if (!trimmedUrl) return;
+    const reqId = String(++fetchReqIdRef.current);
+    setFetchingKey(currentProviderKey);
+    try {
+      await invoke("fetch_provider_models", {
+        requestId: reqId,
+        providerKey: currentProviderKey,
+        providerId: creatingNew ? "" : selected?.id || "",
+        baseUrl: trimmedUrl,
+        backupUrl: backupUrl.trim(),
+        apiKey: apiKeyInput.trim(),
+        clearApiKey,
+        timeoutSec,
+      });
+    } catch {
+      setFetchingKey((cur) => (cur === currentProviderKey ? null : cur));
+    }
+  };
+
+  const llmFiltered = (() => {
+    const q = llmSearch.trim().toLowerCase();
+    if (!q) return remoteModels;
+    return remoteModels.filter((m) => m.toLowerCase().includes(q));
+  })();
+
+  const asrAudioCount = remoteModels.filter(isLikelyAsrModel).length;
+  const asrFiltered = (() => {
+    const base = asrOnlyAudio && asrAudioCount > 0 ? remoteModels.filter(isLikelyAsrModel) : remoteModels;
+    const q = asrSearch.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((m) => m.toLowerCase().includes(q));
+  })();
 
   const handleDeleteOrReset = async () => {
     if (creatingNew) {
@@ -370,6 +447,15 @@ export function ModelsView({
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="text-[13px] font-semibold whitespace-nowrap">大模型（LLM）</span>
                     <div className="shrink-0 flex items-center gap-2">
+                      <PillButton
+                        disabled={isFetchingCurrent || !baseUrl.trim()}
+                        onClick={handleFetchModels}
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${isFetchingCurrent ? "animate-spin" : ""}`}
+                        />
+                        {isFetchingCurrent ? "获取中…" : "获取模型"}
+                      </PillButton>
                       <PillButton onClick={() => handleTest("llm")}>
                         测试连通
                       </PillButton>
@@ -381,28 +467,84 @@ export function ModelsView({
                       </PillButton>
                     </div>
                   </div>
-                  {!creatingNew && selected && selected.llmModels.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {selected.llmModels.map((m) => (
+                  {remoteModels.length > 0 ? (
+                    <div className="space-y-2 rounded-lg p-2.5 bg-white/80 dark:bg-[#1A1D24] border border-[#E5E7EB] dark:border-[#303543]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF]">
+                          远端模型（共 {remoteModels.length} 个{llmSearch.trim() ? `，匹配 ${llmFiltered.length} 个` : ""}）
+                        </span>
                         <button
-                          key={m}
                           type="button"
-                          onClick={() => setLlmModelInput(m)}
-                          className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
-                            llmModelInput === m
-                              ? "bg-[#EFF6FF] dark:bg-[#1E293B] border-[#2563EB] text-[#2563EB] dark:text-[#60A5FA] font-medium"
-                              : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB] hover:border-[#93C5FD]"
-                          }`}
+                          onClick={() =>
+                            setFetchedByKey((prev) => {
+                              const next = { ...prev };
+                              delete next[currentProviderKey];
+                              return next;
+                            })
+                          }
+                          className="text-[11.5px] text-[#6B7280] hover:text-[#111827] dark:hover:text-[#F3F4F6] cursor-pointer"
                         >
-                          {m}
+                          收起列表
                         </button>
-                      ))}
+                      </div>
+                      <TextInput
+                        value={llmSearch}
+                        onChange={setLlmSearch}
+                        placeholder="搜索模型名，例如 qwen / deepseek / gpt…"
+                      />
+                      <div className="max-h-44 overflow-y-auto flex flex-wrap gap-1.5 pt-0.5">
+                        {llmFiltered.slice(0, MAX_RENDERED_REMOTE_MODELS).map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setLlmModelInput(m)}
+                            className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
+                              llmModelInput === m
+                                ? "bg-[#EFF6FF] dark:bg-[#1E293B] border-[#2563EB] text-[#2563EB] dark:text-[#60A5FA] font-medium"
+                                : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB] hover:border-[#93C5FD]"
+                            }`}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                        {llmFiltered.length === 0 && (
+                          <span className="text-[12px] text-[#9CA3AF] py-1">
+                            无匹配模型，可清空搜索词或直接手动输入
+                          </span>
+                        )}
+                      </div>
+                      {llmFiltered.length > MAX_RENDERED_REMOTE_MODELS && (
+                        <div className="text-[11px] text-[#9CA3AF]">
+                          仅展示前 {MAX_RENDERED_REMOTE_MODELS} 项，输入关键词可进一步筛选
+                        </div>
+                      )}
                     </div>
+                  ) : (
+                    !creatingNew &&
+                    selected &&
+                    selected.llmModels.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {selected.llmModels.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setLlmModelInput(m)}
+                            className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
+                              llmModelInput === m
+                                ? "bg-[#EFF6FF] dark:bg-[#1E293B] border-[#2563EB] text-[#2563EB] dark:text-[#60A5FA] font-medium"
+                                : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB] hover:border-[#93C5FD]"
+                            }`}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                      </div>
+                    )
                   )}
                   <TextInput
                     value={llmModelInput}
                     onChange={setLlmModelInput}
-                    placeholder="选择上方常用模型或手动输入模型名"
+                    placeholder="选择上方模型或手动输入模型名"
                   />
                 </div>
 
@@ -420,6 +562,15 @@ export function ModelsView({
                     </div>
                     {supportsAsr && (
                       <div className="shrink-0 flex items-center gap-2">
+                        <PillButton
+                          disabled={isFetchingCurrent || !baseUrl.trim()}
+                          onClick={handleFetchModels}
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${isFetchingCurrent ? "animate-spin" : ""}`}
+                          />
+                          {isFetchingCurrent ? "获取中…" : "获取模型"}
+                        </PillButton>
                         <PillButton onClick={() => handleTest("asr")}>
                           测试语音
                         </PillButton>
@@ -434,23 +585,72 @@ export function ModelsView({
                   </div>
                   {supportsAsr && (
                     <>
-                      {!creatingNew && selected && selected.asrModels.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {selected.asrModels.map((m) => (
-                            <button
-                              key={m}
-                              type="button"
-                              onClick={() => setAsrModelInput(m)}
-                              className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
-                                asrModelInput === m
-                                  ? "bg-[#ECFDF5] dark:bg-[#122D24] border-[#10B981] text-[#059669] dark:text-[#34D399] font-medium"
-                                  : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB]"
-                              }`}
-                            >
-                              {m}
-                            </button>
-                          ))}
+                      {remoteModels.length > 0 ? (
+                        <div className="space-y-2 rounded-lg p-2.5 bg-white/80 dark:bg-[#1A1D24] border border-[#E5E7EB] dark:border-[#303543]">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF]">
+                              远端模型（共 {remoteModels.length} 个，当前显示 {asrFiltered.length} 个）
+                            </span>
+                            {asrAudioCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setAsrOnlyAudio((v) => !v)}
+                                className="text-[11.5px] text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer"
+                              >
+                                {asrOnlyAudio
+                                  ? `显示全部（${remoteModels.length}）`
+                                  : `仅看语音（${asrAudioCount}）`}
+                              </button>
+                            )}
+                          </div>
+                          <TextInput
+                            value={asrSearch}
+                            onChange={setAsrSearch}
+                            placeholder="搜索语音模型名，例如 whisper / sensevoice…"
+                          />
+                          <div className="max-h-36 overflow-y-auto flex flex-wrap gap-1.5 pt-0.5">
+                            {asrFiltered.slice(0, MAX_RENDERED_REMOTE_MODELS).map((m) => (
+                              <button
+                                key={m}
+                                type="button"
+                                onClick={() => setAsrModelInput(m)}
+                                className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
+                                  asrModelInput === m
+                                    ? "bg-[#ECFDF5] dark:bg-[#122D24] border-[#10B981] text-[#059669] dark:text-[#34D399] font-medium"
+                                    : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB]"
+                                }`}
+                              >
+                                {m}
+                              </button>
+                            ))}
+                            {asrFiltered.length === 0 && (
+                              <span className="text-[12px] text-[#9CA3AF] py-1">
+                                无匹配模型，可切换「显示全部」或手动输入
+                              </span>
+                            )}
+                          </div>
                         </div>
+                      ) : (
+                        !creatingNew &&
+                        selected &&
+                        selected.asrModels.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {selected.asrModels.map((m) => (
+                              <button
+                                key={m}
+                                type="button"
+                                onClick={() => setAsrModelInput(m)}
+                                className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
+                                  asrModelInput === m
+                                    ? "bg-[#ECFDF5] dark:bg-[#122D24] border-[#10B981] text-[#059669] dark:text-[#34D399] font-medium"
+                                    : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB]"
+                                }`}
+                              >
+                                {m}
+                              </button>
+                            ))}
+                          </div>
+                        )
                       )}
                       <div className="grid grid-cols-[1fr_96px] gap-2">
                         <TextInput

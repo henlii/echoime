@@ -162,10 +162,17 @@ class EchoAsrClient(
             require(trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
                 "接口地址须以 http:// 或 https:// 开头"
             }
-            val root = trimmed.removeSuffix("/audio/transcriptions")
-                .removeSuffix("/chat/completions")
-                .trimEnd('/')
-            return "$root/models"
+            val lower = trimmed.lowercase()
+            val stripped = when {
+                lower.endsWith("/audio/transcriptions") ->
+                    trimmed.dropLast("/audio/transcriptions".length)
+                lower.endsWith("/chat/completions") ->
+                    trimmed.dropLast("/chat/completions".length)
+                lower.endsWith("/models") ->
+                    trimmed.dropLast("/models".length)
+                else -> trimmed
+            }.trimEnd('/')
+            return "$stripped/models"
         }
 
         internal fun parseTranscriptionText(raw: String): String {

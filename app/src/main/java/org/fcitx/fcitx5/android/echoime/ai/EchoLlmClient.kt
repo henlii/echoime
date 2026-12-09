@@ -8,6 +8,10 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -376,6 +380,54 @@ class EchoLlmClient(
         attempt.value
     }
 
+    fun fetchModels(): Result<List<String>> = runCatching {
+        val attempt = failover.execute(
+            requestBlock = { baseUrl ->
+                val url = EchoAsrClient.buildModelsUrl(baseUrl)
+                val req = Request.Builder()
+                    .url(url)
+                    .get()
+                    .applyBearerAuth(apiKey)
+                    .build()
+                httpClient.newCall(req).execute()
+            },
+            handleResponse = { response, _, _ ->
+                when (response.code) {
+                    in 200..299 -> {
+                        val raw = readBodyBoundedUtf8(response.body, MAX_MODELS_RESPONSE_BYTES)
+                        val models = parseModelsListJson(raw)
+                        if (models.isEmpty()) {
+                            throw NonRetryableSyncException("接口已连通，但未返回任何模型")
+                        }
+                        models
+                    }
+                    401, 403 -> throw NonRetryableSyncException("认证失败（HTTP ${response.code}），请检查 API Key")
+                    404, 405 -> throw NonRetryableSyncException("该服务商未开放 /models 列表接口（HTTP ${response.code}），可手动输入模型名")
+                    in 400..499 -> throw NonRetryableSyncException("获取模型列表失败（HTTP ${response.code}）")
+                    else -> throw IOException("服务异常（HTTP ${response.code}）")
+                }
+            }
+        )
+        attempt.value
+    }
+
+    private fun readBodyBoundedUtf8(body: okhttp3.ResponseBody?, maxBytes: Int): String {
+        if (body == null) return ""
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        body.byteStream().use { input ->
+            while (total < maxBytes) {
+                val toRead = minOf(buf.size, maxBytes - total)
+                val n = input.read(buf, 0, toRead)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                total += n
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     companion object {
         private val MEDIA_TYPE_JSON = "application/json; charset=utf-8".toMediaType()
         private val json = Json {
@@ -436,6 +488,51 @@ class EchoLlmClient(
             }.getOrNull() ?: return null
             val choice = parsed.choices.firstOrNull() ?: return null
             return choice.delta?.content ?: choice.message?.content
+        }
+
+        private const val MAX_MODELS_RESPONSE_BYTES = 8 * 1024 * 1024
+        private val ASR_MODEL_REGEX = Regex(
+            "whisper|asr|transcribe|sensevoice|speech|audio|stt|paraformer|funasr|telespeech|voxtral",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun isLikelyAsrModel(modelId: String): Boolean = ASR_MODEL_REGEX.containsMatchIn(modelId)
+
+        fun parseModelsListJson(raw: String): List<String> {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val root = runCatching { json.parseToJsonElement(trimmed) }.getOrNull()
+                ?: throw NonRetryableSyncException("模型列表 JSON 解析失败")
+            val array: JsonArray = when (root) {
+                is JsonArray -> root
+                is JsonObject -> {
+                    (root["data"] as? JsonArray)
+                        ?: (root["models"] as? JsonArray)
+                        ?: throw NonRetryableSyncException("响应中未找到模型列表字段（data / models）")
+                }
+                else -> throw NonRetryableSyncException("模型列表响应格式不支持")
+            }
+            val seen = LinkedHashSet<String>()
+            for (elem in array) {
+                val id = when (elem) {
+                    is JsonPrimitive -> elem.contentOrNull?.trim()
+                    is JsonObject -> {
+                        val directId = (elem["id"] as? JsonPrimitive)?.contentOrNull?.trim()
+                        if (!directId.isNullOrEmpty()) {
+                            directId
+                        } else {
+                            (elem["name"] as? JsonPrimitive)?.contentOrNull?.trim()
+                                ?.removePrefix("models/")
+                                ?.trim()
+                        }
+                    }
+                    else -> null
+                }
+                if (!id.isNullOrEmpty()) {
+                    seen.add(id)
+                }
+            }
+            return seen.sortedWith(compareBy<String> { it.lowercase() }.thenBy { it })
         }
 
         fun buildChatCompletionsUrl(baseUrl: String): String {

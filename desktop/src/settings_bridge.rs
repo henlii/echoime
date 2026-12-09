@@ -5,9 +5,10 @@
  * 桌面设置中心与独立配置向导的 JSON IPC 指令桥（无本地 HTTP 端口）。
  */
 use crate::ai_client::{
-    build_effective_ai_system_prompt, find_ai_action, mask_api_key, merged_model_providers,
-    pull_ai_profile_from_cloud, push_ai_profile_to_cloud, stream_chat_completion,
-    test_asr_endpoint, test_llm_endpoint, test_provider_endpoint, ModelProviderConfig, StyleBucket,
+    build_effective_ai_system_prompt, fetch_provider_models, find_ai_action, mask_api_key,
+    merged_model_providers, pull_ai_profile_from_cloud, push_ai_profile_to_cloud,
+    stream_chat_completion, test_asr_endpoint, test_llm_endpoint, test_provider_endpoint,
+    ModelProviderConfig, StyleBucket,
 };
 use crate::config::{data_dir, is_valid_device_id, models_dir};
 use crate::failover::EndpointFailover;
@@ -951,6 +952,82 @@ pub fn handle_command(
                 }
             });
             Ok(json!({}))
+        }
+        "fetch_provider_models" => {
+            let request_id = str_field(&payload, "requestId").unwrap_or_default();
+            let provider_key = str_field(&payload, "providerKey").unwrap_or_default();
+            let id = str_field(&payload, "providerId").unwrap_or_default().trim().to_string();
+            let base_override = str_field(&payload, "baseUrl").unwrap_or_default().trim().to_string();
+            let backup_override = str_field(&payload, "backupUrl").unwrap_or_default().trim().to_string();
+            let key_override = str_field(&payload, "apiKey").unwrap_or_default().trim().to_string();
+            let clear_key = bool_field(&payload, "clearApiKey").unwrap_or(false);
+            let timeout_override = u64_field(&payload, "timeoutSec");
+
+            let cfg = state.config.read().unwrap().clone();
+            let merged = merged_model_providers(&cfg);
+            let prov = merged.into_iter().find(|p| p.id == id);
+            let base_url = if !base_override.is_empty() {
+                base_override
+            } else {
+                prov.as_ref().map(|p| p.base_url.clone()).unwrap_or_default()
+            };
+            let backup_url = if !backup_override.is_empty() {
+                backup_override
+            } else {
+                prov.as_ref().map(|p| p.backup_url.clone()).unwrap_or_default()
+            };
+            let api_key = if clear_key {
+                String::new()
+            } else if !key_override.is_empty() {
+                key_override
+            } else {
+                prov.as_ref().map(|p| p.api_key.clone()).unwrap_or_default()
+            };
+            let timeout_sec = timeout_override
+                .unwrap_or_else(|| prov.as_ref().map(|p| p.timeout_sec).unwrap_or(20));
+
+            if base_url.trim().is_empty() {
+                return Err("请先填写 API 接口地址".to_string());
+            }
+
+            thread::spawn(move || {
+                match fetch_provider_models(&base_url, &backup_url, &api_key, timeout_sec) {
+                    Ok((models, route, ms)) => {
+                        let count = models.len();
+                        let ev = json!({
+                            "type": "provider_models",
+                            "payload": {
+                                "requestId": request_id,
+                                "providerKey": provider_key,
+                                "ok": true,
+                                "models": models,
+                                "route": route,
+                                "ms": ms,
+                                "error": ""
+                            }
+                        });
+                        webview_window::push_event_to(WindowKind::Settings, &ev.to_string());
+                        push_toast(format!("已获取 {count} 个模型（{route}，{ms} ms）"));
+                    }
+                    Err(e) => {
+                        let ev = json!({
+                            "type": "provider_models",
+                            "payload": {
+                                "requestId": request_id,
+                                "providerKey": provider_key,
+                                "ok": false,
+                                "models": [],
+                                "route": "",
+                                "ms": 0,
+                                "error": e
+                            }
+                        });
+                        webview_window::push_event_to(WindowKind::Settings, &ev.to_string());
+                        push_toast(format!("获取模型列表失败：{e}"));
+                    }
+                }
+            });
+            Ok(json!({ "started": true }))
         }
         "test_asr" => {
             let cfg = state.config.read().unwrap().clone();

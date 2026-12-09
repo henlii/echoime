@@ -161,7 +161,7 @@ export interface AppSnapshot {
 }
 
 export interface HostEvent {
-  type: "snapshot" | "toast" | "navigate" | "ai_chunk";
+  type: "snapshot" | "toast" | "navigate" | "ai_chunk" | "provider_models";
   payload: unknown;
 }
 

@@ -375,23 +375,28 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
         appearanceView.clipChildren = false
         altText.includeFontPadding = false
         mainText.includeFontPadding = false
-        altText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (isPunctuationKey) 12.5f else 9.5f)
+        altText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (isPunctuationKey) 14f else 9.5f)
         altText.setTypeface(altText.typeface, Typeface.NORMAL)
-        altText.setTextColor(softHintColor())
+        altText.setTextColor(
+            if (isPunctuationKey) {
+                theme.keyTextColor.alpha(if (theme.isDark) 0.58f else 0.50f)
+            } else {
+                softHintColor()
+            }
+        )
         altText.visibility = View.VISIBLE
 
         if (isPunctuationKey) {
             altText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.TightGlyph
             mainText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.TightGlyph
-            val gapPx = maxOf(4, dp(1.8f).roundToInt())
             altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
                 bottomToBottom = unset; bottomMargin = 0
                 leftMargin = 0; rightMargin = 0
-                topToTop = parentId; topMargin = vMargin
+                topToTop = parentId; topMargin = vMargin + dp(1)
                 bottomToTop = mainText.existingOrNewId
                 leftToLeft = parentId
                 rightToRight = parentId
-                verticalChainStyle = ConstraintLayout.LayoutParams.CHAIN_PACKED
+                verticalChainStyle = ConstraintLayout.LayoutParams.CHAIN_SPREAD
                 verticalBias = 0.5f
             }
             mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
@@ -400,8 +405,8 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
                 leftMargin = 0; rightMargin = 0
                 leftToLeft = parentId
                 rightToRight = parentId
-                topToBottom = altText.existingOrNewId; topMargin = gapPx
-                bottomToBottom = parentId; bottomMargin = vMargin
+                topToBottom = altText.existingOrNewId; topMargin = 0
+                bottomToBottom = parentId; bottomMargin = vMargin + dp(1)
             }
         } else {
             // 微信输入法风格：主字母落在键帽中间偏下，顶部数字/符号在主字母上方的空白区垂直居中

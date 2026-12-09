@@ -193,6 +193,67 @@ class EchoSyncProtocolTest {
                 pulledText = normalEntry.text
             )
         )
+        // 命中已关闭文本哈希（大小写不敏感）：重启后即使本地剪贴板为空，自动同步也必须跳过
+        assertTrue(
+            SyncClipboardCoordinator.shouldSkipAutoApplyPulledText(
+                textHash = hash,
+                forceManualPull = false,
+                lastPulledHash = null,
+                lastPushedHash = null,
+                currentLocalText = null,
+                pulledText = normalEntry.text,
+                persistedDismissedHash = hash.lowercase()
+            )
+        )
+        // 手动拉取仍允许在本地内容不同时写回
+        assertFalse(
+            SyncClipboardCoordinator.shouldSkipAutoApplyPulledText(
+                textHash = hash,
+                forceManualPull = true,
+                lastPulledHash = null,
+                lastPushedHash = null,
+                currentLocalText = null,
+                pulledText = normalEntry.text,
+                persistedDismissedHash = hash
+            )
+        )
+
+        // 远端附件：命中持久化已同步或已关闭哈希时，自动拉取必须跳过，手动拉取放行
+        val attHash = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+        assertTrue(
+            SyncClipboardCoordinator.shouldSkipAutoApplyPulledAttachment(
+                attachmentHash = attHash,
+                forceManualPull = false,
+                lastPulledAttachmentHash = null,
+                lastPushedHash = null,
+                persistedSyncedAttachmentHash = attHash.lowercase()
+            )
+        )
+        assertTrue(
+            SyncClipboardCoordinator.shouldSkipAutoApplyPulledAttachment(
+                attachmentHash = attHash,
+                forceManualPull = false,
+                lastPulledAttachmentHash = null,
+                lastPushedHash = null,
+                persistedDismissedAttachmentHash = attHash
+            )
+        )
+        assertFalse(
+            SyncClipboardCoordinator.shouldSkipAutoApplyPulledAttachment(
+                attachmentHash = attHash,
+                forceManualPull = true,
+                lastPulledAttachmentHash = attHash,
+                lastPushedHash = null,
+                persistedDismissedAttachmentHash = attHash
+            )
+        )
+
+        // 附件元数据序列化与解析（兼容文件名包含竖线）
+        val meta = SyncClipboardCoordinator.formatAttachmentMeta(attHash.lowercase(), "a|b.png", 2048L)
+        val parsed = SyncClipboardCoordinator.parseAttachmentMeta(meta)
+        assertEquals(Triple(attHash, "a|b.png", 2048L), parsed)
+        assertEquals(null, SyncClipboardCoordinator.parseAttachmentMeta(""))
+        assertEquals(null, SyncClipboardCoordinator.parseAttachmentMeta("bad-meta"))
     }
 
     @Test

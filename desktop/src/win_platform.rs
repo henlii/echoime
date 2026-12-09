@@ -67,7 +67,6 @@ const CF_HDROP: u32 = 15;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_NOTIFY_BALLOON: u32 = WM_APP + 2;
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 3;
-const WM_SYNC_TRAY_ICON: u32 = WM_APP + 4;
 
 const HOTKEY_VOICE: i32 = 1;
 const HOTKEY_AI: i32 = 2;
@@ -115,7 +114,6 @@ static PENDING_HOTKEYS: std::sync::Mutex<Option<(String, String, String)>> =
 static ACTIVE_RECORDER: std::sync::Mutex<Option<ActiveRecorder>> = std::sync::Mutex::new(None);
 static VOICE_RMS_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TRAY_ICON_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static TRAY_HICON_RAW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// 检测 EchoIME TSF COM CLSID 是否已注册到 Windows 系统输入法列表。
 pub fn is_tsf_ime_registered() -> bool {
@@ -130,17 +128,6 @@ pub fn is_tsf_ime_registered() -> bool {
             true
         } else {
             false
-        }
-    }
-}
-
-pub fn sync_tray_icon_visibility(show: bool) {
-    if let Some(ctx) = WIN_CTX.get() {
-        let hwnd = ctx.hwnd.load(Ordering::Relaxed) as HWND;
-        if !hwnd.is_null() {
-            unsafe {
-                PostMessageW(hwnd, WM_SYNC_TRAY_ICON, if show { 1 } else { 0 }, 0);
-            }
         }
     }
 }
@@ -498,7 +485,7 @@ pub fn paste_text_to_window(state: &AppState, target_hwnd: isize, text: &str) ->
         return false;
     }
     state.suppress_clipboard_for(std::time::Duration::from_secs(3));
-    state.mark_pulled_hash(&crate::hash::hash_text(text));
+    state.mark_local_clipboard_echo_hash(&crate::hash::hash_text(text));
     if !write_clipboard_text(text) {
         return false;
     }
@@ -518,9 +505,10 @@ pub fn paste_text_to_window(state: &AppState, target_hwnd: isize, text: &str) ->
 
 pub fn paste_image_file_to_window(state: &AppState, target_hwnd: isize, path: &Path) -> bool {
     state.suppress_clipboard_for(std::time::Duration::from_secs(3));
-    if !write_clipboard_image_file(path) {
+    let Some(echo_hash) = write_clipboard_image_file(path) else {
         return false;
-    }
+    };
+    state.mark_local_clipboard_echo_hash(&echo_hash);
     if target_hwnd != 0 {
         unsafe {
             let hwnd = target_hwnd as HWND;
@@ -862,12 +850,12 @@ pub fn write_clipboard_text(text: &str) -> bool {
     }
 }
 
-pub fn write_clipboard_image_file(path: &Path) -> bool {
+pub fn write_clipboard_image_file(path: &Path) -> Option<String> {
     let Ok(raw) = fs::read(path) else {
-        return false;
+        return None;
     };
     let Ok(img) = image::load_from_memory(&raw) else {
-        return false;
+        return None;
     };
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -875,14 +863,14 @@ pub fn write_clipboard_image_file(path: &Path) -> bool {
     {
         let mut cursor = Cursor::new(&mut png_bytes);
         if img.write_to(&mut cursor, image::ImageFormat::Png).is_err() {
-            return false;
+            return None;
         }
     }
     let dib = rgba_to_dib(w, h, rgba.as_raw());
 
     unsafe {
         if OpenClipboard(null_mut()) == 0 {
-            return false;
+            return None;
         }
         EmptyClipboard();
         // Set PNG format
@@ -919,7 +907,11 @@ pub fn write_clipboard_image_file(path: &Path) -> bool {
             }
         }
         CloseClipboard();
-        ok
+        if ok {
+            Some(crate::hash::deterministic_png_attachment_name_and_hash(&png_bytes).1)
+        } else {
+            None
+        }
     }
 }
 
@@ -1135,35 +1127,6 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
-        WM_SYNC_TRAY_ICON => {
-            let want = wparam != 0;
-            let currently = TRAY_ICON_SHOWN.load(Ordering::Relaxed);
-            if want && !currently {
-                let hicon = TRAY_HICON_RAW.load(Ordering::Relaxed) as HICON;
-                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = hwnd;
-                nid.uID = 1;
-                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-                nid.uCallbackMessage = WM_TRAYICON;
-                nid.hIcon = hicon;
-                let tip = to_wide("EchoIME 输入法（点击打开面板）");
-                for (i, &c) in tip.iter().take(127).enumerate() {
-                    nid.szTip[i] = c;
-                }
-                if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
-                    TRAY_ICON_SHOWN.store(true, Ordering::Relaxed);
-                }
-            } else if !want && currently {
-                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = hwnd;
-                nid.uID = 1;
-                Shell_NotifyIconW(NIM_DELETE, &nid);
-                TRAY_ICON_SHOWN.store(false, Ordering::Relaxed);
-            }
-            0
-        }
         WM_TRAYICON => {
             let ev = (lparam & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
@@ -1261,9 +1224,7 @@ pub fn run_tray_and_clipboard_loop(
             );
         }
         let icon = load_echoime_tray_icon(hinst);
-        TRAY_HICON_RAW.store(icon as isize, Ordering::Relaxed);
-        let show_extra = state.config.read().unwrap().ime_show_extra_tray_icon;
-        if !is_tsf_ime_registered() || show_extra {
+        if !is_tsf_ime_registered() {
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
@@ -1285,7 +1246,6 @@ pub fn run_tray_and_clipboard_loop(
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        TRAY_HICON_RAW.store(0, Ordering::Relaxed);
         if !icon.is_null() {
             DestroyIcon(icon);
         }

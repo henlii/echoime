@@ -675,7 +675,7 @@
     <string name="echo_update_auto">Auto Check Updates</string>
     <string name="echo_update_auto_summary">Silently check once every 24 hours</string>
     <string name="echo_update_custom_url">Custom Update Manifest URL</string>
-    <string name="echo_update_banner_title">New version v%1$s</string>
-    <string name="echo_update_one_tap">Upgrade</string>
+    <string name="echo_update_banner_title">EchoIME v%1$s ready</string>
+    <string name="echo_update_one_tap">Install</string>
     <string name="echo_update_latest">Already up to date</string>
 </resources>

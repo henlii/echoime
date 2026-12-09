@@ -94,11 +94,13 @@ function CandidatePreview({
   darkMode,
   horizontal,
   fontSize,
+  pageSize,
 }: {
   themeId: string;
   darkMode: boolean;
   horizontal: boolean;
   fontSize: number;
+  pageSize: number;
 }) {
   const key =
     themeId === "auto" || themeId === "echo_auto"
@@ -107,7 +109,9 @@ function CandidatePreview({
         : "echo_light"
       : themeId;
   const p = THEME_PREVIEWS[key] ?? THEME_PREVIEWS.echo_light;
-  const items = ["你好", "拟好", "霓虹", "逆行", "泥猴"];
+  const allItems = ["你好", "拟好", "霓虹", "逆行", "泥猴", "你号", "尼豪", "腻好", "泥嚎"];
+  const count = Math.min(Math.max(Math.round(pageSize) || 5, 3), 9);
+  const items = allItems.slice(0, count);
   return (
     <div className="rounded-xl bg-[#EEF2F7] dark:bg-[#111318] p-5 flex items-center justify-center border border-[#E5E7EB] dark:border-[#262A34]">
       <div
@@ -131,7 +135,7 @@ function CandidatePreview({
           {items.map((w, idx) => (
             <span
               key={w}
-              className="px-2 py-0.5 rounded-md transition-colors"
+              className="px-2 py-0.5 rounded-md transition-colors whitespace-nowrap"
               style={{
                 fontSize: `${Math.min(Math.max(fontSize, 13), 20)}px`,
                 backgroundColor: idx === 0 ? p.hiBg : "transparent",
@@ -233,7 +237,6 @@ export default function App() {
       imeFontSize: merged.imeFontSize,
       imeShowFloatingBar: merged.imeShowFloatingBar,
       imeShowModePill: merged.imeShowModePill,
-      imeShowExtraTrayIcon: merged.imeShowExtraTrayIcon,
       fontFace: merged.fontFace,
       cornerRadius: merged.cornerRadius,
       roundCorner: merged.roundCorner,
@@ -329,7 +332,7 @@ export default function App() {
                 </p>
               </div>
             </div>
-            <span className="text-[11.5px] px-2.5 py-1 rounded-full bg-[#EFF6FF] dark:bg-[#1E293B] text-[#2563EB] dark:text-[#60A5FA] font-medium">
+            <span className="shrink-0 whitespace-nowrap text-[11.5px] px-2.5 py-1 rounded-full bg-[#EFF6FF] dark:bg-[#1E293B] text-[#2563EB] dark:text-[#60A5FA] font-medium">
               v{snap.appVersion}
             </span>
           </div>
@@ -339,7 +342,7 @@ export default function App() {
                 key={label}
                 type="button"
                 onClick={() => setWizardStep(idx)}
-                className={`py-1.5 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
+                className={`py-1.5 px-2 rounded-lg text-[12.5px] font-medium whitespace-nowrap truncate transition-colors cursor-pointer ${
                   wizardStep === idx
                     ? "bg-[#2563EB] text-white"
                     : idx < wizardStep
@@ -403,6 +406,7 @@ export default function App() {
                 darkMode={darkMode}
                 horizontal={cfg.imeHorizontal}
                 fontSize={cfg.imeFontSize}
+                pageSize={cfg.pageSize}
               />
               <SettingCard>
                 <SettingRow label="候选窗配色">
@@ -653,13 +657,13 @@ export default function App() {
         {/* 顶部全局更新提示横幅（平时自动隐藏） */}
         {snap.availableUpdate && (
           <div className="px-6 py-2.5 bg-[#EFF6FF] dark:bg-[#1B2538] border-b border-[#DBEAFE] dark:border-[#263552] flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-[13px] text-[#1D4ED8] dark:text-[#93C5FD]">
+            <div className="min-w-0 flex items-center gap-2 text-[13px] text-[#1D4ED8] dark:text-[#93C5FD]">
               <ArrowUpCircle className="w-4 h-4 shrink-0" />
-              <span>
+              <span className="truncate">
                 发现新版本 <strong>v{snap.availableUpdate.version}</strong>
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="shrink-0 flex items-center gap-2">
               <PillButton
                 variant="primary"
                 className="h-7 px-3 text-[12px]"
@@ -740,6 +744,7 @@ export default function App() {
                 darkMode={darkMode}
                 horizontal={cfg.imeHorizontal}
                 fontSize={cfg.imeFontSize}
+                pageSize={cfg.pageSize}
               />
 
               <SettingCard title="外观样式">
@@ -829,15 +834,6 @@ export default function App() {
                       { value: "clear", label: "清空编码并切英文" },
                       { value: "inline_ascii", label: "仅切换中英文" },
                     ]}
-                  />
-                </SettingRow>
-                <SettingRow
-                  label="额外保留系统托盘图标"
-                  desc="已注册任务栏中/英指示器时默认自动隐藏多余图标"
-                >
-                  <ToggleSwitch
-                    checked={cfg.imeShowExtraTrayIcon}
-                    onChange={(v) => saveAppearance({ imeShowExtraTrayIcon: v })}
                   />
                 </SettingRow>
               </SettingCard>
@@ -1081,7 +1077,7 @@ export default function App() {
           {/* Tab 4: 同步与互传 */}
           {tab === "sync" && (
             <>
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
                 <SegmentedControl
                   value={syncSubTab}
                   onChange={setSyncSubTab}
@@ -1090,7 +1086,7 @@ export default function App() {
                     { value: "transfer", label: "跨设备文件互传" },
                   ]}
                 />
-                <div className="flex gap-2">
+                <div className="shrink-0 flex items-center gap-2">
                   <PillButton onClick={() => invoke("pull_clipboard_now")}>
                     立即拉取剪贴板
                   </PillButton>
@@ -1263,9 +1259,9 @@ export default function App() {
                       snap.incomingFiles.map((f) => (
                         <div
                           key={f.remotePath}
-                          className="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-[#F8FAFC] dark:bg-[#242832]"
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-[#F8FAFC] dark:bg-[#242832]"
                         >
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <div className="text-[13px] font-medium truncate">
                               {f.name}
                             </div>
@@ -1327,7 +1323,7 @@ export default function App() {
                 {snap.availableUpdate && (
                   <div className="p-5 bg-[#F8FAFF] dark:bg-[#192234] space-y-3">
                     <div className="flex items-center justify-between gap-3">
-                      <div>
+                      <div className="min-w-0 flex-1">
                         <div className="text-[14px] font-semibold text-[#2563EB] dark:text-[#60A5FA]">
                           发现新版本 v{snap.appVersion} → v{snap.availableUpdate.version}
                         </div>
@@ -1416,7 +1412,7 @@ export default function App() {
                 subtitle="留空默认使用 GitHub Releases，并自动复用下载镜像前缀"
               >
                 <SettingRow label="更新清单 URL">
-                  <div className="flex gap-2">
+                  <div className="flex items-center gap-2">
                     <TextInput
                       className="w-72"
                       value={cfg.updateManifestUrl}

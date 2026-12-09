@@ -42,7 +42,7 @@ object EchoUpdateDialog {
         }
         val sizeLine = if (update.size > 0L) "安装包大小：${fmtSize(update.size)}\n\n" else ""
         val notesView = TextView(context).apply {
-            text = sizeLine + update.notes.ifBlank { "包含体验优化与问题修复，建议更新。" }
+            text = sizeLine + update.notes.ifBlank { "包含体验优化与问题修复，可按需安装。" }
             textSize = 14f
         }
         val statusView = TextView(context).apply {
@@ -63,14 +63,14 @@ object EchoUpdateDialog {
         container.addView(progressBar)
 
         val dialog = AlertDialog.Builder(context)
-            .setTitle("发现新版本 v${update.versionName}")
+            .setTitle("EchoIME v${update.versionName} 版本详情")
             .setView(container)
-            .setPositiveButton("一键下载并安装", null)
-            .setNeutralButton("跳过此版本") { _, _ ->
+            .setPositiveButton("下载并安装", null)
+            .setNeutralButton("隐藏此版提醒") { _, _ ->
                 EchoUpdateManager.skipVersion(update.versionCode)
-                Toast.makeText(context, "已跳过版本 v${update.versionName}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "已隐藏 v${update.versionName} 提醒", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("稍后", null)
+            .setNegativeButton("返回", null)
             .create()
 
         var downloading = false
@@ -90,9 +90,9 @@ object EchoUpdateDialog {
                     progressBar.progress = 100
                     dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
                         isEnabled = true
-                        text = "已授权，立即安装"
+                        text = "已授权，开始安装"
                     }
-                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "稍后"
+                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "返回"
                 }
             }
         }
@@ -104,7 +104,7 @@ object EchoUpdateDialog {
                 downloading = true
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
                 dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = false
-                dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "取消下载"
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "停止下载"
                 statusView.visibility = View.VISIBLE
                 statusView.text = "正在连接下载…"
                 progressBar.visibility = View.VISIBLE
@@ -134,8 +134,8 @@ object EchoUpdateDialog {
                     }.onFailure { err ->
                         dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
                         dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = true
-                        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "稍后"
-                        statusView.text = "更新失败：${err.message ?: "未知错误"}"
+                        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "返回"
+                        statusView.text = "下载失败：${err.message ?: "未知错误"}"
                         progressBar.visibility = View.GONE
                     }
                 }

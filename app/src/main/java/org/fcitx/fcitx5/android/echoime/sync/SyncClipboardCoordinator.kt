@@ -272,20 +272,81 @@ object SyncClipboardCoordinator {
     }
 
     fun notifyLocalTextPushed(hash: String) {
+        val norm = normalizeHash(hash) ?: return
         synchronized(stateLock) {
-            lastPushedHash = hash
+            lastPushedHash = norm
             lastPushedAtMs = System.currentTimeMillis()
             lastEtag = null
         }
-        AppPrefs.getInstance().internal.lastSyncedClipboardHash.setValue(hash)
+        val internalPrefs = AppPrefs.getInstance().internal
+        internalPrefs.lastSyncedClipboardHash.setValue(norm)
+        if (normalizeHash(internalPrefs.lastDismissedClipboardTextHash.getValue()) != norm) {
+            internalPrefs.lastDismissedClipboardTextHash.setValue("")
+        }
     }
 
     fun notifyLocalAttachmentPushed(hash: String) {
+        val norm = normalizeHash(hash) ?: return
         synchronized(stateLock) {
-            lastPushedHash = hash
+            lastPushedHash = norm
             lastPushedAtMs = System.currentTimeMillis()
             lastEtag = null
         }
+        val internalPrefs = AppPrefs.getInstance().internal
+        internalPrefs.lastSyncedAttachmentHash.setValue(norm)
+        if (normalizeHash(internalPrefs.lastDismissedAttachmentHash.getValue()) != norm) {
+            internalPrefs.lastDismissedAttachmentHash.setValue("")
+        }
+    }
+
+    fun markTextDismissed(textHash: String) {
+        val norm = normalizeHash(textHash) ?: return
+        AppPrefs.getInstance().internal.lastDismissedClipboardTextHash.setValue(norm)
+    }
+
+    fun markAttachmentDismissed(attachmentHash: String) {
+        val norm = normalizeHash(attachmentHash) ?: return
+        val internalPrefs = AppPrefs.getInstance().internal
+        internalPrefs.lastDismissedAttachmentHash.setValue(norm)
+        internalPrefs.lastSyncedAttachmentHash.setValue(norm)
+    }
+
+    private fun normalizeHash(hash: String?): String? =
+        hash?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+
+    internal fun formatAttachmentMeta(hash: String, fileName: String, size: Long): String {
+        val norm = normalizeHash(hash) ?: return ""
+        if (fileName.isEmpty() || size < 0L) return ""
+        return "$norm|$fileName|$size"
+    }
+
+    internal fun parseAttachmentMeta(raw: String): Triple<String, String, Long>? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val firstSep = trimmed.indexOf('|')
+        val lastSep = trimmed.lastIndexOf('|')
+        if (firstSep <= 0 || lastSep <= firstSep + 1 || lastSep >= trimmed.lastIndex) return null
+        val hash = normalizeHash(trimmed.substring(0, firstSep)) ?: return null
+        val fileName = trimmed.substring(firstSep + 1, lastSep)
+        val size = trimmed.substring(lastSep + 1).toLongOrNull() ?: return null
+        if (fileName.isEmpty() || size < 0L) return null
+        return Triple(hash, fileName, size)
+    }
+
+    internal fun shouldSkipAutoApplyPulledAttachment(
+        attachmentHash: String,
+        forceManualPull: Boolean,
+        lastPulledAttachmentHash: String?,
+        lastPushedHash: String?,
+        persistedSyncedAttachmentHash: String? = null,
+        persistedDismissedAttachmentHash: String? = null
+    ): Boolean {
+        if (forceManualPull) return false
+        val norm = normalizeHash(attachmentHash) ?: return false
+        return norm == normalizeHash(lastPulledAttachmentHash) ||
+            norm == normalizeHash(lastPushedHash) ||
+            norm == normalizeHash(persistedSyncedAttachmentHash) ||
+            norm == normalizeHash(persistedDismissedAttachmentHash)
     }
 
     internal fun shouldPushEntry(
@@ -324,15 +385,18 @@ object SyncClipboardCoordinator {
         currentLocalText: String?,
         pulledText: String,
         inFlightPushHash: String? = null,
-        persistedSyncedHash: String? = null
+        persistedSyncedHash: String? = null,
+        persistedDismissedHash: String? = null
     ): Boolean {
         if (!forceManualPull && currentLocalText != null && currentLocalText == pulledText) {
             return true
         }
-        val alreadySeen = textHash == lastPulledHash ||
-            textHash == lastPushedHash ||
-            textHash == inFlightPushHash ||
-            textHash == persistedSyncedHash
+        val normTextHash = normalizeHash(textHash) ?: return false
+        val alreadySeen = normTextHash == normalizeHash(lastPulledHash) ||
+            normTextHash == normalizeHash(lastPushedHash) ||
+            normTextHash == normalizeHash(inFlightPushHash) ||
+            normTextHash == normalizeHash(persistedSyncedHash) ||
+            normTextHash == normalizeHash(persistedDismissedHash)
         if (!alreadySeen) return false
         // 自动轮询时若该远端文本已被处理过，绝不再写回剪贴板，避免覆盖用户刚复制的敏感密码或反复触发弹窗
         if (!forceManualPull) return true
@@ -409,12 +473,17 @@ object SyncClipboardCoordinator {
                 } ?: continue
 
                 res.onSuccess { pushed ->
+                    val norm = normalizeHash(pushed.hash) ?: pushed.hash
                     synchronized(stateLock) {
-                        lastPushedHash = pushed.hash
+                        lastPushedHash = norm
                         lastPushedAtMs = System.currentTimeMillis()
                         lastEtag = null
                     }
-                    AppPrefs.getInstance().internal.lastSyncedClipboardHash.setValue(pushed.hash)
+                    val internalPrefs = AppPrefs.getInstance().internal
+                    internalPrefs.lastSyncedClipboardHash.setValue(norm)
+                    if (normalizeHash(internalPrefs.lastDismissedClipboardTextHash.getValue()) != norm) {
+                        internalPrefs.lastDismissedClipboardTextHash.setValue("")
+                    }
                     val route = if (pushed.usedBackup) "备用" else "主"
                     recordStatus("已推送文本（${route}端点，${text.length} 字）")
                 }.onFailure { err ->
@@ -610,13 +679,16 @@ object SyncClipboardCoordinator {
             val skipHashes = if (forceResetEtag) {
                 emptySet()
             } else {
+                val internalPrefs = AppPrefs.getInstance().internal
+                val persistedAttachmentHash = normalizeHash(internalPrefs.lastSyncedAttachmentHash.getValue())
+                val persistedDismissedAttachmentHash = normalizeHash(internalPrefs.lastDismissedAttachmentHash.getValue())
                 synchronized(stateLock) {
                     buildSet {
-                        lastPushedHash?.takeIf { it.isNotBlank() }?.let { add(it.uppercase(Locale.ROOT)) }
-                        pendingLargeAttachment?.hash?.takeIf { it.isNotBlank() }?.let { add(it.uppercase(Locale.ROOT)) }
-                        if (latestAttachment?.localFile?.isFile == true) {
-                            lastPulledAttachmentHash?.takeIf { it.isNotBlank() }?.let { add(it.uppercase(Locale.ROOT)) }
-                        }
+                        normalizeHash(lastPushedHash)?.let { add(it) }
+                        normalizeHash(pendingLargeAttachment?.hash)?.let { add(it) }
+                        normalizeHash(lastPulledAttachmentHash)?.let { add(it) }
+                        persistedAttachmentHash?.let { add(it) }
+                        persistedDismissedAttachmentHash?.let { add(it) }
                     }
                 }
             }
@@ -676,9 +748,9 @@ object SyncClipboardCoordinator {
             clearPendingLargeIfPresent()
             val textHash = SyncClipboardHash.hashText(text)
             val currentLocalText = readCurrentLocalClipboardText()
-            val persistedSyncedHash = AppPrefs.getInstance().internal.lastSyncedClipboardHash
-                .getValue()
-                .takeIf { it.isNotEmpty() }
+            val internalPrefs = AppPrefs.getInstance().internal
+            val persistedSyncedHash = normalizeHash(internalPrefs.lastSyncedClipboardHash.getValue())
+            val persistedDismissedHash = normalizeHash(internalPrefs.lastDismissedClipboardTextHash.getValue())
             val skip = synchronized(stateLock) {
                 shouldSkipAutoApplyPulledText(
                     textHash = textHash,
@@ -688,16 +760,17 @@ object SyncClipboardCoordinator {
                     currentLocalText = currentLocalText,
                     pulledText = text,
                     inFlightPushHash = inFlightPushHash,
-                    persistedSyncedHash = persistedSyncedHash
+                    persistedSyncedHash = persistedSyncedHash,
+                    persistedDismissedHash = persistedDismissedHash
                 )
             }
             if (skip) {
-                if (!forceManualPull && currentLocalText == text) {
+                if (!forceManualPull && (currentLocalText == text || normalizeHash(textHash) == persistedDismissedHash)) {
                     synchronized(stateLock) {
                         lastPulledHash = textHash
                     }
                     if (persistedSyncedHash != textHash) {
-                        AppPrefs.getInstance().internal.lastSyncedClipboardHash.setValue(textHash)
+                        internalPrefs.lastSyncedClipboardHash.setValue(textHash)
                     }
                 }
                 return "本地剪贴板已是最新"
@@ -719,7 +792,10 @@ object SyncClipboardCoordinator {
                 recordStatus(msg)
                 return msg
             }
-            AppPrefs.getInstance().internal.lastSyncedClipboardHash.setValue(textHash)
+            internalPrefs.lastSyncedClipboardHash.setValue(textHash)
+            if (persistedDismissedHash != null && persistedDismissedHash != textHash) {
+                internalPrefs.lastDismissedClipboardTextHash.setValue("")
+            }
             val msg = "已拉取文本（${route}端点，${text.length} 字）"
             recordStatus(msg)
             return msg
@@ -783,6 +859,7 @@ object SyncClipboardCoordinator {
                 fileName = savedFile.name,
                 declaredImage = declaredImage
             )
+            val normalizedHash = normalizeHash(result.effectiveHash).orEmpty()
             val stableUpdatedAtMs = savedFile.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
             val attachment = RemoteAttachment(
                 fileName = savedFile.name,
@@ -790,17 +867,36 @@ object SyncClipboardCoordinator {
                 mimeType = mimeType,
                 size = savedFile.length(),
                 isImage = isImage,
-                hash = result.effectiveHash,
+                hash = normalizedHash,
                 updatedAtMs = stableUpdatedAtMs,
                 fromBackup = result.usedBackup
             )
-            val shouldNotify = synchronized(stateLock) {
-                val alreadySeen = result.effectiveHash == lastPulledAttachmentHash ||
-                    result.effectiveHash == lastPushedHash
+            val internalPrefs = AppPrefs.getInstance().internal
+            val persistedSyncedAttachmentHash = normalizeHash(internalPrefs.lastSyncedAttachmentHash.getValue())
+            val persistedDismissedAttachmentHash = normalizeHash(internalPrefs.lastDismissedAttachmentHash.getValue())
+            val alreadySeen = synchronized(stateLock) {
+                val skip = shouldSkipAutoApplyPulledAttachment(
+                    attachmentHash = normalizedHash,
+                    forceManualPull = false,
+                    lastPulledAttachmentHash = lastPulledAttachmentHash,
+                    lastPushedHash = lastPushedHash,
+                    persistedSyncedAttachmentHash = persistedSyncedAttachmentHash,
+                    persistedDismissedAttachmentHash = persistedDismissedAttachmentHash
+                )
                 latestAttachment = attachment
-                lastPulledAttachmentHash = result.effectiveHash
-                forceManualPull || !alreadySeen
+                lastPulledAttachmentHash = normalizedHash.takeIf { it.isNotEmpty() }
+                skip
             }
+            if (normalizedHash.isNotEmpty()) {
+                internalPrefs.lastSyncedAttachmentHash.setValue(normalizedHash)
+                internalPrefs.lastSyncedAttachmentMeta.setValue(
+                    formatAttachmentMeta(normalizedHash, savedFile.name, savedFile.length())
+                )
+                if (!alreadySeen && persistedDismissedAttachmentHash != null && persistedDismissedAttachmentHash != normalizedHash) {
+                    internalPrefs.lastDismissedAttachmentHash.setValue("")
+                }
+            }
+            val shouldNotify = forceManualPull || !alreadySeen
             if (shouldNotify) {
                 notifyAttachmentListeners(attachment)
             }
@@ -867,13 +963,29 @@ object SyncClipboardCoordinator {
             fileName = newest.name,
             declaredImage = false
         )
+        val internalPrefs = AppPrefs.getInstance().internal
+        val parsedMeta = parseAttachmentMeta(internalPrefs.lastSyncedAttachmentMeta.getValue())
+        val restoredHash = if (parsedMeta != null && parsedMeta.second == newest.name && parsedMeta.third == newest.length()) {
+            parsedMeta.first
+        } else if (newest.length() in 1L..SyncClipboardClient.AUTO_SYNC_MAX_ATTACHMENT_BYTES) {
+            runCatching { SyncClipboardHash.hashFile(newest.name, newest) }
+                .getOrNull()
+                ?.also { computed ->
+                    internalPrefs.lastSyncedAttachmentMeta.setValue(
+                        formatAttachmentMeta(computed, newest.name, newest.length())
+                    )
+                }
+                .orEmpty()
+        } else {
+            ""
+        }
         return RemoteAttachment(
             fileName = newest.name,
             localFile = newest,
             mimeType = mimeType,
             size = newest.length(),
             isImage = isImage,
-            hash = "",
+            hash = restoredHash,
             updatedAtMs = newest.lastModified(),
             fromBackup = false
         )

@@ -104,7 +104,6 @@ export interface DesktopConfig {
   imeFontSize: number;
   imeShowFloatingBar: boolean;
   imeShowModePill: boolean;
-  imeShowExtraTrayIcon: boolean;
   onboardingCompleted: boolean;
   autoCheckUpdates: boolean;
   updateManifestUrl: string;

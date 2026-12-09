@@ -981,7 +981,7 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
     match content {
         ClipboardContent::Text(text) => {
             let h = hash_text(&text);
-            if state.is_loop_hash(&h) {
+            if state.should_skip_push_hash(&h) {
                 return;
             }
             let res = execute_push_with_retry(
@@ -997,7 +997,7 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
             );
             if let Some(Ok(pushed)) = res {
                 state.sc_healthy.store(true, Ordering::Relaxed);
-                state.mark_pulled_hash(&pushed.hash);
+                state.mark_pushed_hash(&pushed.hash);
                 *state.sc_status.write().unwrap() =
                     format!("已推送文本（{} 字符）", text.chars().count());
             } else if let Some(Err(e)) = res {
@@ -1006,24 +1006,23 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
             }
         }
         ClipboardContent::PngImage(png_bytes) => {
+            let (name, h) = crate::hash::deterministic_png_attachment_name_and_hash(&png_bytes);
+            if state.should_skip_push_hash(&h) {
+                return;
+            }
             let tmp = state.sc_cache_dir().join(format!(".push_{}.png", now_ms()));
             let _ = fs::create_dir_all(state.sc_cache_dir());
             if fs::write(&tmp, &png_bytes).is_ok() {
-                let name = format!("echoime_{}.png", now_ms());
-                if let Ok(h) = hash_file(&name, &tmp) {
-                    if !state.is_loop_hash(&h) {
-                        let res = execute_push_with_retry(
-                            PUSH_RETRY_DELAYS_MS,
-                            should_abort,
-                            wait_interruptible,
-                            |_| client.push_file(&name, &tmp, true),
-                        );
-                        if let Some(Ok(pushed)) = res {
-                            state.sc_healthy.store(true, Ordering::Relaxed);
-                            state.mark_pulled_hash(&pushed.hash);
-                            *state.sc_status.write().unwrap() = format!("已推送截图（{} B）", png_bytes.len());
-                        }
-                    }
+                let res = execute_push_with_retry(
+                    PUSH_RETRY_DELAYS_MS,
+                    should_abort,
+                    wait_interruptible,
+                    |_| client.push_file(&name, &tmp, true),
+                );
+                if let Some(Ok(pushed)) = res {
+                    state.sc_healthy.store(true, Ordering::Relaxed);
+                    state.mark_pushed_hash(&pushed.hash);
+                    *state.sc_status.write().unwrap() = format!("已推送截图（{} B）", png_bytes.len());
                 }
                 let _ = fs::remove_file(&tmp);
             }
@@ -1042,7 +1041,7 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
                 || lower.ends_with(".bmp")
                 || lower.ends_with(".gif");
             if let Ok(h) = hash_file(&name, &path) {
-                if !state.is_loop_hash(&h) {
+                if !state.should_skip_push_hash(&h) {
                     let res = execute_push_with_retry(
                         PUSH_RETRY_DELAYS_MS,
                         should_abort,
@@ -1051,7 +1050,7 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
                     );
                     if let Some(Ok(pushed)) = res {
                         state.sc_healthy.store(true, Ordering::Relaxed);
-                        state.mark_pulled_hash(&pushed.hash);
+                        state.mark_pushed_hash(&pushed.hash);
                         *state.sc_status.write().unwrap() = format!("已推送文件：{name}");
                     }
                 }
@@ -1094,7 +1093,7 @@ pub(crate) fn poll_sc_once(state: &Arc<AppState>, force: bool) -> bool {
                 PullOutcome::Empty { .. } => {}
                 PullOutcome::Text { text, hash, etag, .. } => {
                     state.loop_guard.lock().unwrap().last_etag = etag;
-                    if !state.is_loop_hash(&hash) {
+                    if force || !state.should_skip_apply_pulled_hash(&hash) {
                         state.mark_pulled_hash(&hash);
                         platform::write_clipboard_text(&text);
                         state.record_clipboard_item(ClipboardHistoryItem {
@@ -1113,9 +1112,14 @@ pub(crate) fn poll_sc_once(state: &Arc<AppState>, force: bool) -> bool {
                 }
                 PullOutcome::Attachment { payload, local_file, hash, etag, .. } => {
                     state.loop_guard.lock().unwrap().last_etag = etag;
+                    if !force && state.should_skip_apply_pulled_hash(&hash) {
+                        return true;
+                    }
                     state.mark_pulled_hash(&hash);
                     if payload.is_image() {
-                        platform::write_clipboard_image_file(&local_file);
+                        if let Some(echo_hash) = platform::write_clipboard_image_file(&local_file) {
+                            state.mark_local_clipboard_echo_hash(&echo_hash);
+                        }
                     }
                     let size = fs::metadata(&local_file).map(|m| m.len()).unwrap_or(payload.size);
                     let name = local_file

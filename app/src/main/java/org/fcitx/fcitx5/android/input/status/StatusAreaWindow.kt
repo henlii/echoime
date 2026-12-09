@@ -323,8 +323,8 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
             )
             addView(
                 TextView(context).apply {
-                    text = "×"
-                    textSize = 15f
+                    text = "隐藏"
+                    textSize = 11.5f
                     setTextColor(theme.candidateCommentColor)
                     setPadding(context.dp(6), context.dp(2), context.dp(4), context.dp(2))
                     setOnClickListener {

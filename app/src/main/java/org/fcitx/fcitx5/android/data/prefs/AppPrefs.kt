@@ -52,6 +52,22 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             "echo_last_synced_clipboard_hash",
             ""
         )
+        val lastSyncedAttachmentHash = string(
+            "echo_last_synced_attachment_hash",
+            ""
+        )
+        val lastSyncedAttachmentMeta = string(
+            "echo_last_synced_attachment_meta",
+            ""
+        )
+        val lastDismissedClipboardTextHash = string(
+            "echo_last_dismissed_clipboard_text_hash",
+            ""
+        )
+        val lastDismissedAttachmentHash = string(
+            "echo_last_dismissed_attachment_hash",
+            ""
+        )
         val onboardingCompleted = bool(
             "echo_onboarding_completed",
             false

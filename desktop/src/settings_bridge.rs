@@ -340,7 +340,6 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "imeFontSize": cfg.ime_font_size,
         "imeShowFloatingBar": cfg.ime_show_floating_bar,
         "imeShowModePill": cfg.ime_show_mode_pill,
-        "imeShowExtraTrayIcon": cfg.ime_show_extra_tray_icon,
         "onboardingCompleted": cfg.onboarding_completed,
         "autoCheckUpdates": cfg.auto_check_updates,
         "updateManifestUrl": cfg.update_manifest_url,
@@ -580,7 +579,7 @@ pub fn handle_command(
             if let Some(v) = str_field(&payload, "shiftMode") {
                 wcfg.shift_switch_mode = v;
             }
-            let (theme_id, show_extra) = {
+            let theme_id = {
                 let mut cfg = state.config.write().unwrap();
                 if let Some(v) = str_field(&payload, "imeThemeId") {
                     cfg.ime_theme_id = v;
@@ -599,11 +598,8 @@ pub fn handle_command(
                 if let Some(v) = bool_field(&payload, "imeShowModePill") {
                     cfg.ime_show_mode_pill = v;
                 }
-                if let Some(v) = bool_field(&payload, "imeShowExtraTrayIcon") {
-                    cfg.ime_show_extra_tray_icon = v;
-                }
                 cfg.save_atomic(&state.config_path)?;
-                (cfg.ime_theme_id.clone(), cfg.ime_show_extra_tray_icon)
+                cfg.ime_theme_id.clone()
             };
             let wcfg_changed = wcfg.font_face != old_wcfg.font_face
                 || wcfg.horizontal != old_wcfg.horizontal
@@ -617,7 +613,6 @@ pub fn handle_command(
             }
             crate::candidate_window::update_preferences(crate::ime_server::prefs_from_state(&state));
             crate::overlay_popups::update_theme_id(theme_id);
-            platform::sync_tray_icon_visibility(show_extra || !platform::is_tsf_ime_registered());
             if need_rime_deploy {
                 let gen = DEPLOY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
                 let st = state.clone();

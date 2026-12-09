@@ -151,8 +151,6 @@ pub struct AppConfig {
     #[serde(default = "default_neg_one")]
     pub ime_floating_bar_y: i32,
     #[serde(default)]
-    pub ime_show_extra_tray_icon: bool,
-    #[serde(default)]
     pub onboarding_completed: bool,
 
     // 自动更新设置
@@ -283,7 +281,6 @@ impl Default for AppConfig {
             ime_show_mode_pill: true,
             ime_floating_bar_x: -1,
             ime_floating_bar_y: -1,
-            ime_show_extra_tray_icon: false,
             onboarding_completed: false,
             auto_check_updates: true,
             update_manifest_url: String::new(),

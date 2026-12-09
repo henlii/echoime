@@ -17,20 +17,20 @@ export function SettingCard({
   return (
     <section className="rounded-xl bg-white dark:bg-[#1E2128] border border-[#ECEEF2] dark:border-[#2B2F3A] overflow-hidden">
       {(title || action) && (
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#F1F3F6] dark:border-[#262A34]">
-          <div>
+        <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-[#F1F3F6] dark:border-[#262A34]">
+          <div className="min-w-0 flex-1">
             {title && (
               <h3 className="text-[14px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
                 {title}
               </h3>
             )}
             {subtitle && (
-              <p className="text-[12px] text-[#6B7280] dark:text-[#9CA3AF] mt-0.5">
+              <p className="text-[12px] text-[#6B7280] dark:text-[#9CA3AF] mt-0.5 break-words leading-relaxed">
                 {subtitle}
               </p>
             )}
           </div>
-          {action}
+          {action && <div className="shrink-0 flex items-center gap-2">{action}</div>}
         </div>
       )}
       <div className="divide-y divide-[#F1F3F6] dark:divide-[#262A34]">
@@ -51,12 +51,12 @@ export function SettingRow({
 }) {
   return (
     <div className="flex items-center justify-between gap-4 px-5 py-3.5">
-      <div className="min-w-0">
+      <div className="min-w-0 flex-1">
         <div className="text-[13.5px] font-medium text-[#111827] dark:text-[#F3F4F6]">
           {label}
         </div>
         {desc && (
-          <div className="text-[12px] text-[#6B7280] dark:text-[#9CA3AF] mt-0.5 leading-relaxed">
+          <div className="text-[12px] text-[#6B7280] dark:text-[#9CA3AF] mt-0.5 leading-relaxed break-words">
             {desc}
           </div>
         )}
@@ -79,7 +79,7 @@ export function ToggleSwitch({
       role="switch"
       aria-checked={checked}
       onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-[22px] w-[40px] items-center rounded-full transition-colors cursor-pointer ${
+      className={`shrink-0 relative inline-flex h-[22px] w-[40px] items-center rounded-full transition-colors cursor-pointer ${
         checked
           ? "bg-[#2563EB] dark:bg-[#3B82F6]"
           : "bg-[#D1D5DB] dark:bg-[#374151]"
@@ -109,7 +109,7 @@ export function SelectInput({
     <select
       value={value}
       onChange={(e) => onChange(e.target.value)}
-      className={`h-8 rounded-lg px-2.5 text-[13px] bg-[#F5F6F8] dark:bg-[#262A34] text-[#111827] dark:text-[#F3F4F6] border border-[#E5E7EB] dark:border-[#343946] focus:outline-none focus:border-[#2563EB] cursor-pointer ${className}`}
+      className={`shrink-0 h-8 rounded-lg px-2.5 text-[13px] bg-[#F5F6F8] dark:bg-[#262A34] text-[#111827] dark:text-[#F3F4F6] border border-[#E5E7EB] dark:border-[#343946] focus:outline-none focus:border-[#2563EB] cursor-pointer ${className}`}
     >
       {options.map((opt) => (
         <option key={opt.value} value={opt.value}>
@@ -172,7 +172,7 @@ export function PillButton({
       type="button"
       disabled={disabled}
       onClick={onClick}
-      className={`inline-flex items-center justify-center gap-1.5 h-8 px-3.5 rounded-lg text-[13px] font-medium border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${styles} ${className}`}
+      className={`shrink-0 whitespace-nowrap inline-flex items-center justify-center gap-1.5 h-8 px-3.5 rounded-lg text-[13px] font-medium border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed [&_svg]:shrink-0 ${styles} ${className}`}
     >
       {children}
     </button>
@@ -189,7 +189,7 @@ export function SegmentedControl<T extends string>({
   onChange: (v: T) => void;
 }) {
   return (
-    <div className="inline-flex p-0.5 rounded-lg bg-[#F1F3F6] dark:bg-[#262A34] border border-[#E5E7EB] dark:border-[#343946]">
+    <div className="shrink-0 inline-flex p-0.5 rounded-lg bg-[#F1F3F6] dark:bg-[#262A34] border border-[#E5E7EB] dark:border-[#343946]">
       {options.map((opt) => {
         const active = opt.value === value;
         return (
@@ -197,7 +197,7 @@ export function SegmentedControl<T extends string>({
             key={opt.value}
             type="button"
             onClick={() => onChange(opt.value)}
-            className={`px-3 py-1 rounded-md text-[12.5px] font-medium transition-colors cursor-pointer ${
+            className={`shrink-0 whitespace-nowrap px-3 py-1 rounded-md text-[12.5px] font-medium transition-colors cursor-pointer ${
               active
                 ? "bg-white dark:bg-[#1E2128] text-[#2563EB] dark:text-[#60A5FA] shadow-xs"
                 : "text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6]"
@@ -220,7 +220,7 @@ export function StatusBadge({
 }) {
   return (
     <span
-      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium ${
+      className={`shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium ${
         ok
           ? "bg-[#ECFDF5] text-[#059669] dark:bg-[#122D24] dark:text-[#34D399]"
           : "bg-[#F3F4F6] text-[#6B7280] dark:bg-[#262A34] dark:text-[#9CA3AF]"
@@ -253,22 +253,22 @@ export function CollapsibleSection({
       <button
         type="button"
         onClick={() => setOpen(!open)}
-        className="w-full flex items-center justify-between px-5 py-3.5 text-left hover:bg-[#FAFBFD] dark:hover:bg-[#242832] transition-colors cursor-pointer"
+        className="w-full flex items-center justify-between gap-3 px-5 py-3.5 text-left hover:bg-[#FAFBFD] dark:hover:bg-[#242832] transition-colors cursor-pointer"
       >
-        <div>
+        <div className="min-w-0 flex-1">
           <div className="text-[13.5px] font-medium text-[#111827] dark:text-[#F3F4F6]">
             {title}
           </div>
           {subtitle && (
-            <div className="text-[12px] text-[#6B7280] dark:text-[#9CA3AF] mt-0.5">
+            <div className="text-[12px] text-[#6B7280] dark:text-[#9CA3AF] mt-0.5 break-words">
               {subtitle}
             </div>
           )}
         </div>
         {open ? (
-          <ChevronDown className="w-4 h-4 text-[#6B7280]" />
+          <ChevronDown className="w-4 h-4 shrink-0 text-[#6B7280]" />
         ) : (
-          <ChevronRight className="w-4 h-4 text-[#6B7280]" />
+          <ChevronRight className="w-4 h-4 shrink-0 text-[#6B7280]" />
         )}
       </button>
       {open && (

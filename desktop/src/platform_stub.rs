@@ -59,7 +59,6 @@ pub fn cancel_audio_recording() {}
 pub fn is_tsf_ime_registered() -> bool {
     false
 }
-pub fn sync_tray_icon_visibility(_show: bool) {}
 pub fn get_foreground_window() -> isize {
     0
 }
@@ -85,8 +84,8 @@ pub fn read_clipboard_content(_max_bytes: u64) -> Option<ClipboardContent> {
 pub fn write_clipboard_text(_text: &str) -> bool {
     false
 }
-pub fn write_clipboard_image_file(_path: &Path) -> bool {
-    false
+pub fn write_clipboard_image_file(_path: &Path) -> Option<String> {
+    None
 }
 
 pub fn run_tray_and_clipboard_loop(

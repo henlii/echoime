@@ -175,7 +175,7 @@ export function ModelsView({
 
   return (
     <>
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
         <SegmentedControl
           value={subTab}
           onChange={setSubTab}
@@ -219,7 +219,7 @@ export function ModelsView({
                 <button
                   type="button"
                   onClick={startNewProvider}
-                  className="w-full flex items-center justify-center gap-1.5 h-8 rounded-lg text-[12.5px] font-medium text-[#2563EB] dark:text-[#60A5FA] bg-[#EFF6FF] dark:bg-[#1E293B] hover:bg-[#DBEAFE] dark:hover:bg-[#263552] transition-colors cursor-pointer"
+                  className="w-full flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-lg text-[12.5px] font-medium whitespace-nowrap text-[#2563EB] dark:text-[#60A5FA] bg-[#EFF6FF] dark:bg-[#1E293B] hover:bg-[#DBEAFE] dark:hover:bg-[#263552] transition-colors cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" /> 新增自定义 Provider
                 </button>
@@ -367,9 +367,9 @@ export function ModelsView({
 
                 {/* 大模型 LLM 选择区 */}
                 <div className="rounded-xl p-3.5 bg-[#F8FAFC] dark:bg-[#242832] border border-[#ECEEF2] dark:border-[#2E3340] space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[13px] font-semibold">大模型（LLM）</span>
-                    <div className="flex items-center gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[13px] font-semibold whitespace-nowrap">大模型（LLM）</span>
+                    <div className="shrink-0 flex items-center gap-2">
                       <PillButton onClick={() => handleTest("llm")}>
                         测试连通
                       </PillButton>
@@ -408,9 +408,9 @@ export function ModelsView({
 
                 {/* 在线语音 ASR 选择区 */}
                 <div className="rounded-xl p-3.5 bg-[#F8FAFC] dark:bg-[#242832] border border-[#ECEEF2] dark:border-[#2E3340] space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-2.5">
-                      <span className="text-[13px] font-semibold">
+                      <span className="text-[13px] font-semibold whitespace-nowrap">
                         在线语音识别（ASR）
                       </span>
                       <ToggleSwitch
@@ -419,7 +419,7 @@ export function ModelsView({
                       />
                     </div>
                     {supportsAsr && (
-                      <div className="flex items-center gap-2">
+                      <div className="shrink-0 flex items-center gap-2">
                         <PillButton onClick={() => handleTest("asr")}>
                           测试语音
                         </PillButton>
@@ -532,8 +532,8 @@ export function ModelsView({
                   >
                     <div>
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[13.5px] font-semibold">{m.name}</span>
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-white dark:bg-[#1E2128] text-[#6B7280] border border-[#E5E7EB] dark:border-[#343946]">
+                        <span className="min-w-0 truncate text-[13.5px] font-semibold">{m.name}</span>
+                        <span className="shrink-0 whitespace-nowrap text-[11px] px-2 py-0.5 rounded-full bg-white dark:bg-[#1E2128] text-[#6B7280] border border-[#E5E7EB] dark:border-[#343946]">
                           {m.sizeLabel}
                         </span>
                       </div>
@@ -593,7 +593,7 @@ export function ModelsView({
             </SettingRow>
             <SettingRow label="云端同步 AI 模型配置" desc="在多台设备间复用在线模型端点">
               <div className="flex items-center gap-2">
-                <label className="flex items-center gap-1.5 text-[12px] text-[#6B7280] cursor-pointer">
+                <label className="shrink-0 whitespace-nowrap flex items-center gap-1.5 text-[12px] text-[#6B7280] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={includeCloudKeys}

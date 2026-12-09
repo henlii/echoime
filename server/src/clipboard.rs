@@ -120,11 +120,22 @@ pub async fn put_clipboard_json(
         _ => return (StatusCode::BAD_REQUEST, "Invalid JSON object").into_response(),
     };
 
+    let etag = sha256_etag(&collected);
+    let target_path = json_path(&state);
+    if let Ok(existing) = fs::read(&target_path).await {
+        if sha256_etag(&existing) == etag {
+            let mut resp = StatusCode::OK.into_response();
+            if let Ok(v) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(header::ETAG, v);
+            }
+            return resp;
+        }
+    }
+
     let dir = state.config.clipboard_dir();
     let _ = fs::create_dir_all(&dir).await;
     let tmp_name = format!("{TEMP_PREFIX}sc_{:016x}.json", rand::thread_rng().gen::<u64>());
     let tmp_path = dir.join(tmp_name);
-    let target_path = json_path(&state);
 
     if fs::write(&tmp_path, &collected).await.is_err() {
         let _ = fs::remove_file(&tmp_path).await;
@@ -135,7 +146,6 @@ pub async fn put_clipboard_json(
         return (StatusCode::INTERNAL_SERVER_ERROR, "Rename failed").into_response();
     }
 
-    let etag = sha256_etag(&collected);
     let keep_file = extract_referenced_filename(&collected);
     let file_dir = state.config.clipboard_file_dir();
     cleanup_orphan_clipboard_files(&file_dir, keep_file.as_deref(), Duration::from_secs(60)).await;

@@ -54,6 +54,8 @@ pub struct StatusSnapshot {
 pub struct LoopGuard {
     pub last_pulled_hash: Option<String>,
     pub last_pulled_at: Option<Instant>,
+    pub last_remote_hash: Option<String>,
+    pub local_echo_hash: Option<String>,
     pub last_etag: Option<String>,
     pub skip_hashes: HashSet<String>,
     pub suppress_clipboard_until: Option<Instant>,
@@ -64,6 +66,8 @@ impl Default for LoopGuard {
         Self {
             last_pulled_hash: None,
             last_pulled_at: None,
+            last_remote_hash: None,
+            local_echo_hash: None,
             last_etag: None,
             skip_hashes: HashSet::new(),
             suppress_clipboard_until: None,
@@ -212,16 +216,56 @@ impl AppState {
         }
     }
 
+    fn normalize_hash(hash: &str) -> String {
+        hash.trim().to_ascii_uppercase()
+    }
+
     pub fn mark_pulled_hash(&self, hash: &str) {
+        let norm = Self::normalize_hash(hash);
+        if norm.is_empty() {
+            return;
+        }
         if let Ok(mut g) = self.loop_guard.lock() {
-            g.last_pulled_hash = Some(hash.to_string());
+            g.last_pulled_hash = Some(norm.clone());
             g.last_pulled_at = Some(Instant::now());
-            g.skip_hashes.insert(hash.to_string());
+            g.last_remote_hash = Some(norm.clone());
+            g.local_echo_hash = Some(norm.clone());
+            g.skip_hashes.insert(norm.clone());
             if g.skip_hashes.len() > 64 {
                 g.skip_hashes.clear();
-                g.skip_hashes.insert(hash.to_string());
+                g.skip_hashes.insert(norm);
             }
             g.suppress_clipboard_until = Some(Instant::now() + Duration::from_secs(3));
+        }
+    }
+
+    pub fn mark_pushed_hash(&self, hash: &str) {
+        let norm = Self::normalize_hash(hash);
+        if norm.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.loop_guard.lock() {
+            g.last_remote_hash = Some(norm.clone());
+            g.last_pulled_hash = Some(norm.clone());
+            g.last_pulled_at = Some(Instant::now());
+            if g.local_echo_hash.as_deref() != Some(norm.as_str()) {
+                g.local_echo_hash = None;
+            }
+            g.skip_hashes.insert(norm.clone());
+            if g.skip_hashes.len() > 64 {
+                g.skip_hashes.clear();
+                g.skip_hashes.insert(norm);
+            }
+        }
+    }
+
+    pub fn mark_local_clipboard_echo_hash(&self, hash: &str) {
+        let norm = Self::normalize_hash(hash);
+        if norm.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.loop_guard.lock() {
+            g.local_echo_hash = Some(norm);
         }
     }
 
@@ -245,6 +289,7 @@ impl AppState {
     }
 
     pub fn is_loop_hash(&self, hash: &str) -> bool {
+        let norm = Self::normalize_hash(hash);
         if let Ok(g) = self.loop_guard.lock() {
             if let Some(until) = g.suppress_clipboard_until {
                 if Instant::now() < until {
@@ -252,7 +297,52 @@ impl AppState {
                 }
             }
             if let (Some(prev), Some(at)) = (&g.last_pulled_hash, g.last_pulled_at) {
-                if prev == hash && at.elapsed() < Duration::from_secs(15) {
+                if prev == &norm && at.elapsed() < Duration::from_secs(15) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn should_skip_push_hash(&self, hash: &str) -> bool {
+        let norm = Self::normalize_hash(hash);
+        if norm.is_empty() {
+            return true;
+        }
+        if let Ok(mut g) = self.loop_guard.lock() {
+            if let Some(until) = g.suppress_clipboard_until {
+                if Instant::now() < until {
+                    return true;
+                }
+            }
+            if g.last_remote_hash.as_deref() == Some(norm.as_str()) {
+                return true;
+            }
+            if g.local_echo_hash.as_deref() == Some(norm.as_str()) {
+                return true;
+            }
+            if let (Some(prev), Some(at)) = (&g.last_pulled_hash, g.last_pulled_at) {
+                if prev == &norm && at.elapsed() < Duration::from_secs(15) {
+                    return true;
+                }
+            }
+            g.local_echo_hash = None;
+        }
+        false
+    }
+
+    pub fn should_skip_apply_pulled_hash(&self, hash: &str) -> bool {
+        let norm = Self::normalize_hash(hash);
+        if norm.is_empty() {
+            return false;
+        }
+        if let Ok(g) = self.loop_guard.lock() {
+            if g.last_remote_hash.as_deref() == Some(norm.as_str()) {
+                return true;
+            }
+            if let (Some(prev), Some(at)) = (&g.last_pulled_hash, g.last_pulled_at) {
+                if prev == &norm && at.elapsed() < Duration::from_secs(15) {
                     return true;
                 }
             }
@@ -287,5 +377,46 @@ impl AppState {
             downloads_dir: cfg.downloads_dir,
             logs: self.logs.lock().unwrap().iter().cloned().collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> Arc<AppState> {
+        let tmp = std::env::temp_dir().join("echoime-state-test-config.json");
+        AppState::new(tmp, AppConfig::default())
+    }
+
+    #[test]
+    fn loop_guard_blocks_unchanged_remote_and_local_echo_hashes() {
+        let st = test_state();
+        let hash_a = "AAAA1111";
+        let hash_b = "BBBB2222";
+        let reencoded_img_hash = "CCCC3333";
+
+        // 1. 拉取 A 后，即使超过 15 秒，服务端仍为 A，绝不重复推送
+        st.mark_pulled_hash(hash_a);
+        {
+            let mut g = st.loop_guard.lock().unwrap();
+            g.suppress_clipboard_until = None;
+            g.last_pulled_at = Some(Instant::now() - Duration::from_secs(60));
+        }
+        assert!(st.should_skip_push_hash("aaaa1111"));
+        assert!(st.should_skip_apply_pulled_hash("aaaa1111"));
+
+        // 2. 重编码图片写入本机剪贴板后，延迟回调命中 local_echo_hash 必须跳过
+        st.mark_local_clipboard_echo_hash(reencoded_img_hash);
+        assert!(st.should_skip_push_hash("cccc3333"));
+
+        // 3. 用户复制全新内容 B：允许推送，更新 last_remote_hash 为 B
+        assert!(!st.should_skip_push_hash(hash_b));
+        st.mark_pushed_hash(hash_b);
+        assert!(st.should_skip_push_hash(hash_b));
+        assert!(st.should_skip_apply_pulled_hash(hash_b));
+
+        // 4. 服务端已切换为 B 后，用户主动再次复制 A 允许重新推送
+        assert!(!st.should_skip_push_hash(hash_a));
     }
 }

@@ -41,6 +41,7 @@ import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.echoime.sync.EchoFileTransferEngine
 import org.fcitx.fcitx5.android.echoime.sync.SyncClipboardCoordinator
+import org.fcitx.fcitx5.android.echoime.sync.SyncClipboardHash
 import org.fcitx.fcitx5.android.echoime.ui.EchoToolbarCatalog
 import org.fcitx.fcitx5.android.echoime.update.EchoUpdateManager
 import org.fcitx.fcitx5.android.echoime.voice.EchoVoiceController
@@ -87,6 +88,7 @@ import splitties.views.backgroundColor
 import splitties.views.dsl.core.add
 import splitties.views.dsl.core.lParams
 import splitties.views.dsl.core.matchParent
+import java.util.Locale
 import java.util.concurrent.Executor
 import kotlin.coroutines.resume
 import kotlin.math.PI
@@ -175,6 +177,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
 
     private var isClipboardFresh: Boolean = false
     private var currentClipboardSignature: String? = null
+    private var currentClipboardTextHash: String? = null
     private var pendingRemoteAttachment: SyncClipboardCoordinator.RemoteAttachment? = null
     private var isInlineSuggestionPresent: Boolean = false
     private var isCapabilityFlagsPassword: Boolean = false
@@ -194,11 +197,18 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                 if (it.text.isEmpty()) {
                     isClipboardFresh = false
                     currentClipboardSignature = null
+                    currentClipboardTextHash = null
                 } else {
+                    SyncClipboardCoordinator.getLatestAttachment()?.let { cachedAtt ->
+                        if (cachedAtt.updatedAtMs <= it.timestamp) {
+                            dismissedClipboardAttachmentKey.setValue(clipboardAttachmentSignature(cachedAtt))
+                        }
+                    }
                     val sig = clipboardTextSignature(it.timestamp, it.text)
                     if (!shouldShowClipboardSuggestion(sig, dismissedClipboardSuggestionKey.getValue())) {
                         isClipboardFresh = false
                         currentClipboardSignature = null
+                        currentClipboardTextHash = null
                     } else {
                         idleUi.clipboardUi.setIcon(R.drawable.ic_clipboard)
                         idleUi.clipboardUi.text.text = if (it.sensitive && clipboardMaskSensitive) {
@@ -207,6 +217,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                             it.text.replace('\n', ' ').trim().take(24)
                         }
                         currentClipboardSignature = sig
+                        currentClipboardTextHash = SyncClipboardHash.hashText(it.text)
                         isClipboardFresh = true
                     }
                 }
@@ -224,12 +235,18 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                         pendingRemoteAttachment = null
                         isClipboardFresh = false
                         currentClipboardSignature = null
+                        currentClipboardTextHash = null
                         evalIdleUiState()
                     }
                     return@launch
                 }
                 val sig = clipboardAttachmentSignature(attachment)
-                if (!shouldShowClipboardSuggestion(sig, dismissedClipboardAttachmentKey.getValue())) {
+                if (!shouldShowAttachmentSuggestion(
+                        attachment = attachment,
+                        dismissedSignature = dismissedClipboardAttachmentKey.getValue(),
+                        dismissedHash = prefs.internal.lastDismissedAttachmentHash.getValue()
+                    )
+                ) {
                     return@launch
                 }
                 pendingRemoteAttachment = attachment
@@ -239,6 +256,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                 )
                 idleUi.clipboardUi.text.text = "$prefix ${attachment.fileName}".take(24)
                 currentClipboardSignature = sig
+                currentClipboardTextHash = null
                 isClipboardFresh = true
                 evalIdleUiState()
             }
@@ -250,25 +268,34 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
             if (!it) {
                 isClipboardFresh = false
                 currentClipboardSignature = null
+                currentClipboardTextHash = null
                 pendingRemoteAttachment = null
                 evalIdleUiState()
             }
         }
 
     private fun dismissCurrentClipboardSuggestion() {
-        val isAttachment = pendingRemoteAttachment != null ||
-            currentClipboardSignature?.startsWith("file:") == true
-        currentClipboardSignature?.let { sig ->
-            if (sig.isNotEmpty()) {
-                if (isAttachment) {
-                    dismissedClipboardAttachmentKey.setValue(sig)
-                } else {
-                    dismissedClipboardSuggestionKey.setValue(sig)
-                }
+        val attachment = pendingRemoteAttachment
+        val textHash = currentClipboardTextHash
+        val sig = currentClipboardSignature
+        val isAttachment = attachment != null || sig?.startsWith("file:") == true
+        if (!sig.isNullOrEmpty()) {
+            if (isAttachment) {
+                dismissedClipboardAttachmentKey.setValue(sig)
+            } else {
+                dismissedClipboardSuggestionKey.setValue(sig)
             }
+        }
+        if (isAttachment) {
+            attachment?.hash?.takeIf { it.isNotBlank() }?.let {
+                SyncClipboardCoordinator.markAttachmentDismissed(it)
+            }
+        } else if (!textHash.isNullOrBlank()) {
+            SyncClipboardCoordinator.markTextDismissed(textHash)
         }
         isClipboardFresh = false
         currentClipboardSignature = null
+        currentClipboardTextHash = null
         pendingRemoteAttachment = null
         evalIdleUiState()
     }
@@ -510,8 +537,12 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         val preferAttachment = lastAttachment != null &&
             (lastText == null || lastAttachment.updatedAtMs >= lastText.timestamp)
         if (preferAttachment) {
-            val sig = clipboardAttachmentSignature(lastAttachment)
-            if (shouldShowClipboardSuggestion(sig, dismissedClipboardAttachmentKey.getValue())) {
+            if (shouldShowAttachmentSuggestion(
+                    attachment = lastAttachment,
+                    dismissedSignature = dismissedClipboardAttachmentKey.getValue(),
+                    dismissedHash = prefs.internal.lastDismissedAttachmentHash.getValue()
+                )
+            ) {
                 onRemoteAttachmentListener.onAttachmentUpdate(lastAttachment)
             }
         } else if (lastText != null) {
@@ -709,7 +740,26 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         }
 
         fun clipboardAttachmentSignature(attachment: SyncClipboardCoordinator.RemoteAttachment): String {
-            return "file:${attachment.updatedAtMs}:${attachment.fileName}:${attachment.size}"
+            val normalizedHash = attachment.hash.trim().uppercase(Locale.ROOT)
+            if (normalizedHash.isNotEmpty()) {
+                return "file:hash:$normalizedHash"
+            }
+            return "file:meta:${attachment.fileName}:${attachment.size}"
+        }
+
+        fun shouldShowAttachmentSuggestion(
+            attachment: SyncClipboardCoordinator.RemoteAttachment,
+            dismissedSignature: String,
+            dismissedHash: String
+        ): Boolean {
+            val sig = clipboardAttachmentSignature(attachment)
+            if (!shouldShowClipboardSuggestion(sig, dismissedSignature)) return false
+            val normHash = attachment.hash.trim().uppercase(Locale.ROOT)
+            val normDismissed = dismissedHash.trim().uppercase(Locale.ROOT)
+            if (normHash.isNotEmpty() && normDismissed.isNotEmpty() && normHash == normDismissed) {
+                return false
+            }
+            return true
         }
 
         fun shouldShowClipboardSuggestion(signature: String, dismissedSignature: String): Boolean {

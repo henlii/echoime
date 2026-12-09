@@ -239,10 +239,43 @@ class EchoVoiceAndAiTest {
             hash = "ABCDEF123456",
             updatedAtMs = 5000L
         )
-        val diskAttachment = memAttachment.copy(hash = "")
+        val redownloadedAttachment = memAttachment.copy(updatedAtMs = 9000L, hash = "abcdef123456")
+        val differentHashAttachment = memAttachment.copy(hash = "999999999999")
+        val diskFallbackA = memAttachment.copy(hash = "", updatedAtMs = 5000L)
+        val diskFallbackB = memAttachment.copy(hash = "", updatedAtMs = 9000L)
+
+        val attSig = org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardAttachmentSignature(memAttachment)
         assertEquals(
-            org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardAttachmentSignature(memAttachment),
-            org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardAttachmentSignature(diskAttachment)
+            attSig,
+            org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardAttachmentSignature(redownloadedAttachment)
+        )
+        assertTrue(
+            attSig != org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardAttachmentSignature(differentHashAttachment)
+        )
+        assertEquals(
+            org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardAttachmentSignature(diskFallbackA),
+            org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardAttachmentSignature(diskFallbackB)
+        )
+        assertTrue(
+            !org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.shouldShowAttachmentSuggestion(
+                redownloadedAttachment,
+                dismissedSignature = attSig,
+                dismissedHash = ""
+            )
+        )
+        assertTrue(
+            !org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.shouldShowAttachmentSuggestion(
+                redownloadedAttachment,
+                dismissedSignature = "",
+                dismissedHash = "ABCDEF123456"
+            )
+        )
+        assertTrue(
+            org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.shouldShowAttachmentSuggestion(
+                differentHashAttachment,
+                dismissedSignature = attSig,
+                dismissedHash = "ABCDEF123456"
+            )
         )
     }
 

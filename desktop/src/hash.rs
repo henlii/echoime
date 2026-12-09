@@ -49,6 +49,14 @@ pub fn hash_file(file_name: &str, path: &Path) -> io::Result<String> {
     Ok(hash_file_from_content_hash(file_name, &content_hash))
 }
 
+pub fn deterministic_png_attachment_name_and_hash(png_bytes: &[u8]) -> (String, String) {
+    let content_hash = sha256_hex_upper_bytes(png_bytes);
+    let short = &content_hash[..content_hash.len().min(12)];
+    let name = format!("echoime_{short}.png");
+    let file_hash = hash_file_from_content_hash(&name, &content_hash);
+    (name, file_hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +71,19 @@ mod tests {
         let combined = hash_file_from_content_hash("demo.txt", &content_hash);
         assert_eq!(combined.len(), 64);
         assert!(combined.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+    }
+
+    #[test]
+    fn deterministic_png_name_and_hash_are_stable() {
+        let (name1, hash1) = deterministic_png_attachment_name_and_hash(b"png-bytes-1");
+        let (name2, hash2) = deterministic_png_attachment_name_and_hash(b"png-bytes-1");
+        let (name3, hash3) = deterministic_png_attachment_name_and_hash(b"png-bytes-2");
+        assert_eq!(name1, name2);
+        assert_eq!(hash1, hash2);
+        assert!(name1.starts_with("echoime_") && name1.ends_with(".png"));
+        assert_eq!(hash1.len(), 64);
+        assert!(hash1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+        assert_ne!(name1, name3);
+        assert_ne!(hash1, hash3);
     }
 }

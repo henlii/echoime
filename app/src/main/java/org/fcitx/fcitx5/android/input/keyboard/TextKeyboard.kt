@@ -81,12 +81,12 @@ class TextKeyboard(
                 BackspaceKey()
             ),
             listOf(
-                LayoutSwitchKey("123", NumberKeyboard.Name, 0.14f),
-                EmojiSymbolKey(0.105f),
-                PeriodCommaKey(0.105f, KeyDef.Appearance.Variant.Normal),
+                SymbolSwitchKey("符", 0.115f, KeyDef.Appearance.Variant.Alternative),
+                LayoutSwitchKey("123", NumberKeyboard.Name, 0.115f, KeyDef.Appearance.Variant.Alternative),
+                PeriodCommaKey(0.10f, KeyDef.Appearance.Variant.Normal),
                 SpaceKey(),
-                LanguageKey(0.12f, KeyDef.Appearance.Variant.Normal),
-                TextReturnKey(0.20f)
+                LanguageKey(0.12f, KeyDef.Appearance.Variant.Alternative),
+                TextReturnKey(0.205f)
             )
         )
     }
@@ -114,6 +114,8 @@ class TextKeyboard(
     private val keepLettersUppercase by AppPrefs.getInstance().keyboard.keepLettersUppercase
 
     init {
+        caps.layoutMarginRight = 0.10f
+        backspace.layoutMarginLeft = 0.10f
         updateLangSwitchKey(showLangSwitchKey.getValue())
         showLangSwitchKey.registerOnChangeListener(showLangSwitchKeyListener)
         updateSpaceAppearance()
@@ -225,7 +227,7 @@ class TextKeyboard(
         } else {
             R.drawable.ic_echo_lang_en_24
         }
-        lang.img.imageTintList = ColorStateList.valueOf(theme.keyTextColor)
+        lang.img.imageTintList = ColorStateList.valueOf(theme.altKeyTextColor)
         updatePeriodCommaKey()
         if (capsState != CapsState.None) {
             resetCapsState()

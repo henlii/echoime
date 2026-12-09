@@ -17,6 +17,11 @@ EchoIME（回响输入法）以 GNU General Public License v3.0（见根目录 `
   - 上游仓库：https://github.com/rime/librime
   - 上游许可：BSD-3-Clause（各第三方依赖保留其原始许可）
 
+- **Weasel（小狼毫）**
+  - 上游仓库：https://github.com/rime/weasel
+  - 上游许可：GPL-3.0
+  - 使用方式：Windows 端 TSF 接入层（`desktop/tsf/`）的按键映射、组合文本编辑会话、光标定位与命名管道安全属性设计参考并派生自 `rime/weasel` 的 `WeaselTSF` 与 `WeaselIPCServer`。
+
 ## 2. 词库与同步协议参考
 
 - **rime-ice（雾凇拼音）**

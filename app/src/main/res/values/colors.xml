@@ -8,22 +8,26 @@
     <color name="grey_400">#BDBDBD</color>
     <color name="grey_700">#616161</color>
 
-    <!-- EchoIME 浅色界面色彩体系 -->
-    <color name="echo_brand">#07C160</color>
-    <color name="echo_brand_pressed">#06AD56</color>
-    <color name="echo_brand_soft">#E7F8EE</color>
-    <color name="echo_brand_on_soft">#047A3C</color>
-    <color name="echo_canvas">#F4F5F7</color>
+    <!-- EchoIME 浅色界面色彩体系（钴蓝品牌色） -->
+    <color name="echo_brand">#2563EB</color>
+    <color name="echo_brand_pressed">#1D4ED8</color>
+    <color name="echo_brand_soft">#EFF6FF</color>
+    <color name="echo_brand_on_soft">#1D4ED8</color>
+    <color name="echo_canvas">#F3F5F9</color>
     <color name="echo_surface">#FFFFFF</color>
-    <color name="echo_surface_subtle">#F7F9FA</color>
-    <color name="echo_border">#E6E9ED</color>
-    <color name="echo_divider">#ECEFF2</color>
-    <color name="echo_text_primary">#1A1C1E</color>
-    <color name="echo_text_secondary">#6B7280</color>
-    <color name="echo_icon_tint">#3C4043</color>
-    <color name="echo_illus_bg">#EEF7F2</color>
+    <color name="echo_surface_subtle">#F8FAFC</color>
+    <color name="echo_border">#E5EAF1</color>
+    <color name="echo_divider">#EEF1F6</color>
+    <color name="echo_text_primary">#111827</color>
+    <color name="echo_text_secondary">#64748B</color>
+    <color name="echo_icon_tint">#475569</color>
+    <color name="echo_chevron">#CBD5E1</color>
+    <color name="echo_hero_grad_start">#F0F6FF</color>
+    <color name="echo_hero_grad_end">#FFFFFF</color>
+    <color name="echo_hero_border">#DBEAFE</color>
+    <color name="echo_illus_bg">#EFF6FF</color>
     <color name="echo_illus_card">#FFFFFF</color>
-    <color name="echo_illus_stroke">#CBE5D6</color>
+    <color name="echo_illus_stroke">#BFDBFE</color>
     <color name="echo_illus_muted">#9AA4B2</color>
     <color name="echo_illus_accent_blue">#3B82F6</color>
     <color name="echo_illus_accent_amber">#F59E0B</color>

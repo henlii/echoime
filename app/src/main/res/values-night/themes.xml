@@ -18,6 +18,7 @@
         <item name="android:windowLightStatusBar" tools:targetApi="m">false</item>
         <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">false</item>
         <item name="alertDialogTheme">@style/Theme.EchoAlertDialog</item>
+        <item name="preferenceTheme">@style/Theme.EchoPreferenceOverlay</item>
         <item name="colorLogFatal">@color/red_A700</item>
         <item name="colorLogError">@color/red_400</item>
         <item name="colorLogWarning">@color/yellow_500</item>

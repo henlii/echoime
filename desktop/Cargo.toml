@@ -1,6 +1,9 @@
+[workspace]
+members = ["core"]
+
 [package]
 name = "echoime-companion"
-version = "0.3.0"
+version = "0.4.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "EchoIME desktop app with native Slint UI, Weasel appearance & Wanxiang grammar, online/offline ASR & LLM AI assistant, Rime WebDAV sync, SyncClipboard, and file transfer"
@@ -8,36 +11,49 @@ description = "EchoIME desktop app with native Slint UI, Weasel appearance & Wan
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+echoime-core = { path = "core" }
 quick-xml = "0.37"
-rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 sha2 = "0.10"
-slint = { version = "1", default-features = false, features = [
-    "compat-1-2",
-    "std",
-    "backend-winit",
-    "renderer-femtovg",
-    "renderer-software",
-    "accessibility",
-] }
-tiny_http = "0.12"
 url = "2.5"
 
-[build-dependencies]
-slint-build = "1"
+[dev-dependencies]
+rand = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-numerics = "0.3"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

@@ -5,6 +5,7 @@
 package org.fcitx.fcitx5.android.input.status
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -21,6 +22,7 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.Action
@@ -29,7 +31,9 @@ import org.fcitx.fcitx5.android.daemon.launchOnReady
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.echoime.ui.EchoToolbarCatalog
+import org.fcitx.fcitx5.android.echoime.update.EchoUpdateManager
 import org.fcitx.fcitx5.android.echoime.voice.EchoVoiceController
+import org.fcitx.fcitx5.android.ui.main.MainActivity
 import org.fcitx.fcitx5.android.input.FcitxInputMethodService
 import org.fcitx.fcitx5.android.input.broadcast.InputBroadcastReceiver
 import org.fcitx.fcitx5.android.input.dependency.fcitx
@@ -67,6 +71,7 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     private var allItems: List<EchoToolbarCatalog.ToolbarItem> = emptyList()
     private var pinnedIds: List<String> = emptyList()
     private var editMode: Boolean = false
+    private var updateCollectJob: Job? = null
     var popupMenu: PopupMenu? = null
 
     private fun savePinnedIds(newIds: List<String>) {
@@ -257,13 +262,123 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
         }
     }
 
+    private val updateBannerTitle by lazy {
+        TextView(context).apply {
+            textSize = 12.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(theme.keyTextColor)
+            maxLines = 1
+        }
+    }
+
+    private val updateBanner by lazy {
+        LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(context.dp(12), context.dp(6), context.dp(8), context.dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = context.dp(10f)
+                setColor(theme.keyBackgroundColor)
+                setStroke(maxOf(1, context.dp(1)), theme.dividerColor)
+            }
+            addView(
+                ImageView(context).apply {
+                    setImageResource(R.drawable.ic_baseline_download_24)
+                    imageTintList = ColorStateList.valueOf(theme.genericActiveBackgroundColor)
+                },
+                LinearLayout.LayoutParams(context.dp(16), context.dp(16)).apply {
+                    marginEnd = context.dp(6)
+                }
+            )
+            addView(
+                updateBannerTitle,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            addView(
+                TextView(context).apply {
+                    text = context.getString(R.string.echo_update_one_tap)
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(theme.genericActiveForegroundColor)
+                    setPadding(context.dp(10), context.dp(4), context.dp(10), context.dp(4))
+                    background = GradientDrawable().apply {
+                        cornerRadius = context.dp(999f)
+                        setColor(theme.genericActiveBackgroundColor)
+                    }
+                    setOnClickListener {
+                        service.requestHideSelf(0)
+                        val intent = Intent(context, MainActivity::class.java).apply {
+                            action = Intent.ACTION_RUN
+                            putExtra(MainActivity.EXTRA_START_UPDATE, true)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                    }
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = context.dp(4) }
+            )
+            addView(
+                TextView(context).apply {
+                    text = "×"
+                    textSize = 15f
+                    setTextColor(theme.candidateCommentColor)
+                    setPadding(context.dp(6), context.dp(2), context.dp(4), context.dp(2))
+                    setOnClickListener {
+                        EchoUpdateManager.availableUpdate.value?.let {
+                            EchoUpdateManager.skipVersion(it.versionCode)
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    private val normalContainer by lazy {
+        LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                updateBanner,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = context.dp(8)
+                    marginEnd = context.dp(8)
+                    topMargin = context.dp(6)
+                    bottomMargin = context.dp(2)
+                }
+            )
+            addView(
+                normalGridView,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
+            )
+        }
+    }
+
+    private fun refreshUpdateBanner(upd: EchoUpdateManager.AvailableUpdate?) {
+        if (upd != null && !editMode) {
+            updateBannerTitle.text = context.getString(R.string.echo_update_banner_title, upd.versionName)
+            updateBanner.visibility = View.VISIBLE
+        } else {
+            updateBanner.visibility = View.GONE
+        }
+    }
+
     val view: FrameLayout by lazy {
         FrameLayout(context).apply {
             if (!keyBorder) {
                 backgroundColor = theme.barColor
             }
             addView(
-                normalGridView,
+                normalContainer,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
@@ -388,8 +503,9 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
 
     private fun setEditMode(enabled: Boolean) {
         editMode = enabled
-        normalGridView.visibility = if (enabled) View.GONE else View.VISIBLE
+        normalContainer.visibility = if (enabled) View.GONE else View.VISIBLE
         editContainer.visibility = if (enabled) View.VISIBLE else View.GONE
+        refreshUpdateBanner(EchoUpdateManager.availableUpdate.value)
         editModeButton.visibility = if (enabled) View.GONE else View.VISIBLE
         showLabelsToggleButton.visibility = if (enabled) View.VISIBLE else View.GONE
         resetButton.visibility = if (enabled) View.VISIBLE else View.GONE
@@ -432,8 +548,15 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     override fun onCreateBarExtension() = barExtension
 
     override fun onAttached() {
+        EchoUpdateManager.ensureInitialized(context)
         setEditMode(false)
         refreshAllLists()
+        updateCollectJob?.cancel()
+        updateCollectJob = service.lifecycleScope.launch {
+            EchoUpdateManager.availableUpdate.collect { upd ->
+                refreshUpdateBanner(upd)
+            }
+        }
         fcitx.launchOnReady {
             val data = it.statusArea()
             service.lifecycleScope.launch {
@@ -443,6 +566,8 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
     }
 
     override fun onDetached() {
+        updateCollectJob?.cancel()
+        updateCollectJob = null
         popupMenu?.dismiss()
         popupMenu = null
     }

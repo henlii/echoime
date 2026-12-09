@@ -167,8 +167,8 @@ class EchoVoiceAndAiTest {
         assertEquals(1.0f, layout[0].sumOf { it.appearance.percentWidth.toDouble() }.toFloat(), 0.001f)
         assertEquals(0.9f, layout[1].sumOf { it.appearance.percentWidth.toDouble() }.toFloat(), 0.001f)
         assertEquals(1.0f, layout[2].sumOf { it.appearance.percentWidth.toDouble() }.toFloat(), 0.001f)
-        // Row 4: SpaceKey uses 0f (fill remaining), non-space keys sum to 0.67f leaving 0.33f
-        assertEquals(0.67f, layout[3].sumOf { it.appearance.percentWidth.toDouble() }.toFloat(), 0.001f)
+        // Row 4: SpaceKey uses 0f (fill remaining), non-space keys sum to 0.655f leaving 0.345f
+        assertEquals(0.655f, layout[3].sumOf { it.appearance.percentWidth.toDouble() }.toFloat(), 0.001f)
 
         val asciiSwipe = AlphabetKey("A", "-").behaviors
             .filterIsInstance<KeyDef.Behavior.Swipe>().single().action
@@ -185,6 +185,65 @@ class EchoVoiceAndAiTest {
         assertEquals("Q", (swipeDown as KeyAction.FcitxKeyAction).act)
 
         assertTrue(CapsKey().behaviors.none { it is KeyDef.Behavior.DoubleTap })
+    }
+
+    @Test
+    fun clipboardSuggestionDedupPreventsRetriggerForSameContent() {
+        val sigA = org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardTextSignature(1000L, "hello-token-123")
+        val sigASame = org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardTextSignature(1000L, "hello-token-123")
+        val sigARecopied = org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardTextSignature(2000L, "hello-token-123")
+        val sigB = org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardTextSignature(2000L, "new-content-456")
+
+        assertEquals(sigA, sigASame)
+        assertTrue(!sigA.contains("hello-token-123"))
+        assertTrue(
+            org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.shouldShowClipboardSuggestion(sigA, "")
+        )
+        assertTrue(
+            !org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.shouldShowClipboardSuggestion(sigASame, sigA)
+        )
+        assertTrue(
+            org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.shouldShowClipboardSuggestion(sigARecopied, sigA)
+        )
+        assertTrue(
+            org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.shouldShowClipboardSuggestion(sigB, sigA)
+        )
+
+        assertEquals(
+            2500L,
+            org.fcitx.fcitx5.android.data.clipboard.resolveRefreshedClipboardTimestamp(2500L, 1000L, nowMs = 3000L)
+        )
+        assertEquals(
+            1000L,
+            org.fcitx.fcitx5.android.data.clipboard.resolveRefreshedClipboardTimestamp(1000L, 1000L, nowMs = 3000L)
+        )
+        assertEquals(
+            1000L,
+            org.fcitx.fcitx5.android.data.clipboard.resolveRefreshedClipboardTimestamp(500L, 1000L, nowMs = 3000L)
+        )
+        assertEquals(
+            3000L,
+            org.fcitx.fcitx5.android.data.clipboard.resolveRefreshedClipboardTimestamp(0L, 1000L, nowMs = 3000L)
+        )
+        assertEquals(
+            1001L,
+            org.fcitx.fcitx5.android.data.clipboard.resolveRefreshedClipboardTimestamp(0L, 1000L, nowMs = 800L)
+        )
+
+        val memAttachment = org.fcitx.fcitx5.android.echoime.sync.SyncClipboardCoordinator.RemoteAttachment(
+            fileName = "demo.png",
+            localFile = java.io.File("/tmp/demo.png"),
+            mimeType = "image/png",
+            size = 1024L,
+            isImage = true,
+            hash = "ABCDEF123456",
+            updatedAtMs = 5000L
+        )
+        val diskAttachment = memAttachment.copy(hash = "")
+        assertEquals(
+            org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardAttachmentSignature(memAttachment),
+            org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.clipboardAttachmentSignature(diskAttachment)
+        )
     }
 
     @Test

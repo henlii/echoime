@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
  */
+use crate::clipboard_history::{ClipboardHistoryItem, ClipboardHistoryStore};
 use crate::config::{data_dir, AppConfig};
 use crate::failover::EndpointConfig;
 use crate::sync_clipboard::{CachedAttachment, PendingLargeAttachment};
@@ -73,7 +74,6 @@ impl Default for LoopGuard {
 pub struct AppState {
     pub config_path: PathBuf,
     pub config: RwLock<AppConfig>,
-    pub session_token: String,
     pub paused: AtomicBool,
     pub shutdown: AtomicBool,
 
@@ -105,14 +105,23 @@ pub struct AppState {
     pub ai_busy: AtomicBool,
     pub ai_cancel: AtomicBool,
     pub last_foreground_hwnd: AtomicIsize,
+
+    // 桌面 3 期：内置独立 librime 引擎与命名管道句柄、本地剪贴板历史
+    pub builtin_ime: RwLock<Option<crate::ime_server::BuiltinImeHandle>>,
+    pub clipboard_history: Mutex<ClipboardHistoryStore>,
+
+    // 自动更新运行时状态
+    pub available_update: RwLock<Option<crate::updater::AvailableUpdate>>,
+    pub update_status: RwLock<String>,
+    pub update_download_progress: RwLock<Option<crate::updater::UpdateDownloadProgress>>,
+    pub update_cancel: AtomicBool,
 }
 
 impl AppState {
-    pub fn new(config_path: PathBuf, config: AppConfig, session_token: String) -> Arc<Self> {
+    pub fn new(config_path: PathBuf, config: AppConfig) -> Arc<Self> {
         Arc::new(Self {
             config_path,
             config: RwLock::new(config),
-            session_token,
             paused: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             sc_healthy: AtomicBool::new(false),
@@ -140,6 +149,14 @@ impl AppState {
             ai_busy: AtomicBool::new(false),
             ai_cancel: AtomicBool::new(false),
             last_foreground_hwnd: AtomicIsize::new(0),
+            builtin_ime: RwLock::new(None),
+            clipboard_history: Mutex::new(ClipboardHistoryStore::load_or_default(
+                &data_dir().join("clipboard_history.json"),
+            )),
+            available_update: RwLock::new(None),
+            update_status: RwLock::new("当前已是最新版本".to_string()),
+            update_download_progress: RwLock::new(None),
+            update_cancel: AtomicBool::new(false),
         })
     }
 
@@ -157,6 +174,17 @@ impl AppState {
 
     pub fn sc_cache_dir(&self) -> PathBuf {
         data_dir().join("cache").join("syncclipboard")
+    }
+
+    pub fn clipboard_history_path(&self) -> PathBuf {
+        data_dir().join("clipboard_history.json")
+    }
+
+    pub fn record_clipboard_item(&self, item: ClipboardHistoryItem) {
+        if let Ok(mut store) = self.clipboard_history.lock() {
+            store.record_entry(item);
+            let _ = store.save_atomic(&self.clipboard_history_path());
+        }
     }
 
     pub fn log(&self, msg: impl AsRef<str>) {

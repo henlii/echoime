@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_AUTO_SYNC_MAX_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_MANUAL_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
-pub const DEFAULT_UI_PORT: u16 = 18533;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,14 +67,14 @@ pub struct AppConfig {
     pub inbox_poll_interval_sec: u64,
     #[serde(default)]
     pub downloads_dir: String,
-    #[serde(default = "default_ui_port")]
-    pub ui_port: u16,
 
     // 桌面 2 期：全局热键、在线/离线 ASR、LLM 与万象语法
     #[serde(default = "default_voice_hotkey")]
     pub voice_hotkey: String,
     #[serde(default = "default_ai_hotkey")]
     pub ai_hotkey: String,
+    #[serde(default = "default_clipboard_hotkey")]
+    pub clipboard_hotkey: String,
 
     #[serde(default = "default_asr_mode")]
     pub asr_mode: String,
@@ -124,11 +123,51 @@ pub struct AppConfig {
     pub active_asr_preset_id: String,
     #[serde(default)]
     pub active_llm_preset_id: String,
+    #[serde(default)]
+    pub model_providers: Vec<crate::ai_client::ModelProviderConfig>,
+    #[serde(default)]
+    pub active_llm_provider_id: String,
+    #[serde(default)]
+    pub active_asr_provider_id: String,
 
     #[serde(default)]
     pub model_mirror_prefix: String,
     #[serde(default)]
     pub active_grammar_id: String,
+
+    // 桌面独立输入法 2 期：微信风候选窗、光标旁中/英胶囊与悬浮迷你状态栏
+    #[serde(default = "default_ime_theme_id")]
+    pub ime_theme_id: String,
+    #[serde(default = "default_true")]
+    pub ime_horizontal: bool,
+    #[serde(default = "default_ime_font_size")]
+    pub ime_font_size: u32,
+    #[serde(default = "default_true")]
+    pub ime_show_floating_bar: bool,
+    #[serde(default = "default_true")]
+    pub ime_show_mode_pill: bool,
+    #[serde(default = "default_neg_one")]
+    pub ime_floating_bar_x: i32,
+    #[serde(default = "default_neg_one")]
+    pub ime_floating_bar_y: i32,
+    #[serde(default)]
+    pub ime_show_extra_tray_icon: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+
+    // 自动更新设置
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub update_manifest_url: String,
+    #[serde(default)]
+    pub skipped_update_version: String,
+    #[serde(default)]
+    pub last_update_check_ms: u64,
+    #[serde(default)]
+    pub last_notified_update_version: String,
+    #[serde(default)]
+    pub cached_update: Option<crate::updater::AvailableUpdate>,
 }
 
 fn default_true() -> bool {
@@ -146,14 +185,14 @@ fn default_rime_interval_min() -> u64 {
 fn default_inbox_poll_sec() -> u64 {
     15
 }
-fn default_ui_port() -> u16 {
-    DEFAULT_UI_PORT
-}
 fn default_voice_hotkey() -> String {
     "alt+v".to_string()
 }
 fn default_ai_hotkey() -> String {
     "alt+q".to_string()
+}
+fn default_clipboard_hotkey() -> String {
+    "alt+c".to_string()
 }
 fn default_asr_mode() -> String {
     "online".to_string()
@@ -163,6 +202,15 @@ fn default_asr_language() -> String {
 }
 fn default_ai_timeout_sec() -> u64 {
     25
+}
+fn default_ime_theme_id() -> String {
+    "auto".to_string()
+}
+fn default_ime_font_size() -> u32 {
+    16
+}
+fn default_neg_one() -> i32 {
+    -1
 }
 pub fn default_llm_system_prompt() -> String {
     "你是中文语音输入润色助手。修正同音错字、去除口语停顿与重复词、补全恰当标点，严格保持原意不变，只输出最终文本，不要解释。".to_string()
@@ -197,9 +245,9 @@ impl Default for AppConfig {
             rime_sync_dir: String::new(),
             inbox_poll_interval_sec: default_inbox_poll_sec(),
             downloads_dir: String::new(),
-            ui_port: DEFAULT_UI_PORT,
             voice_hotkey: default_voice_hotkey(),
             ai_hotkey: default_ai_hotkey(),
+            clipboard_hotkey: default_clipboard_hotkey(),
             asr_mode: default_asr_mode(),
             asr_primary_url: String::new(),
             asr_backup_url: String::new(),
@@ -223,8 +271,26 @@ impl Default for AppConfig {
             online_presets_json: String::new(),
             active_asr_preset_id: String::new(),
             active_llm_preset_id: String::new(),
+            model_providers: Vec::new(),
+            active_llm_provider_id: String::new(),
+            active_asr_provider_id: String::new(),
             model_mirror_prefix: String::new(),
             active_grammar_id: String::new(),
+            ime_theme_id: default_ime_theme_id(),
+            ime_horizontal: true,
+            ime_font_size: default_ime_font_size(),
+            ime_show_floating_bar: true,
+            ime_show_mode_pill: true,
+            ime_floating_bar_x: -1,
+            ime_floating_bar_y: -1,
+            ime_show_extra_tray_icon: false,
+            onboarding_completed: false,
+            auto_check_updates: true,
+            update_manifest_url: String::new(),
+            skipped_update_version: String::new(),
+            last_update_check_ms: 0,
+            last_notified_update_version: String::new(),
+            cached_update: None,
         }
     }
 }
@@ -328,9 +394,6 @@ impl AppConfig {
         } else if self.inbox_poll_interval_sec > 300 {
             self.inbox_poll_interval_sec = 300;
         }
-        if self.ui_port == 0 {
-            self.ui_port = DEFAULT_UI_PORT;
-        }
         if self.device_id.trim().is_empty() {
             if let Some(id) = read_weasel_installation_id() {
                 self.device_id = id;
@@ -371,9 +434,21 @@ impl AppConfig {
             "alt+q" | "ctrl+shift+a" | "f10" | "off" => ah,
             _ => default_ai_hotkey(),
         };
+        let ch = self.clipboard_hotkey.trim().to_ascii_lowercase();
+        self.clipboard_hotkey = match ch.as_str() {
+            "alt+c" | "ctrl+shift+h" | "f8" | "off" => ch,
+            _ => default_clipboard_hotkey(),
+        };
         if self.llm_system_prompt.trim().is_empty() {
             self.llm_system_prompt = default_llm_system_prompt();
         }
+        self.ime_font_size = self.ime_font_size.clamp(13, 24);
+        let theme = self.ime_theme_id.trim().to_ascii_lowercase();
+        self.ime_theme_id = match theme.as_str() {
+            "auto" | "echo_auto" | "echo_light" | "echo_dark" | "echo_wechat"
+            | "echo_wechat_dark" | "echo_wechat_auto" => theme,
+            _ => default_ime_theme_id(),
+        };
     }
 
     pub fn load_or_default(path: &Path) -> Self {
@@ -535,5 +610,22 @@ installation_id: "pc-win-01"
 sync_dir: "C:/Users/demo/AppData/Roaming/Rime/sync"
 "#;
         assert_eq!(parse_installation_id(yaml).as_deref(), Some("pc-win-01"));
+    }
+
+    #[test]
+    fn legacy_config_json_loads_phase2_ime_defaults() {
+        let mut cfg: AppConfig = serde_json::from_str(r#"{"deviceId":"pc-test-01"}"#).unwrap();
+        cfg.resolve_defaults();
+        assert_eq!(cfg.ime_theme_id, "auto");
+        assert!(cfg.ime_horizontal);
+        assert_eq!(cfg.ime_font_size, 16);
+        assert!(cfg.ime_show_floating_bar);
+        assert!(cfg.ime_show_mode_pill);
+        assert_eq!(cfg.ime_floating_bar_x, -1);
+        assert_eq!(cfg.ime_floating_bar_y, -1);
+        assert_eq!(cfg.clipboard_hotkey, "alt+c");
+        assert!(!cfg.onboarding_completed);
+        assert!(cfg.auto_check_updates);
+        assert!(cfg.update_manifest_url.is_empty());
     }
 }

@@ -2,21 +2,28 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
  */
+#![recursion_limit = "256"]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod ai_client;
+mod candidate_window;
+mod clipboard_history;
 mod config;
+mod d2d_layered;
 mod failover;
 mod hash;
+mod ime_server;
 mod models;
-mod native_ui;
+mod overlay_popups;
 mod rime_sync;
+mod settings_bridge;
 mod state;
 mod sync_clipboard;
 mod transfer;
+mod updater;
 mod weasel_config;
-mod web_ui;
 mod webdav;
+mod webview_window;
 
 #[cfg(windows)]
 #[path = "win_platform.rs"]
@@ -25,14 +32,18 @@ mod platform;
 #[path = "platform_stub.rs"]
 mod platform;
 
-use crate::config::{data_dir, default_config_path, AppConfig};
+use crate::clipboard_history::{make_text_preview, ClipboardEntryKind, ClipboardHistoryItem};
+use crate::config::{default_config_path, AppConfig};
 use crate::hash::{hash_file, hash_text};
+use crate::overlay_popups::{
+    ClipboardPopupSnapshot, MiniAiSnapshot, ModernMenuItem, ModernMenuSnapshot, OverlayAction,
+    VoiceWavePhase,
+};
 use crate::platform::{ClipboardContent, TrayAction};
 use crate::rime_sync::sync_rime_webdav;
 use crate::state::AppState;
 use crate::sync_clipboard::{now_ms, CachedAttachment, PullOutcome, SyncClipboardClient};
 use crate::transfer::TransferEngine;
-use rand::RngCore;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -40,51 +51,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn generate_session_token() -> String {
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn token_file_path() -> PathBuf {
-    data_dir().join("session.token")
-}
-
-fn forward_to_running_instance(port: u16, send_files: &[String]) {
-    let token = fs::read_to_string(token_file_path()).unwrap_or_default();
-    let token = token.trim();
-    if token.is_empty() {
-        return;
-    }
-    if let Ok(client) = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-    {
-        if !send_files.is_empty() {
-            let _ = client
-                .post(format!("http://127.0.0.1:{port}/api/queue-send"))
-                .header("X-EchoIME-Token", token)
-                .json(&serde_json::json!({ "paths": send_files }))
-                .send();
-        }
-        let _ = client
-            .post(format!("http://127.0.0.1:{port}/api/open-ui"))
-            .header("X-EchoIME-Token", token)
-            .send();
-    }
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut config_path = default_config_path();
     let mut sync_rime_once = false;
     let mut open_ui_on_start = false;
-    let mut open_web_ui_on_start = false;
+    let mut after_update = false;
     let mut send_files: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -102,8 +74,8 @@ fn main() {
                 open_ui_on_start = true;
                 i += 1;
             }
-            "--web-ui" => {
-                open_web_ui_on_start = true;
+            "--after-update" => {
+                after_update = true;
                 i += 1;
             }
             "--send" => {
@@ -126,6 +98,7 @@ fn main() {
             &cfg.device_id,
             Path::new(&cfg.rime_sync_dir),
             &cfg.weasel_deployer_path,
+            true,
         ) {
             Ok(s) => {
                 println!("{}", s.to_display_text());
@@ -138,20 +111,28 @@ fn main() {
         }
     }
 
-    // Single-instance check
-    let _single_guard = match platform::acquire_single_instance() {
-        Some(g) => g,
-        None => {
-            forward_to_running_instance(cfg.ui_port, &send_files);
-            return;
+    // Single-instance check (Win32 WM_COPYDATA forwarding, zero local TCP ports)
+    let _single_guard = {
+        let mut guard = platform::acquire_single_instance();
+        if guard.is_none() && after_update {
+            for _ in 0..15 {
+                thread::sleep(Duration::from_millis(200));
+                guard = platform::acquire_single_instance();
+                if guard.is_some() {
+                    break;
+                }
+            }
+        }
+        match guard {
+            Some(g) => g,
+            None => {
+                let _ = platform::forward_to_running_instance(&send_files);
+                return;
+            }
         }
     };
 
-    let token = generate_session_token();
-    let _ = fs::create_dir_all(data_dir());
-    let _ = fs::write(token_file_path(), &token);
-
-    let state = AppState::new(config_path, cfg, token);
+    let state = AppState::new(config_path, cfg);
     let has_queued = !send_files.is_empty();
     if has_queued {
         *state.queued_send_files.lock().unwrap() = send_files;
@@ -159,13 +140,29 @@ fn main() {
     }
     state.log("EchoIME Companion 启动");
 
-    // 1. Local Web UI server
+    // 4. Tray & clipboard action channel + Phase 3 Direct2D modern overlay popups
+    let (action_tx, action_rx) = std::sync::mpsc::channel::<TrayAction>();
+    let (ov_tx, ov_rx) = std::sync::mpsc::channel::<OverlayAction>();
     {
+        let theme_id = state.config.read().unwrap().ime_theme_id.clone();
+        overlay_popups::start_overlay_popups_thread(theme_id, ov_tx);
         let st = state.clone();
-        thread::spawn(move || web_ui::start_web_ui_server(st));
+        let atx = action_tx.clone();
+        thread::spawn(move || handle_overlay_actions(st, atx, ov_rx));
     }
 
-    // 2. SyncClipboard background poller
+    // 0. 后台静默启动内置独立 librime 引擎与 TSF 命名管道服务（避免首次冷编译雾凇阻塞托盘与热键）
+    {
+        let st = state.clone();
+        let tx = action_tx.clone();
+        thread::spawn(move || {
+            if let Some(ime_handle) = ime_server::try_start_builtin_ime(&st, tx) {
+                *st.builtin_ime.write().unwrap() = Some(ime_handle);
+            }
+        });
+    }
+
+    // 1. SyncClipboard background poller
     {
         let st = state.clone();
         thread::spawn(move || sc_poll_loop(st));
@@ -183,16 +180,10 @@ fn main() {
         thread::spawn(move || sse_event_loop(st));
     }
 
-    // 4. Tray & clipboard action handler thread
-    let (action_tx, action_rx) = std::sync::mpsc::channel::<TrayAction>();
+    // 4b. Tray & clipboard action handler thread
     {
         let st = state.clone();
         thread::spawn(move || handle_tray_actions(st, action_rx));
-    }
-
-    if open_web_ui_on_start {
-        let port = state.config.read().unwrap().ui_port;
-        platform::open_ui_window(port, &state.session_token);
     }
 
     // 5. Run Win32 tray & clipboard message loop on dedicated OS thread
@@ -201,22 +192,125 @@ fn main() {
         thread::spawn(move || platform::run_tray_and_clipboard_loop(st, action_tx));
     }
 
-    if open_ui_on_start {
-        native_ui::request_open_window(state.clone(), if has_queued { Some(4) } else { None });
+    // 5b. 自动更新后台检查线程（延迟 30s + 24h 节流，启动时恢复缓存并清理旧安装包）
+    {
+        let mut cfg_w = state.config.write().unwrap();
+        if let Some(ref cached) = cfg_w.cached_update {
+            let skipped = !cfg_w.skipped_update_version.trim().is_empty()
+                && cfg_w
+                    .skipped_update_version
+                    .trim()
+                    .trim_start_matches(['v', 'V'])
+                    .eq_ignore_ascii_case(cached.version.trim().trim_start_matches(['v', 'V']));
+            if !skipped && updater::is_newer_version(&cached.version, updater::current_app_version()) {
+                *state.available_update.write().unwrap() = Some(cached.clone());
+                *state.update_status.write().unwrap() = format!("发现新版本 v{}", cached.version);
+            } else {
+                cfg_w.cached_update = None;
+                let _ = cfg_w.save_atomic(&state.config_path);
+            }
+        }
+    }
+    if after_update {
+        thread::spawn(|| {
+            thread::sleep(Duration::from_secs(2));
+            platform::show_balloon(
+                &format!("EchoIME 已更新至 v{}", updater::current_app_version()),
+                "已自动完成升级并恢复输入法服务",
+            );
+        });
+    }
+    {
+        let st = state.clone();
+        thread::spawn(move || auto_update_loop(st));
     }
 
-    // 6. Run native Slint event loop on main thread until quit
-    let _ = slint::run_event_loop_until_quit();
+    let need_onboarding = !state.config.read().unwrap().onboarding_completed;
+    let st_ready = state.clone();
+    webview_window::run_main_ui_loop(state.clone(), move || {
+        if has_queued {
+            webview_window::request_open_settings(
+                st_ready.clone(),
+                Some("sync".into()),
+                Some("transfer".into()),
+            );
+        } else if need_onboarding {
+            webview_window::request_open_wizard(st_ready.clone());
+        } else if open_ui_on_start {
+            webview_window::request_open_settings(st_ready.clone(), Some("appearance".into()), None);
+        }
+    });
+
     state.shutdown.store(true, Ordering::Relaxed);
+    overlay_popups::shutdown_overlay_popups();
+    candidate_window::shutdown_ime_ui();
     platform::request_tray_quit();
     state.log("EchoIME Companion 已退出");
+}
+
+fn auto_update_loop(state: Arc<AppState>) {
+    updater::cleanup_obsolete_installers();
+    for _ in 0..30 {
+        if state.shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    loop {
+        if state.shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        let cfg = state.config.read().unwrap().clone();
+        let now = now_ms();
+        let due = cfg.auto_check_updates
+            && (cfg.last_update_check_ms == 0
+                || now.saturating_sub(cfg.last_update_check_ms)
+                    >= updater::UPDATE_CHECK_INTERVAL_MS);
+        if due {
+            if let Ok(found) = updater::check_for_update(&cfg, false) {
+                let mut cfg_w = state.config.write().unwrap();
+                cfg_w.last_update_check_ms = now_ms();
+                if let Some(ref upd) = found {
+                    let ver = upd.version.clone();
+                    let should_notify = cfg_w.last_notified_update_version != ver;
+                    if should_notify {
+                        cfg_w.last_notified_update_version = ver.clone();
+                    }
+                    cfg_w.cached_update = Some(upd.clone());
+                    let _ = cfg_w.save_atomic(&state.config_path);
+                    drop(cfg_w);
+                    *state.available_update.write().unwrap() = Some(upd.clone());
+                    *state.update_status.write().unwrap() = format!("发现新版本 v{ver}");
+                    settings_bridge::push_snapshot(&state);
+                    if should_notify {
+                        platform::show_balloon(
+                            &format!("EchoIME 发现新版本 v{ver}"),
+                            "打开设置中心「关于与更新」即可一键升级",
+                        );
+                    }
+                } else {
+                    cfg_w.cached_update = None;
+                    let _ = cfg_w.save_atomic(&state.config_path);
+                    drop(cfg_w);
+                    *state.available_update.write().unwrap() = None;
+                    settings_bridge::push_snapshot(&state);
+                }
+            }
+        }
+        for _ in 0..3600 {
+            if state.shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
 }
 
 fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayAction>) {
     while let Ok(action) = rx.recv() {
         match action {
             TrayAction::OpenUi => {
-                native_ui::request_open_window(state.clone(), None);
+                webview_window::request_open_settings(state.clone(), None, None);
             }
             TrayAction::OpenDownloads => {
                 let dl = PathBuf::from(&state.config.read().unwrap().downloads_dir);
@@ -226,9 +320,22 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
                 let prev = state.paused.fetch_xor(true, Ordering::Relaxed);
                 state.log(if prev { "已恢复自动同步" } else { "已暂停自动同步" });
             }
+            TrayAction::ToggleFloatingBar => {
+                let next = {
+                    let mut cfg = state.config.write().unwrap();
+                    cfg.ime_show_floating_bar = !cfg.ime_show_floating_bar;
+                    let _ = cfg.save_atomic(&state.config_path);
+                    cfg.ime_show_floating_bar
+                };
+                candidate_window::update_preferences(ime_server::prefs_from_state(&state));
+                state.log(if next { "已显示悬浮状态栏" } else { "已隐藏悬浮状态栏" });
+            }
+            TrayAction::ShowContextMenu { x, y } => {
+                show_unified_context_menu(&state, x, y);
+            }
             TrayAction::SyncRime => {
                 let st = state.clone();
-                thread::spawn(move || trigger_rime_sync(&st));
+                thread::spawn(move || trigger_rime_sync(&st, true));
             }
             TrayAction::PullClipboard => {
                 let st = state.clone();
@@ -237,21 +344,24 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
                 });
             }
             TrayAction::ClipboardChanged => {
-                if state.paused.load(Ordering::Relaxed) || state.is_clipboard_suppressed() {
+                if state.is_clipboard_suppressed() {
                     continue;
                 }
                 let cfg = state.config.read().unwrap().clone();
-                if !cfg.sc_enabled || !cfg.sc_auto_push {
+                let max_b = cfg.sc_auto_sync_max_bytes;
+                let Some(content) = platform::read_clipboard_content(max_b) else {
+                    continue;
+                };
+                // 无论是否开启云端同步，始终收录本地剪贴板历史（去重并按时间倒序）
+                record_local_clipboard_history(&state, &content);
+
+                if state.paused.load(Ordering::Relaxed) || !cfg.sc_enabled || !cfg.sc_auto_push {
                     continue;
                 }
                 let ep = state.sc_endpoint();
                 if !ep.is_configured() {
                     continue;
                 }
-                let max_b = cfg.sc_auto_sync_max_bytes;
-                let Some(content) = platform::read_clipboard_content(max_b) else {
-                    continue;
-                };
                 let push_gen = state.push_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let st = state.clone();
                 thread::spawn(move || push_local_clipboard(&st, content, max_b, push_gen));
@@ -263,18 +373,62 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
             TrayAction::AiHotkey => {
                 let hwnd = platform::get_foreground_window();
                 state.last_foreground_hwnd.store(hwnd, Ordering::Relaxed);
+                let (ax, ay) = overlay_popups::current_anchor_point();
                 let st = state.clone();
                 thread::spawn(move || {
                     if let Some(selected) = platform::capture_selected_text(&st) {
                         *st.ai_input_text.write().unwrap() = selected;
                     }
-                    native_ui::request_open_window_with_ai_refresh(st);
+                    let preview = make_text_preview(&st.ai_input_text.read().unwrap());
+                    *st.ai_output_text.write().unwrap() = String::new();
+                    *st.ai_status.write().unwrap() = String::new();
+                    overlay_popups::show_mini_ai(MiniAiSnapshot {
+                        anchor_x: ax,
+                        anchor_y: ay,
+                        input_preview: preview,
+                        active_action_id: String::new(),
+                        status_text: String::new(),
+                        output_text: String::new(),
+                        is_busy: false,
+                        is_error: false,
+                    });
                 });
+            }
+            TrayAction::ClipboardHotkey => {
+                let hwnd = platform::get_foreground_window();
+                state.last_foreground_hwnd.store(hwnd, Ordering::Relaxed);
+                let (ax, ay) = overlay_popups::current_anchor_point();
+                let items = state
+                    .clipboard_history
+                    .lock()
+                    .map(|s| s.items_sorted())
+                    .unwrap_or_default();
+                overlay_popups::show_clipboard_popup(ClipboardPopupSnapshot {
+                    anchor_x: ax,
+                    anchor_y: ay,
+                    items,
+                });
+            }
+            TrayAction::ExternalOpenOrSend(paths) => {
+                if !paths.is_empty() {
+                    if let Ok(mut q) = state.queued_send_files.lock() {
+                        q.extend(paths);
+                    }
+                    webview_window::request_open_settings(
+                        state.clone(),
+                        Some("sync".into()),
+                        Some("transfer".into()),
+                    );
+                } else {
+                    webview_window::request_open_settings(state.clone(), None, None);
+                }
             }
             TrayAction::Exit => {
                 state.shutdown.store(true, Ordering::Relaxed);
+                overlay_popups::shutdown_overlay_popups();
+                candidate_window::shutdown_ime_ui();
                 platform::request_tray_quit();
-                let _ = slint::quit_event_loop();
+                webview_window::request_quit_main_loop();
                 break;
             }
         }
@@ -288,13 +442,16 @@ pub(crate) fn handle_voice_hotkey(state: Arc<AppState>) {
         match platform::start_audio_recording() {
             Ok(()) => {
                 state.voice_recording.store(true, Ordering::Relaxed);
+                candidate_window::set_voice_recording(true);
+                overlay_popups::update_voice_overlay(VoiceWavePhase::Recording);
                 *state.voice_status.write().unwrap() = "正在录音…再按热键结束".to_string();
-                platform::show_balloon("EchoIME 语音输入", "开始录音，说完后再按一次热键自动上屏");
                 state.log("开始全局语音录音");
             }
             Err(e) => {
                 *state.voice_status.write().unwrap() = format!("录音启动失败：{e}");
-                platform::show_balloon("EchoIME 语音输入失败", &e);
+                overlay_popups::update_voice_overlay(VoiceWavePhase::Error(format!(
+                    "录音失败：{e}"
+                )));
                 state.log(format!("语音录音启动失败：{e}"));
             }
         }
@@ -302,6 +459,8 @@ pub(crate) fn handle_voice_hotkey(state: Arc<AppState>) {
     }
 
     state.voice_recording.store(false, Ordering::Relaxed);
+    candidate_window::set_voice_recording(false);
+    overlay_popups::update_voice_overlay(VoiceWavePhase::Transcribing);
     *state.voice_status.write().unwrap() = "正在识别语音…".to_string();
     let target_hwnd = state.last_foreground_hwnd.load(Ordering::Relaxed);
     thread::spawn(move || {
@@ -309,7 +468,7 @@ pub(crate) fn handle_voice_hotkey(state: Arc<AppState>) {
             Ok(w) => w,
             Err(e) => {
                 *state.voice_status.write().unwrap() = format!("停止录音失败：{e}");
-                platform::show_balloon("EchoIME 语音输入", &e);
+                overlay_popups::update_voice_overlay(VoiceWavePhase::Error(e));
                 return;
             }
         };
@@ -323,6 +482,7 @@ pub(crate) fn handle_voice_hotkey(state: Arc<AppState>) {
             Ok(text) => {
                 let final_text = if cfg.llm_post_process_enabled {
                     *state.voice_status.write().unwrap() = "正在 AI 润色…".to_string();
+                    overlay_popups::update_voice_overlay(VoiceWavePhase::Polishing);
                     match ai_client::polish_voice_transcript(&cfg, &text) {
                         Ok(polished) => polished,
                         Err(e) => {
@@ -337,19 +497,428 @@ pub(crate) fn handle_voice_hotkey(state: Arc<AppState>) {
                 let preview: String = final_text.chars().take(28).collect();
                 if ok {
                     *state.voice_status.write().unwrap() = format!("已上屏：{preview}");
+                    overlay_popups::update_voice_overlay(VoiceWavePhase::Done(format!(
+                        "已上屏：{preview}"
+                    )));
                     state.log(format!("语音上屏成功（{} 字符）", final_text.chars().count()));
                 } else {
                     *state.voice_status.write().unwrap() = format!("识别完成（已复制）：{preview}");
-                    platform::show_balloon("EchoIME 语音识别完成", &preview);
+                    overlay_popups::update_voice_overlay(VoiceWavePhase::Done(format!(
+                        "已复制：{preview}"
+                    )));
                 }
             }
             Err(e) => {
                 *state.voice_status.write().unwrap() = format!("识别失败：{e}");
-                platform::show_balloon("EchoIME 语音识别失败", &e);
+                overlay_popups::update_voice_overlay(VoiceWavePhase::Error(format!(
+                    "识别失败：{e}"
+                )));
                 state.log(format!("语音识别失败：{e}"));
             }
         }
     });
+}
+
+fn record_local_clipboard_history(state: &AppState, content: &ClipboardContent) {
+    let ts = now_ms();
+    match content {
+        ClipboardContent::Text(text) => {
+            if text.trim().is_empty() {
+                return;
+            }
+            let h = hash_text(text);
+            state.record_clipboard_item(ClipboardHistoryItem {
+                id: h,
+                kind: ClipboardEntryKind::Text,
+                preview: make_text_preview(text),
+                text: text.clone(),
+                file_name: String::new(),
+                byte_size: text.len() as u64,
+                timestamp_ms: ts,
+                pinned: false,
+            });
+        }
+        ClipboardContent::PngImage(png_bytes) => {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(png_bytes);
+            let h = format!("{:x}", hasher.finalize());
+            let cache_dir = state.sc_cache_dir();
+            let _ = fs::create_dir_all(&cache_dir);
+            let file_name = format!("clip_{}.png", &h[..h.len().min(12)]);
+            let saved = cache_dir.join(&file_name);
+            if !saved.is_file() {
+                let _ = fs::write(&saved, png_bytes);
+            }
+            state.record_clipboard_item(ClipboardHistoryItem {
+                id: h,
+                kind: ClipboardEntryKind::Image,
+                preview: format!("{file_name} ({} KB)", (png_bytes.len() / 1024).max(1)),
+                text: saved.to_string_lossy().to_string(),
+                file_name,
+                byte_size: png_bytes.len() as u64,
+                timestamp_ms: ts,
+                pinned: false,
+            });
+        }
+        ClipboardContent::SingleFile(path) => {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let h = hash_file(&name, path).unwrap_or_else(|_| hash_text(&path.to_string_lossy()));
+            state.record_clipboard_item(ClipboardHistoryItem {
+                id: h,
+                kind: ClipboardEntryKind::File,
+                preview: format!("{name} ({} KB)", (size / 1024).max(1)),
+                text: path.to_string_lossy().to_string(),
+                file_name: name,
+                byte_size: size,
+                timestamp_ms: ts,
+                pinned: false,
+            });
+        }
+    }
+}
+
+fn show_unified_context_menu(state: &AppState, x: i32, y: i32) {
+    let cfg = state.config.read().unwrap().clone();
+    let paused = state.paused.load(Ordering::Relaxed);
+    let builtin = state.builtin_ime.read().unwrap().clone();
+    let subtitle = match &builtin {
+        Some(h) => {
+            if h.current_ascii_mode() {
+                "独立引擎 · 英文模式"
+            } else {
+                "独立引擎 · 中文模式"
+            }
+        }
+        None => "伴侣模式运行中",
+    };
+    let mut items = Vec::new();
+    if builtin.is_some() {
+        items.push(ModernMenuItem::item("toggle_ascii", "切换中 / 英输入", "Shift"));
+        items.push(ModernMenuItem::item("toggle_simp", "切换简 / 繁体", ""));
+    }
+    items.push(ModernMenuItem::checkable(
+        "toggle_bar",
+        "显示悬浮状态栏",
+        cfg.ime_show_floating_bar,
+    ));
+    items.push(ModernMenuItem::checkable(
+        "toggle_horiz",
+        "候选窗横排显示",
+        cfg.ime_horizontal,
+    ));
+    items.push(ModernMenuItem::item("open_ui", "打开 EchoIME 设置中心", ""));
+    if let Some(ref upd) = *state.available_update.read().unwrap() {
+        items.push(ModernMenuItem::item(
+            "open_update",
+            &format!("● 发现新版本 v{}", upd.version),
+            "升级",
+        ));
+    }
+    items.push(ModernMenuItem::separator());
+    items.push(ModernMenuItem::item(
+        "voice",
+        "语音输入",
+        &cfg.voice_hotkey.to_uppercase(),
+    ));
+    items.push(ModernMenuItem::item(
+        "ai",
+        "AI 快捷助手",
+        &cfg.ai_hotkey.to_uppercase(),
+    ));
+    items.push(ModernMenuItem::item(
+        "clipboard",
+        "剪贴板历史",
+        &cfg.clipboard_hotkey.to_uppercase(),
+    ));
+    items.push(ModernMenuItem::separator());
+    items.push(ModernMenuItem::item("sync_rime", "立即同步 Rime 词库", ""));
+    items.push(ModernMenuItem::item("pull_sc", "立即拉取剪贴板", ""));
+    items.push(ModernMenuItem::item("downloads", "打开接收目录", ""));
+    items.push(ModernMenuItem::checkable("toggle_pause", "暂停自动同步", paused));
+    items.push(ModernMenuItem::separator());
+    items.push(ModernMenuItem::danger("exit", "退出 EchoIME"));
+
+    overlay_popups::show_modern_menu(ModernMenuSnapshot {
+        anchor_x: x,
+        anchor_y: y,
+        title: "EchoIME 输入法".into(),
+        subtitle: subtitle.into(),
+        items,
+    });
+}
+
+fn handle_overlay_actions(
+    state: Arc<AppState>,
+    action_tx: std::sync::mpsc::Sender<TrayAction>,
+    rx: std::sync::mpsc::Receiver<OverlayAction>,
+) {
+    let ai_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut active_ai_cancel: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+
+    while let Ok(act) = rx.recv() {
+        match act {
+            OverlayAction::MenuClicked { id } => match id.as_str() {
+                "open_ui" => {
+                    let _ = action_tx.send(TrayAction::OpenUi);
+                }
+                "open_update" => {
+                    webview_window::request_open_settings(
+                        state.clone(),
+                        Some("about".into()),
+                        None,
+                    );
+                }
+                "toggle_bar" => {
+                    let _ = action_tx.send(TrayAction::ToggleFloatingBar);
+                }
+                "toggle_horiz" => {
+                    {
+                        let mut cfg = state.config.write().unwrap();
+                        cfg.ime_horizontal = !cfg.ime_horizontal;
+                        let _ = cfg.save_atomic(&state.config_path);
+                    }
+                    candidate_window::update_preferences(ime_server::prefs_from_state(&state));
+                }
+                "toggle_ascii" => {
+                    if let Some(ref handle) = *state.builtin_ime.read().unwrap() {
+                        handle.toggle_ascii_mode();
+                    }
+                }
+                "toggle_simp" => {
+                    if let Some(ref handle) = *state.builtin_ime.read().unwrap() {
+                        handle.toggle_simplification();
+                    }
+                }
+                "voice" => {
+                    let _ = action_tx.send(TrayAction::VoiceHotkey);
+                }
+                "ai" => {
+                    let _ = action_tx.send(TrayAction::AiHotkey);
+                }
+                "clipboard" => {
+                    let _ = action_tx.send(TrayAction::ClipboardHotkey);
+                }
+                "sync_rime" => {
+                    let _ = action_tx.send(TrayAction::SyncRime);
+                }
+                "pull_sc" => {
+                    let _ = action_tx.send(TrayAction::PullClipboard);
+                }
+                "downloads" => {
+                    let _ = action_tx.send(TrayAction::OpenDownloads);
+                }
+                "toggle_pause" => {
+                    let _ = action_tx.send(TrayAction::TogglePause);
+                }
+                "exit" => {
+                    let _ = action_tx.send(TrayAction::Exit);
+                }
+                _ => {}
+            },
+            OverlayAction::VoiceStopAndTranscribe => {
+                if state.voice_recording.load(Ordering::Relaxed) {
+                    let _ = action_tx.send(TrayAction::VoiceHotkey);
+                }
+            }
+            OverlayAction::VoiceCancel => {
+                if state.voice_recording.swap(false, Ordering::Relaxed) {
+                    candidate_window::set_voice_recording(false);
+                    overlay_popups::update_voice_overlay(VoiceWavePhase::Hidden);
+                    *state.voice_status.write().unwrap() = "已取消录音".to_string();
+                    thread::spawn(|| platform::cancel_audio_recording());
+                }
+            }
+            OverlayAction::MiniAiRunAction { action_id } => {
+                if let Some(prev) = active_ai_cancel.take() {
+                    prev.store(true, Ordering::Relaxed);
+                }
+                let my_gen = ai_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let input = state.ai_input_text.read().unwrap().clone();
+                let preview = make_text_preview(&input);
+                if input.trim().is_empty() {
+                    overlay_popups::update_mini_ai(MiniAiSnapshot {
+                        anchor_x: 0,
+                        anchor_y: 0,
+                        input_preview: String::new(),
+                        active_action_id: action_id,
+                        status_text: "请先选中一段文本，或点击右上角「完整面板」手动输入".into(),
+                        output_text: String::new(),
+                        is_busy: false,
+                        is_error: true,
+                    });
+                    continue;
+                }
+                let Some(spec) = ai_client::find_ai_action(&action_id) else {
+                    continue;
+                };
+                let my_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                active_ai_cancel = Some(my_cancel.clone());
+                overlay_popups::update_mini_ai(MiniAiSnapshot {
+                    anchor_x: 0,
+                    anchor_y: 0,
+                    input_preview: preview.clone(),
+                    active_action_id: action_id.clone(),
+                    status_text: format!("正在执行「{}」…", spec.label),
+                    output_text: String::new(),
+                    is_busy: true,
+                    is_error: false,
+                });
+                let st = state.clone();
+                let gen_ref = ai_gen.clone();
+                thread::spawn(move || {
+                    let cfg = st.config.read().unwrap().clone();
+                    let sys_prompt = ai_client::build_effective_ai_system_prompt(
+                        spec,
+                        ai_client::StyleBucket::Auto,
+                        &input,
+                        &cfg.style_profile_work,
+                        &cfg.style_profile_casual,
+                    );
+                    let mut last_push = Instant::now() - Duration::from_secs(1);
+                    let res = ai_client::stream_chat_completion(
+                        &cfg,
+                        &sys_prompt,
+                        &input,
+                        &my_cancel,
+                        |acc| {
+                            if gen_ref.load(Ordering::SeqCst) != my_gen {
+                                return;
+                            }
+                            if last_push.elapsed() >= Duration::from_millis(80) {
+                                last_push = Instant::now();
+                                *st.ai_output_text.write().unwrap() = acc.to_string();
+                                overlay_popups::update_mini_ai(MiniAiSnapshot {
+                                    anchor_x: 0,
+                                    anchor_y: 0,
+                                    input_preview: preview.clone(),
+                                    active_action_id: action_id.clone(),
+                                    status_text: format!("正在生成「{}」…", spec.label),
+                                    output_text: acc.to_string(),
+                                    is_busy: true,
+                                    is_error: false,
+                                });
+                            }
+                        },
+                    );
+                    if gen_ref.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    match res {
+                        Ok(final_txt) => {
+                            *st.ai_output_text.write().unwrap() = final_txt.clone();
+                            *st.ai_status.write().unwrap() = format!("{}完成", spec.label);
+                            overlay_popups::update_mini_ai(MiniAiSnapshot {
+                                anchor_x: 0,
+                                anchor_y: 0,
+                                input_preview: preview,
+                                active_action_id: action_id,
+                                status_text: format!("{}完成", spec.label),
+                                output_text: final_txt,
+                                is_busy: false,
+                                is_error: false,
+                            });
+                        }
+                        Err(e) => {
+                            *st.ai_status.write().unwrap() = format!("失败：{e}");
+                            overlay_popups::update_mini_ai(MiniAiSnapshot {
+                                anchor_x: 0,
+                                anchor_y: 0,
+                                input_preview: preview,
+                                active_action_id: action_id,
+                                status_text: e,
+                                output_text: st.ai_output_text.read().unwrap().clone(),
+                                is_busy: false,
+                                is_error: true,
+                            });
+                        }
+                    }
+                });
+            }
+            OverlayAction::MiniAiStop => {
+                if let Some(prev) = active_ai_cancel.take() {
+                    prev.store(true, Ordering::Relaxed);
+                }
+            }
+            OverlayAction::MiniAiClosed => {
+                ai_gen.fetch_add(1, Ordering::SeqCst);
+                if let Some(prev) = active_ai_cancel.take() {
+                    prev.store(true, Ordering::Relaxed);
+                }
+            }
+            OverlayAction::MiniAiPaste => {
+                let text = state.ai_output_text.read().unwrap().clone();
+                let hwnd = state.last_foreground_hwnd.load(Ordering::Relaxed);
+                let st = state.clone();
+                thread::spawn(move || {
+                    let _ = platform::paste_text_to_window(&st, hwnd, &text);
+                });
+            }
+            OverlayAction::MiniAiCopy => {
+                let text = state.ai_output_text.read().unwrap().clone();
+                if !text.is_empty() {
+                    state.suppress_clipboard_for(Duration::from_secs(2));
+                    let _ = platform::write_clipboard_text(&text);
+                }
+            }
+            OverlayAction::MiniAiOpenFullPanel => {
+                webview_window::request_open_ai_panel(state.clone());
+            }
+            OverlayAction::ClipboardPaste { id } => {
+                let item = state.clipboard_history.lock().ok().and_then(|s| s.find(&id));
+                if let Some(it) = item {
+                    let hwnd = state.last_foreground_hwnd.load(Ordering::Relaxed);
+                    let st = state.clone();
+                    thread::spawn(move || match it.kind {
+                        ClipboardEntryKind::Text => {
+                            let _ = platform::paste_text_to_window(&st, hwnd, &it.text);
+                        }
+                        ClipboardEntryKind::Image => {
+                            let _ = platform::paste_image_file_to_window(&st, hwnd, Path::new(&it.text));
+                        }
+                        ClipboardEntryKind::File => {
+                            let _ = platform::paste_text_to_window(&st, hwnd, &it.text);
+                        }
+                    });
+                }
+            }
+            OverlayAction::ClipboardTogglePin { id } => {
+                let items = if let Ok(mut store) = state.clipboard_history.lock() {
+                    store.toggle_pin(&id);
+                    let _ = store.save_atomic(&state.clipboard_history_path());
+                    store.items_sorted()
+                } else {
+                    Vec::new()
+                };
+                overlay_popups::update_clipboard_popup(items);
+            }
+            OverlayAction::ClipboardDelete { id } => {
+                let items = if let Ok(mut store) = state.clipboard_history.lock() {
+                    store.remove(&id);
+                    let _ = store.save_atomic(&state.clipboard_history_path());
+                    store.items_sorted()
+                } else {
+                    Vec::new()
+                };
+                overlay_popups::update_clipboard_popup(items);
+            }
+            OverlayAction::ClipboardClearUnpinned => {
+                let items = if let Ok(mut store) = state.clipboard_history.lock() {
+                    store.clear_unpinned();
+                    let _ = store.save_atomic(&state.clipboard_history_path());
+                    store.items_sorted()
+                } else {
+                    Vec::new()
+                };
+                overlay_popups::update_clipboard_popup(items);
+            }
+        }
+    }
 }
 
 const PUSH_RETRY_DELAYS_MS: &[u64] = &[1500, 4000];
@@ -528,6 +1097,16 @@ pub(crate) fn poll_sc_once(state: &Arc<AppState>, force: bool) -> bool {
                     if !state.is_loop_hash(&hash) {
                         state.mark_pulled_hash(&hash);
                         platform::write_clipboard_text(&text);
+                        state.record_clipboard_item(ClipboardHistoryItem {
+                            id: hash,
+                            kind: ClipboardEntryKind::Text,
+                            preview: make_text_preview(&text),
+                            text: text.clone(),
+                            file_name: String::new(),
+                            byte_size: text.len() as u64,
+                            timestamp_ms: now_ms(),
+                            pinned: false,
+                        });
                         *state.sc_status.write().unwrap() =
                             format!("已同步文本（{} 字符）", text.chars().count());
                     }
@@ -723,7 +1302,7 @@ fn sse_event_loop(state: Arc<AppState>) {
     }
 }
 
-pub(crate) fn trigger_rime_sync(state: &Arc<AppState>) {
+pub(crate) fn trigger_rime_sync(state: &Arc<AppState>, force_weasel_sync: bool) {
     let _guard = state.rime_sync_lock.lock().unwrap();
     let cfg = state.config.read().unwrap().clone();
     if !cfg.rime_enabled {
@@ -733,12 +1312,27 @@ pub(crate) fn trigger_rime_sync(state: &Arc<AppState>) {
     if !ep.is_configured() {
         return;
     }
-    match sync_rime_webdav(
-        &ep,
-        &cfg.device_id,
-        Path::new(&cfg.rime_sync_dir),
-        &cfg.weasel_deployer_path,
-    ) {
+    let builtin_ime = state.builtin_ime.read().unwrap().clone();
+    let sync_result = if let Some(ref handle) = builtin_ime {
+        let hook = || handle.sync_user_data_silent();
+        rime_sync::sync_rime_webdav_with_hook(
+            &ep,
+            &cfg.device_id,
+            handle.sync_dir(),
+            "",
+            force_weasel_sync,
+            Some(&hook),
+        )
+    } else {
+        sync_rime_webdav(
+            &ep,
+            &cfg.device_id,
+            Path::new(&cfg.rime_sync_dir),
+            &cfg.weasel_deployer_path,
+            force_weasel_sync,
+        )
+    };
+    match sync_result {
         Ok(summary) => {
             state.webdav_healthy.store(true, Ordering::Relaxed);
             let msg = summary.to_display_text();
@@ -795,11 +1389,20 @@ fn webdav_and_rime_loop(state: Arc<AppState>) {
                 *state.incoming.write().unwrap() = list;
             }
 
-            // Periodic Rime sync
+            // Periodic Rime sync (defer while user is actively typing)
             let rime_interval = Duration::from_secs(cfg.rime_sync_interval_min.max(5) * 60);
             if cfg.rime_enabled && last_rime_sync.elapsed() >= rime_interval {
-                trigger_rime_sync(&state);
-                last_rime_sync = Instant::now();
+                let busy_typing = state
+                    .builtin_ime
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|h| h.is_user_actively_typing(5_000))
+                    .unwrap_or(false);
+                if !busy_typing {
+                    trigger_rime_sync(&state, false);
+                    last_rime_sync = Instant::now();
+                }
             }
         }
 

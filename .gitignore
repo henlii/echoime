@@ -107,3 +107,9 @@ lint/tmp/
 ### Kotlin ###
 .kotlin/
 server/target/
+
+# EchoIME Windows desktop runtime & TSF build outputs
+desktop/runtime/
+desktop/tsf/build/
+desktop/dist/
+desktop/webui/node_modules/

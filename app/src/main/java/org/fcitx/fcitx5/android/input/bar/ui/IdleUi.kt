@@ -52,7 +52,7 @@ class IdleUi(
 ) : Ui {
 
     enum class State {
-        Empty, Toolbar, Clipboard, NumberRow, InlineSuggestion
+        Empty, Toolbar, NumberRow, InlineSuggestion
     }
 
     var currentState = State.Empty
@@ -106,7 +106,6 @@ class IdleUi(
     private val animator = ViewAnimator(ctx).apply {
         add(emptyBar, lParams(matchParent, matchParent))
         add(buttonsUi.root, lParams(matchParent, matchParent))
-        add(clipboardUi.root, lParams(matchParent, matchParent))
         add(inlineSuggestionsBar.root, lParams(matchParent, matchParent))
     }
 
@@ -137,11 +136,21 @@ class IdleUi(
             endOfParent(dp(6))
             centerVertically()
         })
-        add(animator, lParams(matchConstraints, matchParent) {
-            after(menuButton, dp(4))
+        add(clipboardUi.root, lParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)) {
             before(hideKeyboardButton, dp(4))
             centerVertically()
         })
+        add(animator, lParams(matchConstraints, matchParent) {
+            after(menuButton, dp(4))
+            before(clipboardUi.root, dp(4))
+            goneEndMargin = dp(4)
+            centerVertically()
+        })
+    }
+
+    fun setClipboardSuggestionVisible(visible: Boolean) {
+        val allow = visible && currentState != State.InlineSuggestion && currentState != State.NumberRow
+        clipboardUi.root.visibility = if (allow) View.VISIBLE else View.GONE
     }
 
     override val root = frameLayout {
@@ -239,9 +248,8 @@ class IdleUi(
         when (state) {
             State.Empty -> animator.displayedChild = 0
             State.Toolbar -> animator.displayedChild = 1
-            State.Clipboard -> animator.displayedChild = 2
             State.NumberRow -> {}
-            State.InlineSuggestion -> animator.displayedChild = 3
+            State.InlineSuggestion -> animator.displayedChild = 2
         }
         if (state == State.NumberRow) {
             numberRow.keyActionListener = commonKeyActionListener.listener

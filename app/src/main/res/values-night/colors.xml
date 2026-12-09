@@ -1,21 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- EchoIME 深色界面色彩体系 -->
-    <color name="echo_brand">#18C96E</color>
-    <color name="echo_brand_pressed">#14B562</color>
-    <color name="echo_brand_soft">#133122</color>
-    <color name="echo_brand_on_soft">#7BE8AD</color>
-    <color name="echo_canvas">#121316</color>
-    <color name="echo_surface">#1C1E23</color>
-    <color name="echo_surface_subtle">#23262D</color>
-    <color name="echo_border">#2B2E36</color>
-    <color name="echo_divider">#282B33</color>
-    <color name="echo_text_primary">#F1F3F5</color>
-    <color name="echo_text_secondary">#9AA0A6</color>
-    <color name="echo_icon_tint">#C7CBD1</color>
-    <color name="echo_illus_bg">#16261E</color>
+    <!-- EchoIME 深色界面色彩体系（钴蓝品牌色） -->
+    <color name="echo_brand">#3B82F6</color>
+    <color name="echo_brand_pressed">#2563EB</color>
+    <color name="echo_brand_soft">#172554</color>
+    <color name="echo_brand_on_soft">#93C5FD</color>
+    <color name="echo_canvas">#0F1117</color>
+    <color name="echo_surface">#1A1D26</color>
+    <color name="echo_surface_subtle">#222634</color>
+    <color name="echo_border">#282D3D</color>
+    <color name="echo_divider">#252A38</color>
+    <color name="echo_text_primary">#F1F5F9</color>
+    <color name="echo_text_secondary">#94A3B8</color>
+    <color name="echo_icon_tint">#CBD5E1</color>
+    <color name="echo_chevron">#475569</color>
+    <color name="echo_hero_grad_start">#162036</color>
+    <color name="echo_hero_grad_end">#1A1D26</color>
+    <color name="echo_hero_border">#253659</color>
+    <color name="echo_illus_bg">#151E32</color>
     <color name="echo_illus_card">#22262E</color>
-    <color name="echo_illus_stroke">#2E4D3C</color>
+    <color name="echo_illus_stroke">#1E3A8A</color>
     <color name="echo_illus_muted">#7C8492</color>
     <color name="echo_illus_accent_blue">#60A5FA</color>
     <color name="echo_illus_accent_amber">#FBBF24</color>

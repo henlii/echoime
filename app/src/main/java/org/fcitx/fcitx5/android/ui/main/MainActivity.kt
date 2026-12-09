@@ -21,10 +21,13 @@ import androidx.core.view.updateLayoutParams
 import androidx.navigation.NavController
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.fragment.NavHostFragment
+import androidx.lifecycle.lifecycleScope
 import org.fcitx.fcitx5.android.BuildConfig
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.databinding.ActivityMainBinding
+import org.fcitx.fcitx5.android.echoime.ui.EchoUpdateDialog
+import org.fcitx.fcitx5.android.echoime.update.EchoUpdateManager
 import org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute
 import org.fcitx.fcitx5.android.ui.setup.SetupActivity
 import org.fcitx.fcitx5.android.utils.navigateWithAnim
@@ -63,10 +66,12 @@ class MainActivity : AppCompatActivity() {
             supportActionBar!!.title = it
         }
         viewModel.toolbarShadow.observe(this) {
-            binding.toolbar.elevation = dp(if (it) 4f else 0f)
+            binding.toolbar.elevation = 0f
         }
         navController.addOnDestinationChangedListener { _, dest, _ ->
             dest.label?.let { viewModel.setToolbarTitle(it.toString()) }
+            val isIndex = dest.hasRoute<SettingsRoute.Index>()
+            supportActionBar?.setDisplayHomeAsUpEnabled(!isIndex)
             if (dest.hasRoute<SettingsRoute.Theme>()) {
                 viewModel.disableToolbarShadow()
             } else {
@@ -75,6 +80,8 @@ class MainActivity : AppCompatActivity() {
         }
         processIntent(intent)
         checkNotificationPermission()
+        EchoUpdateManager.ensureInitialized(this)
+        EchoUpdateManager.checkInBackgroundIfDue(force = false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -95,8 +102,11 @@ class MainActivity : AppCompatActivity() {
     private fun processIntent(intent: Intent?) {
         val action = intent?.action
         if (action == null || action == Intent.ACTION_MAIN) {
-            if (SetupActivity.shouldShowUp()) {
-                startActivity<SetupActivity>()
+            if (!onboardingAutoShown && !AppPrefs.getInstance().internal.onboardingCompleted.getValue()) {
+                onboardingAutoShown = true
+                if (navController.currentDestination?.hasRoute<SettingsRoute.EchoOnboarding>() != true) {
+                    navController.navigateWithAnim(SettingsRoute.EchoOnboarding)
+                }
             }
             return
         }
@@ -113,6 +123,21 @@ class MainActivity : AppCompatActivity() {
                     .show()
             }
             Intent.ACTION_RUN -> {
+                if (intent.getBooleanExtra(EXTRA_START_UPDATE, false)) {
+                    intent.removeExtra(EXTRA_START_UPDATE)
+                    EchoUpdateManager.ensureInitialized(this)
+                    val upd = EchoUpdateManager.availableUpdate.value
+                    if (upd != null) {
+                        EchoUpdateDialog.show(this, lifecycleScope, upd, autoStartDownload = true)
+                    } else {
+                        android.widget.Toast.makeText(
+                            this,
+                            "当前暂无可用更新",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    return
+                }
                 val route = intent.parcelable<SettingsRoute>(EXTRA_SETTINGS_ROUTE) ?: return
                 navController.popBackStack(SettingsRoute.Index, false)
                 navController.navigateWithAnim(route)
@@ -167,6 +192,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_SETTINGS_ROUTE = "${BuildConfig.APPLICATION_ID}.EXTRA_SETTINGS_ROUTE"
+        const val EXTRA_START_UPDATE = "${BuildConfig.APPLICATION_ID}.EXTRA_START_UPDATE"
+        private var onboardingAutoShown = false
     }
 
 }

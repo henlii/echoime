@@ -1,0 +1,1105 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
+ */
+use crate::ipc_protocol::{
+    CaretRect, ImeCandidate, ImeContext, ImeStatus, IpcRequest, IpcResponse,
+};
+use crate::rime_ffi::{
+    cstr_to_string, LoadedRimeLib, RimeCommit, RimeContext, RimeSessionId, RimeStatus, RimeTraits,
+    RIME_FALSE, RIME_TRUE,
+};
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default)]
+pub struct KeyProcessOutput {
+    pub eaten: bool,
+    pub commit: Option<String>,
+    pub context: ImeContext,
+    pub status: ImeStatus,
+}
+
+/// 平台无关输入法后端抽象，支持在无 `rime.dll` 的测试环境用 Mock 完整验证 IPC 路由。
+pub trait ImeBackend {
+    fn create_session(&mut self, app_name: &str) -> Result<(u64, ImeStatus), String>;
+    fn destroy_session(&mut self, session_id: u64);
+    fn has_session(&self, session_id: u64) -> bool;
+    fn process_key(&mut self, session_id: u64, keycode: i32, mask: i32) -> KeyProcessOutput;
+    fn commit_composition(&mut self, session_id: u64) -> KeyProcessOutput;
+    fn clear_composition(&mut self, session_id: u64) -> KeyProcessOutput;
+    fn select_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput;
+    fn highlight_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput;
+    fn change_page(&mut self, session_id: u64, backward: bool) -> KeyProcessOutput;
+    fn set_option(&mut self, session_id: u64, option: &str, value: bool) -> (ImeContext, ImeStatus);
+    fn get_state(&mut self, session_id: u64) -> (ImeContext, ImeStatus);
+}
+
+#[derive(Debug, Clone)]
+pub struct UiRenderEvent {
+    pub session_id: u64,
+    pub visible: bool,
+    pub caret: CaretRect,
+    pub context: ImeContext,
+    pub status: ImeStatus,
+    pub mode_badge: Option<String>,
+}
+
+/// 统一 IPC 路由器：维护活跃会话的光标位置、状态变化与 UI 渲染快照。
+pub struct IpcRouter<B: ImeBackend> {
+    backend: B,
+    carets: HashMap<u64, CaretRect>,
+    focused_session: Option<u64>,
+    last_status: HashMap<u64, ImeStatus>,
+    fallback_ascii_mode: bool,
+    fallback_simplified: bool,
+}
+
+impl<B: ImeBackend> IpcRouter<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            carets: HashMap::new(),
+            focused_session: None,
+            last_status: HashMap::new(),
+            fallback_ascii_mode: false,
+            fallback_simplified: true,
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn focused_session_id(&self) -> Option<u64> {
+        self.focused_session
+    }
+
+    pub fn current_ascii_mode(&self) -> bool {
+        if let Some(sid) = self.focused_session {
+            if let Some(st) = self.last_status.get(&sid) {
+                return st.is_ascii_mode;
+            }
+        }
+        self.fallback_ascii_mode
+    }
+
+    fn detect_mode_badge(&mut self, session_id: u64, new_status: &ImeStatus) -> Option<String> {
+        let badge = self.last_status.get(&session_id).and_then(|prev| {
+            if prev.is_ascii_mode != new_status.is_ascii_mode {
+                Some(if new_status.is_ascii_mode { "英" } else { "中" }.to_string())
+            } else if prev.is_simplified != new_status.is_simplified {
+                Some(if new_status.is_simplified { "简" } else { "繁" }.to_string())
+            } else {
+                None
+            }
+        });
+        self.last_status.insert(session_id, new_status.clone());
+        self.fallback_ascii_mode = new_status.is_ascii_mode;
+        self.fallback_simplified = new_status.is_simplified;
+        badge
+    }
+
+    /// 供悬浮状态栏调用：切换当前焦点会话（或全局回退态）的 `ascii_mode` / `simplification`。
+    pub fn toggle_option_focused(&mut self, option: &str) -> UiRenderEvent {
+        if let Some(sid) = self.focused_session {
+            let (_, cur_status) = self.backend.get_state(sid);
+            let next_val = match option {
+                "ascii_mode" => !cur_status.is_ascii_mode,
+                "simplification" => !cur_status.is_simplified,
+                _ => false,
+            };
+            let (_, ev) = self.handle(IpcRequest::SetOption {
+                session_id: sid,
+                option: option.to_string(),
+                value: next_val,
+            });
+            if let Some(ev) = ev {
+                return ev;
+            }
+        }
+        let badge = match option {
+            "ascii_mode" => {
+                self.fallback_ascii_mode = !self.fallback_ascii_mode;
+                Some(if self.fallback_ascii_mode { "英" } else { "中" }.to_string())
+            }
+            "simplification" => {
+                self.fallback_simplified = !self.fallback_simplified;
+                Some(if self.fallback_simplified { "简" } else { "繁" }.to_string())
+            }
+            _ => None,
+        };
+        UiRenderEvent {
+            session_id: 0,
+            visible: false,
+            caret: CaretRect::default(),
+            context: ImeContext::default(),
+            status: ImeStatus {
+                is_ascii_mode: self.fallback_ascii_mode,
+                is_simplified: self.fallback_simplified,
+                ..Default::default()
+            },
+            mode_badge: badge,
+        }
+    }
+
+    pub fn handle(&mut self, req: IpcRequest) -> (IpcResponse, Option<UiRenderEvent>) {
+        match req {
+            IpcRequest::StartSession { app_name } => match self.backend.create_session(&app_name) {
+                Ok((session_id, status)) => {
+                    self.focused_session = Some(session_id);
+                    self.last_status.insert(session_id, status.clone());
+                    self.fallback_ascii_mode = status.is_ascii_mode;
+                    self.fallback_simplified = status.is_simplified;
+                    (IpcResponse::Session { session_id, status }, None)
+                }
+                Err(message) => (IpcResponse::Error { message }, None),
+            },
+            IpcRequest::EndSession { session_id } => {
+                self.backend.destroy_session(session_id);
+                self.carets.remove(&session_id);
+                self.last_status.remove(&session_id);
+                let ev = if self.focused_session == Some(session_id) {
+                    self.focused_session = None;
+                    Some(UiRenderEvent {
+                        session_id,
+                        visible: false,
+                        caret: CaretRect::default(),
+                        context: ImeContext::default(),
+                        status: ImeStatus::default(),
+                        mode_badge: None,
+                    })
+                } else {
+                    None
+                };
+                (IpcResponse::Ok, ev)
+            }
+            IpcRequest::Echo { session_id } => (IpcResponse::Alive { session_id }, None),
+            IpcRequest::ProcessKey {
+                session_id,
+                keycode,
+                mask,
+            } => {
+                self.focused_session = Some(session_id);
+                let out = self.backend.process_key(session_id, keycode, mask);
+                let mode_badge = self.detect_mode_badge(session_id, &out.status);
+                let caret = self.carets.get(&session_id).copied().unwrap_or_default();
+                let visible = out.status.is_composing
+                    && (!out.context.preedit.is_empty() || !out.context.candidates.is_empty());
+                let ev = UiRenderEvent {
+                    session_id,
+                    visible,
+                    caret,
+                    context: out.context.clone(),
+                    status: out.status.clone(),
+                    mode_badge,
+                };
+                (
+                    IpcResponse::KeyResult {
+                        eaten: out.eaten,
+                        commit: out.commit,
+                        context: out.context,
+                        status: out.status,
+                    },
+                    Some(ev),
+                )
+            }
+            IpcRequest::CommitComposition { session_id } => {
+                let out = self.backend.commit_composition(session_id);
+                let caret = self.carets.get(&session_id).copied().unwrap_or_default();
+                let ev = UiRenderEvent {
+                    session_id,
+                    visible: false,
+                    caret,
+                    context: out.context.clone(),
+                    status: out.status.clone(),
+                    mode_badge: None,
+                };
+                (
+                    IpcResponse::KeyResult {
+                        eaten: out.eaten,
+                        commit: out.commit,
+                        context: out.context,
+                        status: out.status,
+                    },
+                    Some(ev),
+                )
+            }
+            IpcRequest::ClearComposition { session_id } => {
+                let out = self.backend.clear_composition(session_id);
+                let caret = self.carets.get(&session_id).copied().unwrap_or_default();
+                let ev = UiRenderEvent {
+                    session_id,
+                    visible: false,
+                    caret,
+                    context: out.context.clone(),
+                    status: out.status.clone(),
+                    mode_badge: None,
+                };
+                (
+                    IpcResponse::KeyResult {
+                        eaten: out.eaten,
+                        commit: out.commit,
+                        context: out.context,
+                        status: out.status,
+                    },
+                    Some(ev),
+                )
+            }
+            IpcRequest::SelectCandidate { session_id, index } => {
+                let out = self.backend.select_candidate(session_id, index);
+                let caret = self.carets.get(&session_id).copied().unwrap_or_default();
+                let visible = out.status.is_composing && !out.context.candidates.is_empty();
+                let ev = UiRenderEvent {
+                    session_id,
+                    visible,
+                    caret,
+                    context: out.context.clone(),
+                    status: out.status.clone(),
+                    mode_badge: None,
+                };
+                (
+                    IpcResponse::KeyResult {
+                        eaten: out.eaten,
+                        commit: out.commit,
+                        context: out.context,
+                        status: out.status,
+                    },
+                    Some(ev),
+                )
+            }
+            IpcRequest::HighlightCandidate { session_id, index } => {
+                let out = self.backend.highlight_candidate(session_id, index);
+                let caret = self.carets.get(&session_id).copied().unwrap_or_default();
+                let visible = out.status.is_composing && !out.context.candidates.is_empty();
+                let ev = UiRenderEvent {
+                    session_id,
+                    visible,
+                    caret,
+                    context: out.context.clone(),
+                    status: out.status.clone(),
+                    mode_badge: None,
+                };
+                (
+                    IpcResponse::KeyResult {
+                        eaten: out.eaten,
+                        commit: out.commit,
+                        context: out.context,
+                        status: out.status,
+                    },
+                    Some(ev),
+                )
+            }
+            IpcRequest::ChangePage {
+                session_id,
+                backward,
+            } => {
+                let out = self.backend.change_page(session_id, backward);
+                let caret = self.carets.get(&session_id).copied().unwrap_or_default();
+                let visible = out.status.is_composing && !out.context.candidates.is_empty();
+                let ev = UiRenderEvent {
+                    session_id,
+                    visible,
+                    caret,
+                    context: out.context.clone(),
+                    status: out.status.clone(),
+                    mode_badge: None,
+                };
+                (
+                    IpcResponse::KeyResult {
+                        eaten: out.eaten,
+                        commit: out.commit,
+                        context: out.context,
+                        status: out.status,
+                    },
+                    Some(ev),
+                )
+            }
+            IpcRequest::FocusIn { session_id, .. } => {
+                self.focused_session = Some(session_id);
+                let (context, status) = self.backend.get_state(session_id);
+                self.last_status.insert(session_id, status.clone());
+                self.fallback_ascii_mode = status.is_ascii_mode;
+                self.fallback_simplified = status.is_simplified;
+                let caret = self.carets.get(&session_id).copied().unwrap_or_default();
+                let ev = UiRenderEvent {
+                    session_id,
+                    visible: false,
+                    caret,
+                    context: context.clone(),
+                    status: status.clone(),
+                    mode_badge: None,
+                };
+                (IpcResponse::State { context, status }, Some(ev))
+            }
+            IpcRequest::FocusOut { session_id } => {
+                let ev = if self.focused_session == Some(session_id) {
+                    self.focused_session = None;
+                    Some(UiRenderEvent {
+                        session_id,
+                        visible: false,
+                        caret: CaretRect::default(),
+                        context: ImeContext::default(),
+                        status: ImeStatus::default(),
+                        mode_badge: None,
+                    })
+                } else {
+                    None
+                };
+                (IpcResponse::Ok, ev)
+            }
+            IpcRequest::UpdateCaret {
+                session_id,
+                left,
+                top,
+                right,
+                bottom,
+            } => {
+                let rect = CaretRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                self.carets.insert(session_id, rect);
+                let ev = if self.focused_session == Some(session_id) {
+                    let (context, status) = self.backend.get_state(session_id);
+                    let visible = status.is_composing
+                        && (!context.preedit.is_empty() || !context.candidates.is_empty());
+                    if visible {
+                        Some(UiRenderEvent {
+                            session_id,
+                            visible: true,
+                            caret: rect,
+                            context,
+                            status,
+                            mode_badge: None,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (IpcResponse::Ok, ev)
+            }
+            IpcRequest::SetOption {
+                session_id,
+                option,
+                value,
+            } => {
+                let (context, status) = self.backend.set_option(session_id, &option, value);
+                let mode_badge = self.detect_mode_badge(session_id, &status);
+                let caret = self.carets.get(&session_id).copied().unwrap_or_default();
+                let visible = status.is_composing
+                    && (!context.preedit.is_empty() || !context.candidates.is_empty());
+                let ev = UiRenderEvent {
+                    session_id,
+                    visible,
+                    caret,
+                    context: context.clone(),
+                    status: status.clone(),
+                    mode_badge,
+                };
+                (IpcResponse::State { context, status }, Some(ev))
+            }
+            IpcRequest::ToggleOption { session_id, option } => {
+                let (_, cur_status) = self.backend.get_state(session_id);
+                let next_val = match option.as_str() {
+                    "ascii_mode" => !cur_status.is_ascii_mode,
+                    "simplification" => !cur_status.is_simplified,
+                    _ => false,
+                };
+                self.handle(IpcRequest::SetOption {
+                    session_id,
+                    option,
+                    value: next_val,
+                })
+            }
+            IpcRequest::ShowContextMenu { .. } => (IpcResponse::Ok, None),
+            IpcRequest::GetStatus { session_id } => {
+                let (context, status) = self.backend.get_state(session_id);
+                (IpcResponse::State { context, status }, None)
+            }
+        }
+    }
+}
+
+/// 基于 `librime` C ABI 的多会话进程内 Rime 引擎（全程静默，无「算法维护」弹窗）。
+pub struct EchoRimeEngine {
+    lib: LoadedRimeLib,
+    shared_data_dir: PathBuf,
+    user_data_dir: PathBuf,
+    log_dir: PathBuf,
+    next_id: u64,
+    sessions: HashMap<u64, RimeSessionId>,
+    initialized: bool,
+}
+
+impl EchoRimeEngine {
+    pub fn start(
+        dll_path: &Path,
+        shared_data_dir: &Path,
+        user_data_dir: &Path,
+        log_dir: &Path,
+    ) -> Result<Self, String> {
+        let lib = LoadedRimeLib::load(dll_path)?;
+        let mut engine = Self {
+            lib,
+            shared_data_dir: shared_data_dir.to_path_buf(),
+            user_data_dir: user_data_dir.to_path_buf(),
+            log_dir: log_dir.to_path_buf(),
+            next_id: 1,
+            sessions: HashMap::new(),
+            initialized: false,
+        };
+        engine.init_rime(true, false)?;
+        Ok(engine)
+    }
+
+    fn init_rime(&mut self, call_setup: bool, full_check: bool) -> Result<(), String> {
+        let _ = std::fs::create_dir_all(&self.shared_data_dir);
+        let _ = std::fs::create_dir_all(&self.user_data_dir);
+        let _ = std::fs::create_dir_all(&self.log_dir);
+
+        let shared_c = CString::new(self.shared_data_dir.to_string_lossy().as_bytes())
+            .map_err(|e| format!("shared_data_dir 无效：{e}"))?;
+        let user_c = CString::new(self.user_data_dir.to_string_lossy().as_bytes())
+            .map_err(|e| format!("user_data_dir 无效：{e}"))?;
+        let log_c = CString::new(self.log_dir.to_string_lossy().as_bytes())
+            .map_err(|e| format!("log_dir 无效：{e}"))?;
+        let dist_name = CString::new("EchoIME").unwrap();
+        let dist_code = CString::new("EchoIME").unwrap();
+        let dist_ver = CString::new("0.4.0").unwrap();
+        let app_name = CString::new("rime.echoime").unwrap();
+
+        let mut traits = RimeTraits {
+            shared_data_dir: shared_c.as_ptr(),
+            user_data_dir: user_c.as_ptr(),
+            distribution_name: dist_name.as_ptr(),
+            distribution_code_name: dist_code.as_ptr(),
+            distribution_version: dist_ver.as_ptr(),
+            app_name: app_name.as_ptr(),
+            min_log_level: 2, // ERROR 及以上才写日志
+            log_dir: log_c.as_ptr(),
+            ..Default::default()
+        };
+
+        let api = self.lib.api();
+        unsafe {
+            if call_setup {
+                if let Some(setup) = api.setup {
+                    setup(&mut traits);
+                }
+            }
+            if let Some(init) = api.initialize {
+                init(&mut traits);
+            }
+            if let Some(start_maint) = api.start_maintenance {
+                if start_maint(if full_check { RIME_TRUE } else { RIME_FALSE }) == RIME_TRUE {
+                    if let Some(join) = api.join_maintenance_thread {
+                        join();
+                    }
+                }
+            }
+        }
+        self.initialized = true;
+        Ok(())
+    }
+
+    /// 进程内真静默词库同步：直接调用 `librime.sync_user_data()`，不弹任何系统气泡。
+    pub fn sync_user_data_silent(&mut self) -> Result<(), String> {
+        let api = self.lib.api();
+        let Some(sync_fn) = api.sync_user_data else {
+            return Err("librime 未提供 sync_user_data 接口".to_string());
+        };
+        let ok = unsafe { sync_fn() == RIME_TRUE };
+        if ok {
+            Ok(())
+        } else {
+            Err("librime sync_user_data 返回失败".to_string())
+        }
+    }
+
+    /// 进程内真静默重新部署，自动重建活跃会话。
+    pub fn deploy_silent(&mut self) -> Result<(), String> {
+        let old_keys: Vec<u64> = self.sessions.keys().copied().collect();
+        let api = self.lib.api();
+        unsafe {
+            if let Some(fin) = api.finalize {
+                fin();
+            }
+        }
+        self.initialized = false;
+        self.sessions.clear();
+        self.init_rime(false, true)?;
+        for id in old_keys {
+            if let Some(create) = self.lib.api().create_session {
+                let rime_sid = unsafe { create() };
+                if rime_sid != 0 {
+                    self.sessions.insert(id, rime_sid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn version(&self) -> String {
+        if let Some(get_ver) = self.lib.api().get_version {
+            unsafe { cstr_to_string(get_ver()) }
+        } else {
+            "unknown".to_string()
+        }
+    }
+
+    fn resolve_or_create_rime_session(&mut self, session_id: u64) -> Option<RimeSessionId> {
+        if let Some(&sid) = self.sessions.get(&session_id) {
+            if let Some(find) = self.lib.api().find_session {
+                if unsafe { find(sid) == RIME_TRUE } {
+                    return Some(sid);
+                }
+            } else {
+                return Some(sid);
+            }
+        }
+        let create = self.lib.api().create_session?;
+        let sid = unsafe { create() };
+        if sid != 0 {
+            self.sessions.insert(session_id, sid);
+            Some(sid)
+        } else {
+            None
+        }
+    }
+
+    fn read_commit(&self, sid: RimeSessionId) -> Option<String> {
+        let api = self.lib.api();
+        let get_commit = api.get_commit?;
+        let mut commit = RimeCommit::default();
+        let has = unsafe { get_commit(sid, &mut commit) == RIME_TRUE };
+        let text = if has && !commit.text.is_null() {
+            let s = unsafe { cstr_to_string(commit.text) };
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        };
+        if let Some(free_commit) = api.free_commit {
+            unsafe {
+                free_commit(&mut commit);
+            }
+        }
+        text
+    }
+
+    fn read_context(&self, sid: RimeSessionId) -> ImeContext {
+        let api = self.lib.api();
+        let Some(get_context) = api.get_context else {
+            return ImeContext::default();
+        };
+        let mut ctx = RimeContext::default();
+        let ok = unsafe { get_context(sid, &mut ctx) == RIME_TRUE };
+        let mut out = ImeContext::default();
+        if ok {
+            out.preedit = unsafe { cstr_to_string(ctx.composition.preedit) };
+            out.caret_pos = ctx.composition.cursor_pos.max(0) as usize;
+            out.sel_start = ctx.composition.sel_start.max(0) as usize;
+            out.sel_end = ctx.composition.sel_end.max(0) as usize;
+
+            out.page_size = ctx.menu.page_size.max(0) as usize;
+            out.page_no = ctx.menu.page_no.max(0) as usize;
+            out.is_last_page = ctx.menu.is_last_page == RIME_TRUE;
+            out.highlighted_index = ctx.menu.highlighted_candidate_index.max(0) as usize;
+
+            let n = ctx.menu.num_candidates.max(0) as usize;
+            if n > 0 && !ctx.menu.candidates.is_null() {
+                out.candidates.reserve(n);
+                for i in 0..n {
+                    let cand = unsafe { &*ctx.menu.candidates.add(i) };
+                    out.candidates.push(ImeCandidate {
+                        text: unsafe { cstr_to_string(cand.text) },
+                        comment: unsafe { cstr_to_string(cand.comment) },
+                    });
+                }
+            }
+            if n > 0 && !ctx.select_labels.is_null() {
+                out.select_labels.reserve(n);
+                for i in 0..n {
+                    let lbl = unsafe { *ctx.select_labels.add(i) };
+                    out.select_labels.push(unsafe { cstr_to_string(lbl) });
+                }
+            }
+        }
+        if let Some(free_ctx) = api.free_context {
+            unsafe {
+                free_ctx(&mut ctx);
+            }
+        }
+        out
+    }
+
+    fn read_status(&self, sid: RimeSessionId) -> ImeStatus {
+        let api = self.lib.api();
+        let Some(get_status) = api.get_status else {
+            return ImeStatus::default();
+        };
+        let mut st = RimeStatus::default();
+        let ok = unsafe { get_status(sid, &mut st) == RIME_TRUE };
+        let mut out = ImeStatus::default();
+        if ok {
+            out.schema_id = unsafe { cstr_to_string(st.schema_id) };
+            out.schema_name = unsafe { cstr_to_string(st.schema_name) };
+            out.is_disabled = st.is_disabled == RIME_TRUE;
+            out.is_composing = st.is_composing == RIME_TRUE;
+            out.is_ascii_mode = st.is_ascii_mode == RIME_TRUE;
+            out.is_full_shape = st.is_full_shape == RIME_TRUE;
+            out.is_simplified = st.is_simplified == RIME_TRUE;
+            out.is_ascii_punct = st.is_ascii_punct == RIME_TRUE;
+        }
+        if let Some(free_st) = api.free_status {
+            unsafe {
+                free_st(&mut st);
+            }
+        }
+        out
+    }
+}
+
+impl Drop for EchoRimeEngine {
+    fn drop(&mut self) {
+        if self.initialized {
+            let api = self.lib.api();
+            unsafe {
+                if let Some(clean) = api.cleanup_all_sessions {
+                    clean();
+                }
+                if let Some(fin) = api.finalize {
+                    fin();
+                }
+            }
+            self.initialized = false;
+        }
+    }
+}
+
+impl ImeBackend for EchoRimeEngine {
+    fn create_session(&mut self, _app_name: &str) -> Result<(u64, ImeStatus), String> {
+        let create = self
+            .lib
+            .api()
+            .create_session
+            .ok_or_else(|| "librime 缺少 create_session".to_string())?;
+        let rime_sid = unsafe { create() };
+        if rime_sid == 0 {
+            return Err("librime create_session 返回 0".to_string());
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.sessions.insert(id, rime_sid);
+        let status = self.read_status(rime_sid);
+        Ok((id, status))
+    }
+
+    fn destroy_session(&mut self, session_id: u64) {
+        if let Some(rime_sid) = self.sessions.remove(&session_id) {
+            if let Some(destroy) = self.lib.api().destroy_session {
+                unsafe {
+                    destroy(rime_sid);
+                }
+            }
+        }
+    }
+
+    fn has_session(&self, session_id: u64) -> bool {
+        self.sessions.contains_key(&session_id)
+    }
+
+    fn process_key(&mut self, session_id: u64, keycode: i32, mask: i32) -> KeyProcessOutput {
+        let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
+            return KeyProcessOutput::default();
+        };
+        let eaten = self
+            .lib
+            .api()
+            .process_key
+            .map(|f| unsafe { f(sid, keycode, mask) == RIME_TRUE })
+            .unwrap_or(false);
+        let commit = self.read_commit(sid);
+        let context = self.read_context(sid);
+        let status = self.read_status(sid);
+        KeyProcessOutput {
+            eaten,
+            commit,
+            context,
+            status,
+        }
+    }
+
+    fn commit_composition(&mut self, session_id: u64) -> KeyProcessOutput {
+        let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
+            return KeyProcessOutput::default();
+        };
+        let eaten = self
+            .lib
+            .api()
+            .commit_composition
+            .map(|f| unsafe { f(sid) == RIME_TRUE })
+            .unwrap_or(false);
+        let commit = self.read_commit(sid);
+        let context = self.read_context(sid);
+        let status = self.read_status(sid);
+        KeyProcessOutput {
+            eaten,
+            commit,
+            context,
+            status,
+        }
+    }
+
+    fn clear_composition(&mut self, session_id: u64) -> KeyProcessOutput {
+        let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
+            return KeyProcessOutput::default();
+        };
+        if let Some(clear) = self.lib.api().clear_composition {
+            unsafe {
+                clear(sid);
+            }
+        }
+        let context = self.read_context(sid);
+        let status = self.read_status(sid);
+        KeyProcessOutput {
+            eaten: true,
+            commit: None,
+            context,
+            status,
+        }
+    }
+
+    fn select_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput {
+        let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
+            return KeyProcessOutput::default();
+        };
+        let eaten = self
+            .lib
+            .api()
+            .select_candidate_on_current_page
+            .map(|f| unsafe { f(sid, index) == RIME_TRUE })
+            .unwrap_or(false);
+        let commit = self.read_commit(sid);
+        let context = self.read_context(sid);
+        let status = self.read_status(sid);
+        KeyProcessOutput {
+            eaten,
+            commit,
+            context,
+            status,
+        }
+    }
+
+    fn highlight_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput {
+        let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
+            return KeyProcessOutput::default();
+        };
+        let eaten = self
+            .lib
+            .api()
+            .highlight_candidate_on_current_page
+            .map(|f| unsafe { f(sid, index) == RIME_TRUE })
+            .unwrap_or(false);
+        let context = self.read_context(sid);
+        let status = self.read_status(sid);
+        KeyProcessOutput {
+            eaten,
+            commit: None,
+            context,
+            status,
+        }
+    }
+
+    fn change_page(&mut self, session_id: u64, backward: bool) -> KeyProcessOutput {
+        let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
+            return KeyProcessOutput::default();
+        };
+        let eaten = self
+            .lib
+            .api()
+            .change_page
+            .map(|f| unsafe { f(sid, if backward { RIME_TRUE } else { RIME_FALSE }) == RIME_TRUE })
+            .unwrap_or(false);
+        let context = self.read_context(sid);
+        let status = self.read_status(sid);
+        KeyProcessOutput {
+            eaten,
+            commit: None,
+            context,
+            status,
+        }
+    }
+
+    fn set_option(&mut self, session_id: u64, option: &str, value: bool) -> (ImeContext, ImeStatus) {
+        let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
+            return (ImeContext::default(), ImeStatus::default());
+        };
+        if let (Some(set_opt), Ok(opt_c)) = (self.lib.api().set_option, CString::new(option)) {
+            unsafe {
+                set_opt(sid, opt_c.as_ptr(), if value { RIME_TRUE } else { RIME_FALSE });
+            }
+        }
+        (self.read_context(sid), self.read_status(sid))
+    }
+
+    fn get_state(&mut self, session_id: u64) -> (ImeContext, ImeStatus) {
+        let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
+            return (ImeContext::default(), ImeStatus::default());
+        };
+        (self.read_context(sid), self.read_status(sid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockBackend {
+        preedit: String,
+        ascii_mode: bool,
+    }
+
+    impl MockBackend {
+        fn new() -> Self {
+            Self {
+                preedit: String::new(),
+                ascii_mode: false,
+            }
+        }
+        fn make_state(&self) -> (ImeContext, ImeStatus) {
+            let composing = !self.preedit.is_empty();
+            let cands = if self.preedit == "nihao" {
+                vec![
+                    ImeCandidate {
+                        text: "你好".into(),
+                        comment: String::new(),
+                    },
+                    ImeCandidate {
+                        text: "拟好".into(),
+                        comment: String::new(),
+                    },
+                ]
+            } else {
+                vec![]
+            };
+            (
+                ImeContext {
+                    preedit: self.preedit.clone(),
+                    caret_pos: self.preedit.len(),
+                    candidates: cands,
+                    page_size: 5,
+                    ..Default::default()
+                },
+                ImeStatus {
+                    schema_id: "rime_ice".into(),
+                    schema_name: "雾凇拼音".into(),
+                    is_composing: composing,
+                    is_ascii_mode: self.ascii_mode,
+                    ..Default::default()
+                },
+            )
+        }
+    }
+
+    impl ImeBackend for MockBackend {
+        fn create_session(&mut self, _app_name: &str) -> Result<(u64, ImeStatus), String> {
+            Ok((1, self.make_state().1))
+        }
+        fn destroy_session(&mut self, _session_id: u64) {
+            self.preedit.clear();
+        }
+        fn has_session(&self, session_id: u64) -> bool {
+            session_id == 1
+        }
+        fn process_key(&mut self, _session_id: u64, keycode: i32, _mask: i32) -> KeyProcessOutput {
+            if let Some(ch) = char::from_u32(keycode as u32) {
+                if ch.is_ascii_alphabetic() {
+                    self.preedit.push(ch);
+                    let (context, status) = self.make_state();
+                    return KeyProcessOutput {
+                        eaten: true,
+                        commit: None,
+                        context,
+                        status,
+                    };
+                }
+            }
+            let (context, status) = self.make_state();
+            KeyProcessOutput {
+                eaten: false,
+                commit: None,
+                context,
+                status,
+            }
+        }
+        fn commit_composition(&mut self, _session_id: u64) -> KeyProcessOutput {
+            let text = std::mem::take(&mut self.preedit);
+            let (context, status) = self.make_state();
+            KeyProcessOutput {
+                eaten: true,
+                commit: if text.is_empty() { None } else { Some(text) },
+                context,
+                status,
+            }
+        }
+        fn clear_composition(&mut self, _session_id: u64) -> KeyProcessOutput {
+            self.preedit.clear();
+            let (context, status) = self.make_state();
+            KeyProcessOutput {
+                eaten: true,
+                commit: None,
+                context,
+                status,
+            }
+        }
+        fn select_candidate(&mut self, _session_id: u64, index: usize) -> KeyProcessOutput {
+            let (ctx, _) = self.make_state();
+            let chosen = ctx.candidates.get(index).map(|c| c.text.clone());
+            self.preedit.clear();
+            let (context, status) = self.make_state();
+            KeyProcessOutput {
+                eaten: chosen.is_some(),
+                commit: chosen,
+                context,
+                status,
+            }
+        }
+        fn highlight_candidate(&mut self, _session_id: u64, _index: usize) -> KeyProcessOutput {
+            let (context, status) = self.make_state();
+            KeyProcessOutput {
+                eaten: true,
+                commit: None,
+                context,
+                status,
+            }
+        }
+        fn change_page(&mut self, _session_id: u64, _backward: bool) -> KeyProcessOutput {
+            let (context, status) = self.make_state();
+            KeyProcessOutput {
+                eaten: true,
+                commit: None,
+                context,
+                status,
+            }
+        }
+        fn set_option(
+            &mut self,
+            _session_id: u64,
+            option: &str,
+            value: bool,
+        ) -> (ImeContext, ImeStatus) {
+            if option == "ascii_mode" {
+                self.ascii_mode = value;
+            }
+            self.make_state()
+        }
+        fn get_state(&mut self, _session_id: u64) -> (ImeContext, ImeStatus) {
+            self.make_state()
+        }
+    }
+
+    #[test]
+    fn ipc_router_drives_session_key_caret_and_select() {
+        let mut router = IpcRouter::new(MockBackend::new());
+        let (resp, _) = router.handle(IpcRequest::StartSession {
+            app_name: "notepad.exe".into(),
+        });
+        let sid = match resp {
+            IpcResponse::Session { session_id, .. } => session_id,
+            other => panic!("unexpected {other:?}"),
+        };
+
+        router.handle(IpcRequest::UpdateCaret {
+            session_id: sid,
+            left: 100,
+            top: 200,
+            right: 102,
+            bottom: 224,
+        });
+
+        let mut last_ev = None;
+        for ch in "nihao".chars() {
+            let (_, ev) = router.handle(IpcRequest::ProcessKey {
+                session_id: sid,
+                keycode: ch as i32,
+                mask: 0,
+            });
+            last_ev = ev;
+        }
+        let ev = last_ev.unwrap();
+        assert!(ev.visible);
+        assert!(ev.mode_badge.is_none());
+        assert_eq!(ev.caret.left, 100);
+        assert_eq!(ev.context.candidates[0].text, "你好");
+
+        let (sel_resp, sel_ev) = router.handle(IpcRequest::SelectCandidate {
+            session_id: sid,
+            index: 0,
+        });
+        match sel_resp {
+            IpcResponse::KeyResult { commit, eaten, .. } => {
+                assert!(eaten);
+                assert_eq!(commit.as_deref(), Some("你好"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(!sel_ev.unwrap().visible);
+    }
+
+    #[test]
+    fn ipc_router_emits_mode_badge_on_ascii_toggle() {
+        let mut router = IpcRouter::new(MockBackend::new());
+        // 无活跃会话时也能切换回退态
+        let ev0 = router.toggle_option_focused("ascii_mode");
+        assert_eq!(ev0.mode_badge.as_deref(), Some("英"));
+        assert!(ev0.status.is_ascii_mode);
+
+        let (resp, _) = router.handle(IpcRequest::StartSession {
+            app_name: "code.exe".into(),
+        });
+        let sid = match resp {
+            IpcResponse::Session { session_id, .. } => session_id,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(router.focused_session_id(), Some(sid));
+
+        let (_, ev_en) = router.handle(IpcRequest::SetOption {
+            session_id: sid,
+            option: "ascii_mode".into(),
+            value: true,
+        });
+        assert_eq!(ev_en.unwrap().mode_badge.as_deref(), Some("英"));
+
+        let (_, ev_zh) = router.handle(IpcRequest::SetOption {
+            session_id: sid,
+            option: "ascii_mode".into(),
+            value: false,
+        });
+        assert_eq!(ev_zh.unwrap().mode_badge.as_deref(), Some("中"));
+
+        let ev_toggle = router.toggle_option_focused("ascii_mode");
+        assert_eq!(ev_toggle.mode_badge.as_deref(), Some("英"));
+        assert!(router.current_ascii_mode());
+
+        let (_, ev_ipc_toggle) = router.handle(IpcRequest::ToggleOption {
+            session_id: sid,
+            option: "ascii_mode".into(),
+        });
+        assert_eq!(ev_ipc_toggle.unwrap().mode_badge.as_deref(), Some("中"));
+        assert!(!router.current_ascii_mode());
+    }
+}

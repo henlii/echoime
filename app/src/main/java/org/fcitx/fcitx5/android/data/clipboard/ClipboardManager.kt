@@ -186,8 +186,14 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
                 if (entry.text.isBlank()) return@withLock
                 try {
                     clbDao.find(entry.text, entry.sensitive)?.let {
-                        updateLastEntry(it.copy(timestamp = entry.timestamp))
-                        clbDao.updateTime(it.id, entry.timestamp)
+                        val refreshedTimestamp = resolveRefreshedClipboardTimestamp(entry.timestamp, it.timestamp)
+                        val refreshed = if (refreshedTimestamp > it.timestamp) {
+                            clbDao.updateTime(it.id, refreshedTimestamp)
+                            it.copy(timestamp = refreshedTimestamp)
+                        } else {
+                            it
+                        }
+                        updateLastEntry(refreshed)
                         return@withLock
                     }
                     val insertedEntry = clbDb.withTransaction {
@@ -212,11 +218,22 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
         if (unpinned.size > limit) {
             // the last one we will keep
             val last = unpinned
-                .sortedBy { it.id }
+                .sortedBy { it.timestamp }
                 .getOrNull(unpinned.size - limit)
             // delete all unpinned before that, or delete all when limit <= 0
             clbDao.markUnpinnedAsDeletedEarlierThan(last?.timestamp ?: System.currentTimeMillis())
         }
     }
 
+}
+
+internal fun resolveRefreshedClipboardTimestamp(
+    clipTimestamp: Long,
+    existingTimestamp: Long,
+    nowMs: Long = System.currentTimeMillis()
+): Long {
+    if (clipTimestamp > 0L) {
+        return if (clipTimestamp > existingTimestamp) clipTimestamp else existingTimestamp
+    }
+    return maxOf(nowMs, existingTimestamp + 1L)
 }

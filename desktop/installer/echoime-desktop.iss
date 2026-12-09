@@ -1,8 +1,13 @@
-; SPDX-License-Identifier: GPL-3.0-or-later
-; EchoIME Desktop (Windows) Inno Setup Installer Script
+﻿; SPDX-License-Identifier: GPL-3.0-or-later
+; EchoIME Windows Independent IME Inno Setup 6 Installer Script
 
-#define MyAppName "EchoIME 桌面端"
-#define MyAppVersion "0.3.0"
+#define MyAppName "EchoIME 输入法"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.4.1"
+#endif
+#ifndef TsfSrcSha
+  #define TsfSrcSha ""
+#endif
 #define MyAppPublisher "EchoIME Contributors"
 #define MyAppExeName "echoime-companion.exe"
 
@@ -11,10 +16,15 @@ AppId={{7B6F5C42-2B8E-4E91-9A0E-3C8F7E8D2A19}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={localappdata}\EchoIME
+DefaultDirName={autopf}\EchoIME
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
-OutputBaseFilename=EchoIME-Desktop-Setup-{#MyAppVersion}
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=admin
+SetupIconFile=..\assets\echoime.ico
+LicenseFile=..\..\LICENSE
+OutputDir=..\dist
+OutputBaseFilename=EchoIME-Windows-Setup-{#MyAppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -24,41 +34,94 @@ CloseApplications=yes
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"
-Name: "autostart"; Description: "开机自动在系统托盘启动 EchoIME 桌面端"; GroupDescription: "附加任务:"
+Name: "registerime"; Description: "注册为 Windows 系统输入法（TSF 64/32 位）"; GroupDescription: "输入法集成:"
+Name: "autostart"; Description: "开机自动启动 EchoIME 服务"; GroupDescription: "附加任务:"
+Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"; Flags: unchecked
 Name: "sendto"; Description: "添加到资源管理器右键「发送到」菜单"; GroupDescription: "附加任务:"
 
+[Dirs]
+Name: "{app}\rime-data"
+
 [Files]
-Source: "..\target\x86_64-pc-windows-gnu\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\EchoIME-Windows-x64\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\EchoIME-Windows-x64\rime.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\EchoIME-Windows-x64\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\EchoIME-Windows-x64\rime-ice.zip"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\dist\EchoIME-Windows-x64\echoime-tsf-x64.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: NeedCopyTsf64
+Source: "..\dist\EchoIME-Windows-x64\echoime-tsf-x86.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: NeedCopyTsf86
+Source: "..\dist\EchoIME-Windows-x64\tsf.sha256"; DestDir: "{app}"; Flags: ignoreversion; Check: NeedWriteTsfSha
+Source: "..\dist\EchoIME-Windows-x64\echoime.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\EchoIME-Windows-x64\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\EchoIME-Windows-x64\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--open-ui"
-Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--open-ui"; Tasks: desktopicon
-Name: "{usersendto}\EchoIME 传文件"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--send"; Tasks: sendto
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--open-ui"; IconFilename: "{app}\echoime.ico"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--open-ui"; IconFilename: "{app}\echoime.ico"; Tasks: desktopicon
+Name: "{usersendto}\EchoIME 传文件"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--send"; IconFilename: "{app}\echoime.ico"; Tasks: sendto
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "EchoIME_Companion"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--open-ui"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\echoime-tsf-x64.dll"""; Flags: runhidden waituntilterminated; Tasks: registerime
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""{app}\echoime-tsf-x86.dll"""; Flags: runhidden waituntilterminated; Tasks: registerime
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--open-ui"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--after-update"; Flags: nowait skipifnotsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "KillEchoIme"
+Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\echoime-tsf-x64.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregTsf64"
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/u /s ""{app}\echoime-tsf-x86.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregTsf32"
 
 [Code]
+var
+  Tsf64NeedsCopy: Boolean;
+  Tsf86NeedsCopy: Boolean;
+
+function ReadTrimmedSha(const Path: String): String;
+var
+  Raw: AnsiString;
+begin
+  Result := '';
+  if FileExists(Path) and LoadStringFromFile(Path, Raw) then
+    Result := Lowercase(Trim(String(Raw)));
+end;
+
+procedure ComputeTsfUpdateFlags;
+var
+  Expected, Installed: String;
+  Changed: Boolean;
+begin
+  Expected := Lowercase(Trim('{#TsfSrcSha}'));
+  Installed := ReadTrimmedSha(ExpandConstant('{app}\tsf.sha256'));
+  Changed := (Expected = '') or (Installed <> Expected);
+  Tsf64NeedsCopy := Changed or (not FileExists(ExpandConstant('{app}\echoime-tsf-x64.dll')));
+  Tsf86NeedsCopy := Changed or (not FileExists(ExpandConstant('{app}\echoime-tsf-x86.dll')));
+end;
+
+function NeedCopyTsf64: Boolean;
+begin
+  Result := Tsf64NeedsCopy;
+end;
+
+function NeedCopyTsf86: Boolean;
+begin
+  Result := Tsf86NeedsCopy;
+end;
+
+function NeedWriteTsfSha: Boolean;
+begin
+  Result := Tsf64NeedsCopy or Tsf86NeedsCopy or (not FileExists(ExpandConstant('{app}\tsf.sha256')));
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
 begin
   if CurStep = ssInstall then
   begin
+    ComputeTsfUpdateFlags;
     Exec('taskkill.exe', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  end;
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  ResultCode: Integer;
-begin
-  if CurUninstallStep = usUninstall then
-  begin
-    Exec('taskkill.exe', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(600);
   end;
 end;

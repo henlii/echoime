@@ -55,6 +55,300 @@ fn default_preset_timeout() -> u64 {
     25
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub backup_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub llm_models: Vec<String>,
+    #[serde(default)]
+    pub asr_models: Vec<String>,
+    #[serde(default = "default_provider_true")]
+    pub supports_llm: bool,
+    #[serde(default)]
+    pub supports_asr: bool,
+    #[serde(default = "default_provider_lang")]
+    pub language: String,
+    #[serde(default = "default_preset_timeout")]
+    pub timeout_sec: u64,
+    #[serde(default)]
+    pub built_in: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn default_provider_true() -> bool {
+    true
+}
+
+fn default_provider_lang() -> String {
+    "zh".to_string()
+}
+
+pub fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••".to_string();
+    }
+    let head: String = chars[..3].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••{tail}")
+}
+
+pub fn builtin_model_providers() -> Vec<ModelProviderConfig> {
+    let mk = |id: &str,
+              name: &str,
+              base_url: &str,
+              supports_asr: bool,
+              llm_models: &[&str],
+              asr_models: &[&str],
+              note: &str| {
+        ModelProviderConfig {
+            id: id.into(),
+            name: name.into(),
+            base_url: base_url.into(),
+            backup_url: String::new(),
+            api_key: String::new(),
+            llm_models: llm_models.iter().map(|s| (*s).into()).collect(),
+            asr_models: asr_models.iter().map(|s| (*s).into()).collect(),
+            supports_llm: true,
+            supports_asr,
+            language: "zh".into(),
+            timeout_sec: 20,
+            built_in: true,
+            note: note.into(),
+        }
+    };
+    vec![
+        mk(
+            "siliconflow",
+            "硅基流动 SiliconFlow",
+            "https://api.siliconflow.cn/v1",
+            true,
+            &[
+                "Qwen/Qwen2.5-7B-Instruct",
+                "deepseek-ai/DeepSeek-V3",
+                "Qwen/Qwen3-8B",
+            ],
+            &["FunAudioLLM/SenseVoiceSmall", "TeleAI/TeleSpeechASR"],
+            "国内直连，同时支持语音识别与大模型",
+        ),
+        mk(
+            "deepseek",
+            "DeepSeek",
+            "https://api.deepseek.com/v1",
+            false,
+            &["deepseek-chat", "deepseek-reasoner"],
+            &[],
+            "国内直连，中文润色自然",
+        ),
+        mk(
+            "openai",
+            "OpenAI",
+            "https://api.openai.com/v1",
+            true,
+            &["gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1-nano"],
+            &["gpt-4o-mini-transcribe", "whisper-1"],
+            "OpenAI 官方兼容接口",
+        ),
+        mk(
+            "groq",
+            "Groq",
+            "https://api.groq.com/openai/v1",
+            true,
+            &["llama-3.3-70b-versatile", "qwen-qwq-32b"],
+            &["whisper-large-v3-turbo", "whisper-large-v3"],
+            "超低延迟推理与语音识别",
+        ),
+        mk(
+            "dashscope",
+            "阿里百炼 DashScope",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            false,
+            &["qwen-turbo", "qwen-plus", "qwen-max"],
+            &[],
+            "阿里云通义千问 OpenAI 兼容模式",
+        ),
+        mk(
+            "bigmodel",
+            "智谱 BigModel",
+            "https://open.bigmodel.cn/api/paas/v4",
+            false,
+            &["glm-4-flash", "glm-4-air", "glm-4-plus"],
+            &[],
+            "国内直连，轻量快模型",
+        ),
+        mk(
+            "volcengine",
+            "火山方舟 Ark",
+            "https://ark.cn-beijing.volces.com/api/v3",
+            false,
+            &["doubao-1-5-lite-32k-250115", "doubao-1-5-pro-32k-250115"],
+            &[],
+            "字节豆包（可填推理接入点 ep-...）",
+        ),
+        mk(
+            "moonshot",
+            "Moonshot Kimi",
+            "https://api.moonshot.cn/v1",
+            false,
+            &["moonshot-v1-8k", "kimi-k2-0711-preview"],
+            &[],
+            "国内直连，长文润色友好",
+        ),
+        mk(
+            "gemini",
+            "Google Gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            false,
+            &["gemini-2.5-flash", "gemini-2.0-flash"],
+            &[],
+            "Google OpenAI 兼容端点",
+        ),
+        mk(
+            "openrouter",
+            "OpenRouter",
+            "https://openrouter.ai/api/v1",
+            false,
+            &[
+                "openai/gpt-4o-mini",
+                "google/gemini-2.5-flash",
+                "anthropic/claude-3.5-haiku",
+            ],
+            &[],
+            "多厂商模型聚合网关",
+        ),
+        mk(
+            "ollama",
+            "Ollama / 本地服务",
+            "http://127.0.0.1:11434/v1",
+            true,
+            &["qwen2.5:7b", "llama3.2:latest", "gemma3:4b"],
+            &["whisper-1"],
+            "本地或局域网自建 OpenAI 兼容服务",
+        ),
+    ]
+}
+
+pub fn merged_model_providers(cfg: &AppConfig) -> Vec<ModelProviderConfig> {
+    let mut result = builtin_model_providers();
+    for saved in &cfg.model_providers {
+        if let Some(existing) = result.iter_mut().find(|p| p.id == saved.id) {
+            if !saved.base_url.trim().is_empty() {
+                existing.base_url = saved.base_url.trim().to_string();
+            }
+            existing.backup_url = saved.backup_url.trim().to_string();
+            existing.api_key = saved.api_key.trim().to_string();
+            if !saved.llm_models.is_empty() {
+                existing.llm_models = saved.llm_models.clone();
+            }
+            if !saved.asr_models.is_empty() {
+                existing.asr_models = saved.asr_models.clone();
+            }
+            existing.supports_asr = saved.supports_asr;
+            if !saved.language.trim().is_empty() {
+                existing.language = saved.language.trim().to_string();
+            }
+            if saved.timeout_sec >= 5 {
+                existing.timeout_sec = saved.timeout_sec.clamp(5, 120);
+            }
+        } else {
+            let mut custom = saved.clone();
+            custom.built_in = false;
+            result.push(custom);
+        }
+    }
+
+    // 兼容老配置：若用户此前直接填过 llm_primary_url / asr_primary_url，按 host 回填或生成 legacy_custom
+    let any_configured = result.iter().any(|p| !p.api_key.is_empty() || !p.built_in);
+    if !any_configured {
+        let mut attach_legacy = |url: &str, key: &str, model: &str, is_asr: bool| {
+            let host = extract_host(url);
+            if host.is_empty() {
+                return;
+            }
+            if let Some(p) = result.iter_mut().find(|p| extract_host(&p.base_url) == host) {
+                if p.api_key.is_empty() && !key.trim().is_empty() {
+                    p.api_key = key.trim().to_string();
+                }
+                if !model.trim().is_empty() {
+                    let list = if is_asr {
+                        p.supports_asr = true;
+                        &mut p.asr_models
+                    } else {
+                        &mut p.llm_models
+                    };
+                    if !list.iter().any(|m| m == model.trim()) {
+                        list.insert(0, model.trim().to_string());
+                    }
+                }
+            } else if !result.iter().any(|p| p.id == "legacy_custom") {
+                result.push(ModelProviderConfig {
+                    id: "legacy_custom".into(),
+                    name: format!("已有自定义服务 ({host})"),
+                    base_url: url.trim().to_string(),
+                    backup_url: String::new(),
+                    api_key: key.trim().to_string(),
+                    llm_models: if !is_asr && !model.trim().is_empty() {
+                        vec![model.trim().to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    asr_models: if is_asr && !model.trim().is_empty() {
+                        vec![model.trim().to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    supports_llm: true,
+                    supports_asr: is_asr,
+                    language: "zh".into(),
+                    timeout_sec: 20,
+                    built_in: false,
+                    note: "从已有端点配置自动迁移".into(),
+                });
+            }
+        };
+        attach_legacy(&cfg.llm_primary_url, &cfg.llm_api_key, &cfg.llm_model, false);
+        attach_legacy(&cfg.asr_primary_url, &cfg.asr_api_key, &cfg.asr_model, true);
+    }
+
+    result
+}
+
+pub fn test_provider_endpoint(
+    base_url: &str,
+    backup_url: &str,
+    api_key: &str,
+    timeout_sec: u64,
+    is_asr: bool,
+) -> Result<String, String> {
+    let mut tmp = AppConfig::default();
+    let t = timeout_sec.clamp(5, 120);
+    if is_asr {
+        tmp.asr_primary_url = base_url.trim().to_string();
+        tmp.asr_backup_url = backup_url.trim().to_string();
+        tmp.asr_api_key = api_key.trim().to_string();
+        tmp.asr_timeout_sec = t;
+        test_asr_endpoint(&tmp)
+    } else {
+        tmp.llm_primary_url = base_url.trim().to_string();
+        tmp.llm_backup_url = backup_url.trim().to_string();
+        tmp.llm_api_key = api_key.trim().to_string();
+        tmp.llm_timeout_sec = t;
+        test_llm_endpoint(&tmp)
+    }
+}
+
 pub fn builtin_asr_presets() -> Vec<OnlineEndpointPreset> {
     vec![
         OnlineEndpointPreset {
@@ -1094,5 +1388,22 @@ mod tests {
         assert_eq!(stripped.online_presets[0].api_key, "");
         let kept = build_cloud_ai_profile(&cfg, true);
         assert_eq!(kept.online_presets[0].api_key, "sk-live-secret");
+    }
+
+    #[test]
+    fn builtin_providers_all_valid_and_key_masked() {
+        let list = builtin_model_providers();
+        assert_eq!(list.len(), 11);
+        for p in &list {
+            assert!(
+                p.base_url.starts_with("https://") || p.base_url.starts_with("http://"),
+                "invalid url: {}",
+                p.base_url
+            );
+            assert!(!p.llm_models.is_empty());
+        }
+        assert_eq!(mask_api_key(""), "");
+        assert_eq!(mask_api_key("123456"), "••••");
+        assert_eq!(mask_api_key("sk-1234567890abcd"), "sk-••••abcd");
     }
 }

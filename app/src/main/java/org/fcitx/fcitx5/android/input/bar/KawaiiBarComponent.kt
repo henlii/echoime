@@ -42,6 +42,7 @@ import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.echoime.sync.EchoFileTransferEngine
 import org.fcitx.fcitx5.android.echoime.sync.SyncClipboardCoordinator
 import org.fcitx.fcitx5.android.echoime.ui.EchoToolbarCatalog
+import org.fcitx.fcitx5.android.echoime.update.EchoUpdateManager
 import org.fcitx.fcitx5.android.echoime.voice.EchoVoiceController
 import org.fcitx.fcitx5.android.input.bar.ExpandButtonStateMachine.State.ClickToAttachWindow
 import org.fcitx.fcitx5.android.input.bar.ExpandButtonStateMachine.State.ClickToDetachWindow
@@ -163,7 +164,8 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     }
 
     private val clipboardSuggestion = prefs.clipboard.clipboardSuggestion
-    private val clipboardItemTimeout = prefs.clipboard.clipboardItemTimeout
+    private val dismissedClipboardSuggestionKey = prefs.internal.dismissedClipboardSuggestionKey
+    private val dismissedClipboardAttachmentKey = prefs.internal.dismissedClipboardAttachmentKey
     private val clipboardMaskSensitive by prefs.clipboard.clipboardMaskSensitive
     private val expandedCandidateStyle by prefs.keyboard.expandedCandidateStyle
     private val expandToolbarByDefault by prefs.keyboard.expandToolbarByDefault
@@ -171,9 +173,8 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     private val showVoiceInputButton by prefs.keyboard.showVoiceInputButton
     private val preferredVoiceInput by prefs.keyboard.preferredVoiceInput
 
-    private var clipboardTimeoutJob: Job? = null
-
     private var isClipboardFresh: Boolean = false
+    private var currentClipboardSignature: String? = null
     private var pendingRemoteAttachment: SyncClipboardCoordinator.RemoteAttachment? = null
     private var isInlineSuggestionPresent: Boolean = false
     private var isCapabilityFlagsPassword: Boolean = false
@@ -192,15 +193,22 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                 pendingRemoteAttachment = null
                 if (it.text.isEmpty()) {
                     isClipboardFresh = false
+                    currentClipboardSignature = null
                 } else {
-                    idleUi.clipboardUi.setIcon(R.drawable.ic_clipboard)
-                    idleUi.clipboardUi.text.text = if (it.sensitive && clipboardMaskSensitive) {
-                        ClipboardEntry.BULLET.repeat(min(42, it.text.length))
+                    val sig = clipboardTextSignature(it.timestamp, it.text)
+                    if (!shouldShowClipboardSuggestion(sig, dismissedClipboardSuggestionKey.getValue())) {
+                        isClipboardFresh = false
+                        currentClipboardSignature = null
                     } else {
-                        it.text.take(42)
+                        idleUi.clipboardUi.setIcon(R.drawable.ic_clipboard)
+                        idleUi.clipboardUi.text.text = if (it.sensitive && clipboardMaskSensitive) {
+                            ClipboardEntry.BULLET.repeat(min(24, it.text.length))
+                        } else {
+                            it.text.replace('\n', ' ').trim().take(24)
+                        }
+                        currentClipboardSignature = sig
+                        isClipboardFresh = true
                     }
-                    isClipboardFresh = true
-                    launchClipboardTimeoutJob()
                 }
                 evalIdleUiState()
             }
@@ -215,8 +223,13 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                     if (pendingRemoteAttachment != null) {
                         pendingRemoteAttachment = null
                         isClipboardFresh = false
+                        currentClipboardSignature = null
                         evalIdleUiState()
                     }
+                    return@launch
+                }
+                val sig = clipboardAttachmentSignature(attachment)
+                if (!shouldShowClipboardSuggestion(sig, dismissedClipboardAttachmentKey.getValue())) {
                     return@launch
                 }
                 pendingRemoteAttachment = attachment
@@ -224,9 +237,9 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                 val prefix = context.getString(
                     if (attachment.isImage) R.string.echo_bar_image_prefix else R.string.echo_bar_file_prefix
                 )
-                idleUi.clipboardUi.text.text = "$prefix ${attachment.fileName}".take(42)
+                idleUi.clipboardUi.text.text = "$prefix ${attachment.fileName}".take(24)
+                currentClipboardSignature = sig
                 isClipboardFresh = true
-                launchClipboardTimeoutJob()
                 evalIdleUiState()
             }
         }
@@ -236,42 +249,33 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         ManagedPreference.OnChangeListener<Boolean> { _, it ->
             if (!it) {
                 isClipboardFresh = false
+                currentClipboardSignature = null
+                pendingRemoteAttachment = null
                 evalIdleUiState()
-                clipboardTimeoutJob?.cancel()
-                clipboardTimeoutJob = null
             }
         }
 
-    @Keep
-    private val onClipboardTimeoutUpdateListener =
-        ManagedPreference.OnChangeListener<Int> { _, _ ->
-            when (idleUi.currentState) {
-                IdleUi.State.Clipboard -> {
-                    // renew timeout when clipboard suggestion is present
-                    launchClipboardTimeoutJob()
+    private fun dismissCurrentClipboardSuggestion() {
+        val isAttachment = pendingRemoteAttachment != null ||
+            currentClipboardSignature?.startsWith("file:") == true
+        currentClipboardSignature?.let { sig ->
+            if (sig.isNotEmpty()) {
+                if (isAttachment) {
+                    dismissedClipboardAttachmentKey.setValue(sig)
+                } else {
+                    dismissedClipboardSuggestionKey.setValue(sig)
                 }
-                else -> {}
             }
         }
-
-    private fun launchClipboardTimeoutJob() {
-        clipboardTimeoutJob?.cancel()
-        val timeout = clipboardItemTimeout.getValue() * 1000L
-        // never transition to ClipboardTimedOut state when timeout < 0
-        if (timeout < 0L) return
-        clipboardTimeoutJob = service.lifecycleScope.launch {
-            delay(timeout)
-            isClipboardFresh = false
-            pendingRemoteAttachment = null
-            clipboardTimeoutJob = null
-            evalIdleUiState()
-        }
+        isClipboardFresh = false
+        currentClipboardSignature = null
+        pendingRemoteAttachment = null
+        evalIdleUiState()
     }
 
     private fun evalIdleUiState(fromUser: Boolean = false) {
         val newState = when {
             numberRowState == NumberRowState.ForceShow -> IdleUi.State.NumberRow
-            isClipboardFresh -> IdleUi.State.Clipboard
             isInlineSuggestionPresent -> IdleUi.State.InlineSuggestion
             isCapabilityFlagsPassword && !isKeyboardLayoutNumber && numberRowState != NumberRowState.ForceHide -> IdleUi.State.NumberRow
             /**
@@ -284,8 +288,12 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
             expandToolbarByDefault == isToolbarManuallyToggled -> IdleUi.State.Empty
             else -> IdleUi.State.Toolbar
         }
-        if (newState == idleUi.currentState) return
-        idleUi.updateState(newState, fromUser)
+        if (newState != idleUi.currentState) {
+            idleUi.updateState(newState, fromUser)
+        }
+        idleUi.setClipboardSuggestionVisible(
+            isClipboardFresh && newState != IdleUi.State.InlineSuggestion && newState != IdleUi.State.NumberRow
+        )
     }
 
     private val hideKeyboardCallback = View.OnClickListener {
@@ -358,6 +366,14 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
 
     private val idleUi: IdleUi by lazy {
         IdleUi(context, theme, popup, commonKeyActionListener).apply {
+            EchoUpdateManager.ensureInitialized(context)
+            menuButton.setUpdateBadgeVisible(EchoUpdateManager.availableUpdate.value != null)
+            service.lifecycleScope.launch {
+                EchoUpdateManager.availableUpdate.collect { upd ->
+                    menuButton.setUpdateBadgeVisible(upd != null)
+                }
+            }
+            EchoUpdateManager.checkInBackgroundIfDue(force = false)
             menuButton.setOnClickListener {
                 windowManager.attachWindow(StatusAreaWindow())
             }
@@ -371,11 +387,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
             clipboardUi.suggestionView.apply {
                 setOnClickListener {
                     val attachment = pendingRemoteAttachment
-                    clipboardTimeoutJob?.cancel()
-                    clipboardTimeoutJob = null
-                    isClipboardFresh = false
-                    pendingRemoteAttachment = null
-                    evalIdleUiState()
+                    dismissCurrentClipboardSuggestion()
                     if (attachment != null) {
                         handleRemoteAttachmentTap(attachment)
                     } else {
@@ -394,6 +406,9 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                     }
                     true
                 }
+            }
+            clipboardUi.closeButton.setOnClickListener {
+                dismissCurrentClipboardSuggestion()
             }
             numberRow.apply {
                 onCollapseListener = {
@@ -490,22 +505,24 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     }
 
     override fun onScopeSetupFinished(scope: DynamicScope) {
-        val now = System.currentTimeMillis()
-        val clipboardTimeout = clipboardItemTimeout.getValue() * 1000L
-        val lastText = ClipboardManager.lastEntry
-        val lastAttachment = SyncClipboardCoordinator.getLatestAttachment()
-        val textFresh = lastText != null && (clipboardTimeout < 0L || now - lastText.timestamp < clipboardTimeout)
-        val attachmentFresh = lastAttachment != null && lastAttachment.localFile.isFile &&
-            (clipboardTimeout < 0L || now - lastAttachment.updatedAtMs < clipboardTimeout)
-        if (attachmentFresh && (!textFresh || lastAttachment.updatedAtMs >= lastText.timestamp)) {
-            onRemoteAttachmentListener.onAttachmentUpdate(lastAttachment)
-        } else if (textFresh) {
-            onClipboardUpdateListener.onUpdate(lastText)
+        val lastText = ClipboardManager.lastEntry?.takeIf { it.text.isNotEmpty() }
+        val lastAttachment = SyncClipboardCoordinator.getLatestAttachment()?.takeIf { it.localFile.isFile }
+        val preferAttachment = lastAttachment != null &&
+            (lastText == null || lastAttachment.updatedAtMs >= lastText.timestamp)
+        if (preferAttachment) {
+            val sig = clipboardAttachmentSignature(lastAttachment)
+            if (shouldShowClipboardSuggestion(sig, dismissedClipboardAttachmentKey.getValue())) {
+                onRemoteAttachmentListener.onAttachmentUpdate(lastAttachment)
+            }
+        } else if (lastText != null) {
+            val sig = clipboardTextSignature(lastText.timestamp, lastText.text)
+            if (shouldShowClipboardSuggestion(sig, dismissedClipboardSuggestionKey.getValue())) {
+                onClipboardUpdateListener.onUpdate(lastText)
+            }
         }
         ClipboardManager.addOnUpdateListener(onClipboardUpdateListener)
         SyncClipboardCoordinator.addAttachmentListener(onRemoteAttachmentListener)
         clipboardSuggestion.registerOnChangeListener(onClipboardSuggestionUpdateListener)
-        clipboardItemTimeout.registerOnChangeListener(onClipboardTimeoutUpdateListener)
         toolbarPinnedIds.registerOnChangeListener(onToolbarPinnedIdsChanged)
         toolbarShowLabels.registerOnChangeListener(onToolbarShowLabelsChanged)
         rebuildToolbarButtons()
@@ -679,6 +696,25 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
 
     companion object {
         const val HEIGHT = 40
+
+        fun clipboardTextSignature(timestamp: Long, text: String): String {
+            if (text.isEmpty()) return ""
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(text.toByteArray(Charsets.UTF_8))
+            val hex = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                hex.append(String.format("%02x", b))
+            }
+            return "text:$timestamp:$hex"
+        }
+
+        fun clipboardAttachmentSignature(attachment: SyncClipboardCoordinator.RemoteAttachment): String {
+            return "file:${attachment.updatedAtMs}:${attachment.fileName}:${attachment.size}"
+        }
+
+        fun shouldShowClipboardSuggestion(signature: String, dismissedSignature: String): Boolean {
+            return signature.isNotEmpty() && signature != dismissedSignature
+        }
     }
 
     fun onKeyboardLayoutSwitched(isNumber: Boolean) {

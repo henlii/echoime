@@ -14,6 +14,8 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import kotlinx.coroutines.delay
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import timber.log.Timber
 import java.io.IOException
@@ -31,6 +33,18 @@ class RimeSyncWorker(
             Timber.d("RimeSyncWorker skipped: WebDAV server URL is empty")
             return Result.success()
         }
+        val manual = inputData.getBoolean(KEY_MANUAL, false)
+        if (!manual) {
+            var waitedMs = 0L
+            while (RimeWebDavSyncEngine.isUserActivelyTyping(5_000L)) {
+                if (waitedMs >= 60_000L) {
+                    Timber.d("RimeSyncWorker deferred: user is actively typing")
+                    return Result.retry()
+                }
+                delay(2_000L)
+                waitedMs += 2_000L
+            }
+        }
         val result = RimeWebDavSyncEngine.syncNow()
         return result.fold(
             onSuccess = { Result.success() },
@@ -47,6 +61,7 @@ class RimeSyncWorker(
     companion object {
         const val UNIQUE_PERIODIC_WORK_NAME = "echoime_rime_sync"
         const val UNIQUE_ONETIME_WORK_NAME = "echoime_rime_sync_once"
+        private const val KEY_MANUAL = "manual"
         private const val MIN_INTERVAL_MINUTES = 15L
         private const val MAX_INTERVAL_MINUTES = 1440L
 
@@ -79,6 +94,7 @@ class RimeSyncWorker(
         fun enqueueOneTimeSync(context: Context): UUID {
             val request = OneTimeWorkRequestBuilder<RimeSyncWorker>()
                 .setConstraints(connectedConstraints())
+                .setInputData(workDataOf(KEY_MANUAL to true))
                 .build()
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 UNIQUE_ONETIME_WORK_NAME,

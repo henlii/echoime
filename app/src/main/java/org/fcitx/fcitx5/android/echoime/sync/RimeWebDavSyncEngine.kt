@@ -38,6 +38,25 @@ object RimeWebDavSyncEngine {
     private const val MERGE_SETTLE_DELAY_MS = 1_000L
 
     private val syncMutex = Mutex()
+    @Volatile
+    private var imeWindowShown: Boolean = false
+    @Volatile
+    private var lastImeHiddenAtMs: Long = 0L
+
+    fun onImeWindowShown() {
+        imeWindowShown = true
+    }
+
+    fun onImeWindowHidden() {
+        imeWindowShown = false
+        lastImeHiddenAtMs = System.currentTimeMillis()
+    }
+
+    fun isUserActivelyTyping(quietWindowMs: Long = 5_000L): Boolean {
+        if (imeWindowShown) return true
+        val hiddenAt = lastImeHiddenAtMs
+        return hiddenAt > 0L && (System.currentTimeMillis() - hiddenAt) < quietWindowMs
+    }
     private val stateJson = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true

@@ -110,6 +110,7 @@ object SyncClipboardCoordinator {
     private var lastPulledAtMs: Long = 0L
     private var lastPushedHash: String? = null
     private var lastPushedAtMs: Long = 0L
+    private var inFlightPushHash: String? = null
     private var lastPulledAttachmentHash: String? = null
     private var latestAttachment: RemoteAttachment? = null
     private var pendingLargeAttachment: PendingLargeAttachment? = null
@@ -276,6 +277,7 @@ object SyncClipboardCoordinator {
             lastPushedAtMs = System.currentTimeMillis()
             lastEtag = null
         }
+        AppPrefs.getInstance().internal.lastSyncedClipboardHash.setValue(hash)
     }
 
     fun notifyLocalAttachmentPushed(hash: String) {
@@ -320,11 +322,19 @@ object SyncClipboardCoordinator {
         lastPulledHash: String?,
         lastPushedHash: String?,
         currentLocalText: String?,
-        pulledText: String
+        pulledText: String,
+        inFlightPushHash: String? = null,
+        persistedSyncedHash: String? = null
     ): Boolean {
-        val alreadySeen = textHash == lastPulledHash || textHash == lastPushedHash
+        if (!forceManualPull && currentLocalText != null && currentLocalText == pulledText) {
+            return true
+        }
+        val alreadySeen = textHash == lastPulledHash ||
+            textHash == lastPushedHash ||
+            textHash == inFlightPushHash ||
+            textHash == persistedSyncedHash
         if (!alreadySeen) return false
-        // 自动轮询时若该远端文本已被处理过，绝不再写回剪贴板，避免覆盖用户刚复制的敏感密码
+        // 自动轮询时若该远端文本已被处理过，绝不再写回剪贴板，避免覆盖用户刚复制的敏感密码或反复触发弹窗
         if (!forceManualPull) return true
         return currentLocalText == pulledText
     }
@@ -364,27 +374,39 @@ object SyncClipboardCoordinator {
             for (text in pushQueue) {
                 val gen = pushSeq.value
                 if (!echoPrefs.scEnabled.getValue() || !echoPrefs.scAutoPush.getValue()) continue
-                val res = executePushWithRetry(
-                    retryDelaysMs = PUSH_RETRY_DELAYS_MS,
-                    shouldAbort = {
-                        pushSeq.value != gen ||
-                            !echoPrefs.scEnabled.getValue() ||
-                            !echoPrefs.scAutoPush.getValue()
-                    },
-                    onRetryScheduled = { attemptIdx, total ->
-                        recordStatus("推送失败，正在自动重试（$attemptIdx/$total）…")
-                    },
-                    waitForNext = { delayMs ->
-                        withTimeoutOrNull(delayMs) {
-                            pushSeq.first { it != gen }
-                        } != null
-                    },
-                    attempt = {
-                        val client = getOrCreateClient()
-                            ?: return@executePushWithRetry Result.failure(NonRetryableSyncException("未配置主服务器地址"))
-                        client.pushText(text)
+                val pushingHash = SyncClipboardHash.hashText(text)
+                synchronized(stateLock) {
+                    inFlightPushHash = pushingHash
+                }
+                val res = try {
+                    executePushWithRetry(
+                        retryDelaysMs = PUSH_RETRY_DELAYS_MS,
+                        shouldAbort = {
+                            pushSeq.value != gen ||
+                                !echoPrefs.scEnabled.getValue() ||
+                                !echoPrefs.scAutoPush.getValue()
+                        },
+                        onRetryScheduled = { attemptIdx, total ->
+                            recordStatus("推送失败，正在自动重试（$attemptIdx/$total）…")
+                        },
+                        waitForNext = { delayMs ->
+                            withTimeoutOrNull(delayMs) {
+                                pushSeq.first { it != gen }
+                            } != null
+                        },
+                        attempt = {
+                            val client = getOrCreateClient()
+                                ?: return@executePushWithRetry Result.failure(NonRetryableSyncException("未配置主服务器地址"))
+                            client.pushText(text)
+                        }
+                    )
+                } finally {
+                    synchronized(stateLock) {
+                        if (inFlightPushHash == pushingHash) {
+                            inFlightPushHash = null
+                        }
                     }
-                ) ?: continue
+                } ?: continue
 
                 res.onSuccess { pushed ->
                     synchronized(stateLock) {
@@ -392,6 +414,7 @@ object SyncClipboardCoordinator {
                         lastPushedAtMs = System.currentTimeMillis()
                         lastEtag = null
                     }
+                    AppPrefs.getInstance().internal.lastSyncedClipboardHash.setValue(pushed.hash)
                     val route = if (pushed.usedBackup) "备用" else "主"
                     recordStatus("已推送文本（${route}端点，${text.length} 字）")
                 }.onFailure { err ->
@@ -632,6 +655,17 @@ object SyncClipboardCoordinator {
         }
     }
 
+    private fun readCurrentLocalClipboardText(): String? {
+        ClipboardManager.lastEntry?.text?.let { return it }
+        return runCatching {
+            appContext.clipboardManager.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.text
+                ?.toString()
+        }.getOrNull()
+    }
+
     private suspend fun applyPulledResult(
         result: SyncClipboardClient.PullResult.Updated,
         forceManualPull: Boolean
@@ -641,7 +675,10 @@ object SyncClipboardCoordinator {
         if (text != null) {
             clearPendingLargeIfPresent()
             val textHash = SyncClipboardHash.hashText(text)
-            val currentLocalText = ClipboardManager.lastEntry?.text
+            val currentLocalText = readCurrentLocalClipboardText()
+            val persistedSyncedHash = AppPrefs.getInstance().internal.lastSyncedClipboardHash
+                .getValue()
+                .takeIf { it.isNotEmpty() }
             val skip = synchronized(stateLock) {
                 shouldSkipAutoApplyPulledText(
                     textHash = textHash,
@@ -649,10 +686,20 @@ object SyncClipboardCoordinator {
                     lastPulledHash = lastPulledHash,
                     lastPushedHash = lastPushedHash,
                     currentLocalText = currentLocalText,
-                    pulledText = text
+                    pulledText = text,
+                    inFlightPushHash = inFlightPushHash,
+                    persistedSyncedHash = persistedSyncedHash
                 )
             }
             if (skip) {
+                if (!forceManualPull && currentLocalText == text) {
+                    synchronized(stateLock) {
+                        lastPulledHash = textHash
+                    }
+                    if (persistedSyncedHash != textHash) {
+                        AppPrefs.getInstance().internal.lastSyncedClipboardHash.setValue(textHash)
+                    }
+                }
                 return "本地剪贴板已是最新"
             }
             // 先落防回环记录，再写回系统剪贴板；捕获 Android 1 MB Binder 事务超限避免崩溃
@@ -672,6 +719,7 @@ object SyncClipboardCoordinator {
                 recordStatus(msg)
                 return msg
             }
+            AppPrefs.getInstance().internal.lastSyncedClipboardHash.setValue(textHash)
             val msg = "已拉取文本（${route}端点，${text.length} 字）"
             recordStatus(msg)
             return msg
@@ -735,6 +783,7 @@ object SyncClipboardCoordinator {
                 fileName = savedFile.name,
                 declaredImage = declaredImage
             )
+            val stableUpdatedAtMs = savedFile.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
             val attachment = RemoteAttachment(
                 fileName = savedFile.name,
                 localFile = savedFile,
@@ -742,7 +791,7 @@ object SyncClipboardCoordinator {
                 size = savedFile.length(),
                 isImage = isImage,
                 hash = result.effectiveHash,
-                updatedAtMs = System.currentTimeMillis(),
+                updatedAtMs = stableUpdatedAtMs,
                 fromBackup = result.usedBackup
             )
             val shouldNotify = synchronized(stateLock) {

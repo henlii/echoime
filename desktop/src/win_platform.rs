@@ -10,7 +10,6 @@ use std::fs;
 use std::io::Cursor;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -30,7 +29,7 @@ use windows_sys::Win32::Media::Audio::{
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData, COPYDATASTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -47,19 +46,19 @@ extern "system" {
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_A, VK_C,
-    VK_CONTROL, VK_F10, VK_F9, VK_LWIN, VK_MENU, VK_Q, VK_RWIN, VK_SHIFT, VK_V,
+    VK_CONTROL, VK_F10, VK_F8, VK_F9, VK_H, VK_LWIN, VK_MENU, VK_Q, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::Shell::{
     DragQueryFileW, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow,
-    GetMessageW, IsWindow, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
+    FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, IsWindow, LoadImageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    TranslateMessage, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SW_SHOWNORMAL, WM_APP,
+    WM_CLIPBOARDUPDATE, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -68,18 +67,12 @@ const CF_HDROP: u32 = 15;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_NOTIFY_BALLOON: u32 = WM_APP + 2;
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 3;
+const WM_SYNC_TRAY_ICON: u32 = WM_APP + 4;
 
 const HOTKEY_VOICE: i32 = 1;
 const HOTKEY_AI: i32 = 2;
-
-const MENU_OPEN_UI: usize = 1001;
-const MENU_SYNC_RIME: usize = 1002;
-const MENU_PULL_SC: usize = 1003;
-const MENU_OPEN_DOWNLOADS: usize = 1004;
-const MENU_TOGGLE_PAUSE: usize = 1005;
-const MENU_EXIT: usize = 1006;
-const MENU_VOICE_INPUT: usize = 1007;
-const MENU_AI_ASSISTANT: usize = 1008;
+const HOTKEY_CLIPBOARD: i32 = 3;
+const COPYDATA_OPEN_OR_SEND: usize = 0x4543_484F;
 
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
@@ -94,9 +87,13 @@ pub enum TrayAction {
     PullClipboard,
     OpenDownloads,
     TogglePause,
+    ToggleFloatingBar,
+    ShowContextMenu { x: i32, y: i32 },
     ClipboardChanged,
     VoiceHotkey,
     AiHotkey,
+    ClipboardHotkey,
+    ExternalOpenOrSend(Vec<String>),
     Exit,
 }
 
@@ -113,8 +110,40 @@ struct GlobalWinContext {
 
 static WIN_CTX: OnceLock<GlobalWinContext> = OnceLock::new();
 static PENDING_BALLOON: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
-static PENDING_HOTKEYS: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+static PENDING_HOTKEYS: std::sync::Mutex<Option<(String, String, String)>> =
+    std::sync::Mutex::new(None);
 static ACTIVE_RECORDER: std::sync::Mutex<Option<ActiveRecorder>> = std::sync::Mutex::new(None);
+static VOICE_RMS_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TRAY_ICON_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRAY_HICON_RAW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// 检测 EchoIME TSF COM CLSID 是否已注册到 Windows 系统输入法列表。
+pub fn is_tsf_ime_registered() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ,
+    };
+    let subkey = to_wide("CLSID\\{E7B4A912-3C8E-4F21-9A5D-6E1F8C2B4D10}");
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CLASSES_ROOT, subkey.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+            RegCloseKey(hkey);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn sync_tray_icon_visibility(show: bool) {
+    if let Some(ctx) = WIN_CTX.get() {
+        let hwnd = ctx.hwnd.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_SYNC_TRAY_ICON, if show { 1 } else { 0 }, 0);
+            }
+        }
+    }
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -144,21 +173,33 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     }
 }
 
-pub fn open_ui_window(port: u16, token: &str) {
-    let url = format!("http://127.0.0.1:{port}/?token={token}");
-    for edge in [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-    ] {
-        if Path::new(edge).is_file() {
-            let _ = Command::new(edge).arg(format!("--app={url}")).spawn();
-            return;
-        }
-    }
+pub fn forward_to_running_instance(send_files: &[String]) -> bool {
+    let cls = to_wide("EchoIMECompanionWindowClass");
+    let payload = serde_json::to_vec(send_files).unwrap_or_else(|_| b"[]".to_vec());
     unsafe {
-        let op = to_wide("open");
-        let target = to_wide(&url);
-        ShellExecuteW(null_mut(), op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+        let mut hwnd = null_mut();
+        for _ in 0..10 {
+            hwnd = FindWindowW(cls.as_ptr(), null());
+            if !hwnd.is_null() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if hwnd.is_null() {
+            return false;
+        }
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_OPEN_OR_SEND,
+            cbData: payload.len() as u32,
+            lpData: payload.as_ptr() as *mut std::ffi::c_void,
+        };
+        SendMessageW(
+            hwnd,
+            WM_COPYDATA,
+            0,
+            &cds as *const COPYDATASTRUCT as isize,
+        );
+        true
     }
 }
 
@@ -167,6 +208,14 @@ pub fn open_folder(path: &Path) {
     unsafe {
         let op = to_wide("open");
         let target = to_wide(&path.to_string_lossy());
+        ShellExecuteW(null_mut(), op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+    }
+}
+
+pub fn open_system_keyboard_settings() {
+    unsafe {
+        let op = to_wide("open");
+        let target = to_wide("ms-settings:typing");
         ShellExecuteW(null_mut(), op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
     }
 }
@@ -294,13 +343,23 @@ fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
         "alt+q" => Some((MOD_ALT | MOD_NOREPEAT, VK_Q as u32)),
         "ctrl+shift+a" => Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_A as u32)),
         "f10" => Some((MOD_NOREPEAT, VK_F10 as u32)),
+        "alt+c" => Some((MOD_ALT | MOD_NOREPEAT, VK_C as u32)),
+        "ctrl+shift+h" => Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_H as u32)),
+        "f8" => Some((MOD_NOREPEAT, VK_F8 as u32)),
         _ => None,
     }
 }
 
-unsafe fn apply_hotkeys_on_window(hwnd: HWND, voice: &str, ai: &str, state: &AppState) {
+unsafe fn apply_hotkeys_on_window(
+    hwnd: HWND,
+    voice: &str,
+    ai: &str,
+    clipboard: &str,
+    state: &AppState,
+) {
     UnregisterHotKey(hwnd, HOTKEY_VOICE);
     UnregisterHotKey(hwnd, HOTKEY_AI);
+    UnregisterHotKey(hwnd, HOTKEY_CLIPBOARD);
     if let Some((mods, vk)) = parse_hotkey_spec(voice) {
         if RegisterHotKey(hwnd, HOTKEY_VOICE, mods, vk) == 0 {
             state.log(format!("注册语音热键 {voice} 失败（可能与其他软件冲突）"));
@@ -315,11 +374,18 @@ unsafe fn apply_hotkeys_on_window(hwnd: HWND, voice: &str, ai: &str, state: &App
             state.log(format!("已注册全局 AI 助手热键：{ai}"));
         }
     }
+    if let Some((mods, vk)) = parse_hotkey_spec(clipboard) {
+        if RegisterHotKey(hwnd, HOTKEY_CLIPBOARD, mods, vk) == 0 {
+            state.log(format!("注册剪贴板历史热键 {clipboard} 失败（可能与其他软件冲突）"));
+        } else {
+            state.log(format!("已注册全局剪贴板历史热键：{clipboard}"));
+        }
+    }
 }
 
-pub fn reload_hotkeys(voice: &str, ai: &str) {
+pub fn reload_hotkeys(voice: &str, ai: &str, clipboard: &str) {
     if let Ok(mut g) = PENDING_HOTKEYS.lock() {
-        *g = Some((voice.to_string(), ai.to_string()));
+        *g = Some((voice.to_string(), ai.to_string(), clipboard.to_string()));
     }
     if let Some(ctx) = WIN_CTX.get() {
         let hwnd = ctx.hwnd.load(Ordering::Relaxed) as HWND;
@@ -350,6 +416,29 @@ fn wait_modifiers_released() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+pub fn send_single_vk(vk: u16) {
+    let make_key = |code: u16, flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: code,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [make_key(vk, 0), make_key(vk, KEYEVENTF_KEYUP)];
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
     }
 }
 
@@ -427,6 +516,38 @@ pub fn paste_text_to_window(state: &AppState, target_hwnd: isize, text: &str) ->
     true
 }
 
+pub fn paste_image_file_to_window(state: &AppState, target_hwnd: isize, path: &Path) -> bool {
+    state.suppress_clipboard_for(std::time::Duration::from_secs(3));
+    if !write_clipboard_image_file(path) {
+        return false;
+    }
+    if target_hwnd != 0 {
+        unsafe {
+            let hwnd = target_hwnd as HWND;
+            if IsWindow(hwnd) != 0 {
+                SetForegroundWindow(hwnd);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    wait_modifiers_released();
+    send_ctrl_key(VK_V);
+    true
+}
+
+pub fn current_voice_level() -> f32 {
+    (VOICE_RMS_LEVEL.load(Ordering::Relaxed) as f32 / 1000.0).clamp(0.0, 1.0)
+}
+
+pub fn cancel_audio_recording() {
+    VOICE_RMS_LEVEL.store(0, Ordering::Relaxed);
+    let rec = ACTIVE_RECORDER.lock().ok().and_then(|mut g| g.take());
+    if let Some(rec) = rec {
+        rec.stop_flag.store(true, Ordering::Relaxed);
+        let _ = rec.join.join();
+    }
+}
+
 pub fn start_audio_recording() -> Result<(), String> {
     let mut guard = ACTIVE_RECORDER
         .lock()
@@ -440,8 +561,8 @@ pub fn start_audio_recording() -> Result<(), String> {
 
     let join = std::thread::spawn(move || -> Result<Vec<u8>, String> {
         const SAMPLE_RATE: u32 = 16000;
-        const CHUNK_BYTES: usize = 6400; // 200ms @ 16kHz 16-bit mono
-        const NUM_BUFS: usize = 4;
+        const CHUNK_BYTES: usize = 1600; // 50ms @ 16kHz 16-bit mono（驱动 20Hz 实时波形）
+        const NUM_BUFS: usize = 8;
         const MAX_PCM_BYTES: usize = 16000 * 2 * 60; // 60s max
 
         unsafe {
@@ -519,6 +640,8 @@ pub fn start_audio_recording() -> Result<(), String> {
                             std::ptr::read_unaligned(std::ptr::addr_of!(hdr.dwBytesRecorded)) as usize;
                         let n = recorded.min(CHUNK_BYTES);
                         if n > 0 {
+                            let lv = crate::d2d_layered::compute_pcm16_rms_level(&bufs[idx][..n]);
+                            VOICE_RMS_LEVEL.store(lv, Ordering::Relaxed);
                             pcm_out.extend_from_slice(&bufs[idx][..n]);
                         }
                         hdr.dwBytesRecorded = 0;
@@ -539,6 +662,7 @@ pub fn start_audio_recording() -> Result<(), String> {
                 let _ = waveInUnprepareHeader(hwi, &mut **hdr, hdr_size);
             }
             let _ = waveInClose(hwi);
+            VOICE_RMS_LEVEL.store(0, Ordering::Relaxed);
             drop(hdrs);
             drop(bufs);
 
@@ -857,8 +981,20 @@ fn rgba_to_dib(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-fn create_green_tray_icon() -> HICON {
+fn load_echoime_tray_icon(hinst: HINSTANCE) -> HICON {
     unsafe {
+        let loaded = LoadImageW(
+            hinst,
+            1usize as *const u16,
+            IMAGE_ICON,
+            32,
+            32,
+            LR_DEFAULTCOLOR,
+        ) as HICON;
+        if !loaded.is_null() {
+            return loaded;
+        }
+        // 回退：钴蓝 #2563EB 圆底 + 白色声波图标
         let size = 32i32;
         let mut bi: BITMAPINFO = std::mem::zeroed();
         bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -884,19 +1020,18 @@ fn create_green_tray_icon() -> HICON {
                     let dist = (dx * dx + dy * dy).sqrt();
                     let idx = ((y * size + x) * 4) as usize;
                     if dist <= 14.2 {
-                        // White "E" / echo bars inside #07C160 circle
-                        let is_white = (x >= 9 && x <= 12 && y >= 8 && y <= 23)
-                            || (x >= 12 && x <= 22 && ((y >= 8 && y <= 11) || (y >= 14 && y <= 17) || (y >= 20 && y <= 23)));
+                        let is_white = (x >= 14 && x <= 17 && y >= 8 && y <= 23)
+                            || ((x >= 9 && x <= 11 || x >= 20 && x <= 22) && y >= 11 && y <= 20);
                         if is_white {
                             pixels[idx] = 255;
                             pixels[idx + 1] = 255;
                             pixels[idx + 2] = 255;
                             pixels[idx + 3] = 255;
                         } else {
-                            // #07C160 in BGRA
-                            pixels[idx] = 0x60;
-                            pixels[idx + 1] = 0xC1;
-                            pixels[idx + 2] = 0x07;
+                            // #2563EB in BGRA
+                            pixels[idx] = 0xEB;
+                            pixels[idx + 1] = 0x63;
+                            pixels[idx + 2] = 0x25;
                             pixels[idx + 3] = 255;
                         }
                     }
@@ -938,6 +1073,9 @@ unsafe extern "system" fn wnd_proc(
                     HOTKEY_AI => {
                         let _ = ctx.action_tx.send(TrayAction::AiHotkey);
                     }
+                    HOTKEY_CLIPBOARD => {
+                        let _ = ctx.action_tx.send(TrayAction::ClipboardHotkey);
+                    }
                     _ => {}
                 }
             }
@@ -945,8 +1083,27 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_RELOAD_HOTKEYS => {
             if let (Some(ctx), Ok(mut g)) = (WIN_CTX.get(), PENDING_HOTKEYS.lock()) {
-                if let Some((voice, ai)) = g.take() {
-                    apply_hotkeys_on_window(hwnd, &voice, &ai, &ctx.state);
+                if let Some((voice, ai, clipboard)) = g.take() {
+                    apply_hotkeys_on_window(hwnd, &voice, &ai, &clipboard, &ctx.state);
+                }
+            }
+            0
+        }
+        WM_COPYDATA => {
+            if lparam != 0 {
+                let cds = &*(lparam as *const COPYDATASTRUCT);
+                if cds.dwData == COPYDATA_OPEN_OR_SEND && cds.cbData <= 256 * 1024 {
+                    let paths: Vec<String> = if cds.cbData > 0 && !cds.lpData.is_null() {
+                        let bytes =
+                            std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                        serde_json::from_slice(bytes).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(ctx) = WIN_CTX.get() {
+                        let _ = ctx.action_tx.send(TrayAction::ExternalOpenOrSend(paths));
+                    }
+                    return 1;
                 }
             }
             0
@@ -978,6 +1135,35 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_SYNC_TRAY_ICON => {
+            let want = wparam != 0;
+            let currently = TRAY_ICON_SHOWN.load(Ordering::Relaxed);
+            if want && !currently {
+                let hicon = TRAY_HICON_RAW.load(Ordering::Relaxed) as HICON;
+                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = 1;
+                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.uCallbackMessage = WM_TRAYICON;
+                nid.hIcon = hicon;
+                let tip = to_wide("EchoIME 输入法（点击打开面板）");
+                for (i, &c) in tip.iter().take(127).enumerate() {
+                    nid.szTip[i] = c;
+                }
+                if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                    TRAY_ICON_SHOWN.store(true, Ordering::Relaxed);
+                }
+            } else if !want && currently {
+                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = 1;
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                TRAY_ICON_SHOWN.store(false, Ordering::Relaxed);
+            }
+            0
+        }
         WM_TRAYICON => {
             let ev = (lparam & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
@@ -985,66 +1171,12 @@ unsafe extern "system" fn wnd_proc(
                     let _ = ctx.action_tx.send(TrayAction::OpenUi);
                 }
             } else if ev == WM_RBUTTONUP {
-                let paused = WIN_CTX
-                    .get()
-                    .map(|c| c.state.paused.load(Ordering::Relaxed))
-                    .unwrap_or(false);
-                let hmenu = CreatePopupMenu();
-                if !hmenu.is_null() {
-                    AppendMenuW(hmenu, MF_STRING, MENU_OPEN_UI, to_wide("打开 EchoIME 面板").as_ptr());
-                    AppendMenuW(hmenu, MF_STRING, MENU_VOICE_INPUT, to_wide("开始/停止语音输入").as_ptr());
-                    AppendMenuW(hmenu, MF_STRING, MENU_AI_ASSISTANT, to_wide("打开 AI 助手").as_ptr());
-                    AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-                    AppendMenuW(hmenu, MF_STRING, MENU_SYNC_RIME, to_wide("立即同步 Rime 词库").as_ptr());
-                    AppendMenuW(hmenu, MF_STRING, MENU_PULL_SC, to_wide("立即拉取剪贴板").as_ptr());
-                    AppendMenuW(hmenu, MF_STRING, MENU_OPEN_DOWNLOADS, to_wide("打开接收目录").as_ptr());
-                    AppendMenuW(
-                        hmenu,
-                        MF_STRING,
-                        MENU_TOGGLE_PAUSE,
-                        to_wide(if paused { "恢复自动同步" } else { "暂停自动同步" }).as_ptr(),
-                    );
-                    AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-                    AppendMenuW(hmenu, MF_STRING, MENU_EXIT, to_wide("退出 EchoIME 伴侣").as_ptr());
-                    let mut pt: POINT = std::mem::zeroed();
-                    GetCursorPos(&mut pt);
-                    SetForegroundWindow(hwnd);
-                    TrackPopupMenu(hmenu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, null());
-                    DestroyMenu(hmenu);
-                }
-            }
-            0
-        }
-        WM_COMMAND => {
-            let cmd = wparam & 0xFFFF;
-            if let Some(ctx) = WIN_CTX.get() {
-                match cmd {
-                    MENU_OPEN_UI => {
-                        let _ = ctx.action_tx.send(TrayAction::OpenUi);
-                    }
-                    MENU_VOICE_INPUT => {
-                        let _ = ctx.action_tx.send(TrayAction::VoiceHotkey);
-                    }
-                    MENU_AI_ASSISTANT => {
-                        let _ = ctx.action_tx.send(TrayAction::AiHotkey);
-                    }
-                    MENU_SYNC_RIME => {
-                        let _ = ctx.action_tx.send(TrayAction::SyncRime);
-                    }
-                    MENU_PULL_SC => {
-                        let _ = ctx.action_tx.send(TrayAction::PullClipboard);
-                    }
-                    MENU_OPEN_DOWNLOADS => {
-                        let _ = ctx.action_tx.send(TrayAction::OpenDownloads);
-                    }
-                    MENU_TOGGLE_PAUSE => {
-                        let _ = ctx.action_tx.send(TrayAction::TogglePause);
-                    }
-                    MENU_EXIT => {
-                        let _ = ctx.action_tx.send(TrayAction::Exit);
-                        DestroyWindow(hwnd);
-                    }
-                    _ => {}
+                let mut pt: POINT = std::mem::zeroed();
+                GetCursorPos(&mut pt);
+                if let Some(ctx) = WIN_CTX.get() {
+                    let _ = ctx
+                        .action_tx
+                        .send(TrayAction::ShowContextMenu { x: pt.x, y: pt.y });
                 }
             }
             0
@@ -1052,12 +1184,15 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             UnregisterHotKey(hwnd, HOTKEY_VOICE);
             UnregisterHotKey(hwnd, HOTKEY_AI);
+            UnregisterHotKey(hwnd, HOTKEY_CLIPBOARD);
             RemoveClipboardFormatListener(hwnd);
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = 1;
-            Shell_NotifyIconW(NIM_DELETE, &nid);
+            if TRAY_ICON_SHOWN.swap(false, Ordering::Relaxed) {
+                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = 1;
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
             PostQuitMessage(0);
             0
         }
@@ -1117,27 +1252,40 @@ pub fn run_tray_and_clipboard_loop(
         AddClipboardFormatListener(hwnd);
         {
             let cfg = state.config.read().unwrap().clone();
-            apply_hotkeys_on_window(hwnd, &cfg.voice_hotkey, &cfg.ai_hotkey, &state);
+            apply_hotkeys_on_window(
+                hwnd,
+                &cfg.voice_hotkey,
+                &cfg.ai_hotkey,
+                &cfg.clipboard_hotkey,
+                &state,
+            );
         }
-        let icon = create_green_tray_icon();
-        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = 1;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = icon;
-        let tip = to_wide("EchoIME 伴侣（点击打开面板）");
-        for (i, &c) in tip.iter().take(127).enumerate() {
-            nid.szTip[i] = c;
+        let icon = load_echoime_tray_icon(hinst);
+        TRAY_HICON_RAW.store(icon as isize, Ordering::Relaxed);
+        let show_extra = state.config.read().unwrap().ime_show_extra_tray_icon;
+        if !is_tsf_ime_registered() || show_extra {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAYICON;
+            nid.hIcon = icon;
+            let tip = to_wide("EchoIME 输入法（点击打开面板）");
+            for (i, &c) in tip.iter().take(127).enumerate() {
+                nid.szTip[i] = c;
+            }
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                TRAY_ICON_SHOWN.store(true, Ordering::Relaxed);
+            }
         }
-        Shell_NotifyIconW(NIM_ADD, &nid);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        TRAY_HICON_RAW.store(0, Ordering::Relaxed);
         if !icon.is_null() {
             DestroyIcon(icon);
         }

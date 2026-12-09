@@ -514,6 +514,7 @@ pub fn validate_tar_entries(listing: &str) -> Result<(), String> {
 }
 
 fn new_hidden_command(program: &str) -> Command {
+    #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {

@@ -48,7 +48,7 @@ class AlphabetKey(
     Appearance.AltText(
         displayText = character,
         altText = punctuation,
-        textSize = 20.5f,
+        textSize = 21.5f,
         variant = variant
     ),
     setOf(
@@ -139,8 +139,8 @@ class LayoutSwitchKey(
 ) : KeyDef(
     Appearance.Text(
         displayText,
-        textSize = 16f,
-        textStyle = Typeface.BOLD,
+        textSize = 15f,
+        textStyle = Typeface.NORMAL,
         percentWidth = percentWidth,
         variant = variant
     ),
@@ -218,18 +218,18 @@ class CommaKey(
 
 class SymbolSwitchKey(
     displayText: String = "符",
-    percentWidth: Float = 0.13f,
+    percentWidth: Float = 0.115f,
     variant: Variant = Variant.Alternative
 ) : KeyDef(
     Appearance.Text(
         displayText = displayText,
-        textSize = 16f,
-        textStyle = Typeface.BOLD,
+        textSize = 15.5f,
+        textStyle = Typeface.NORMAL,
         percentWidth = percentWidth,
         variant = variant
     ),
     setOf(
-        Behavior.Press(KeyAction.LayoutSwitchAction(PickerWindow.Key.Symbol.name))
+        Behavior.Press(KeyAction.PickerSwitchAction(PickerWindow.Key.Symbol))
     ),
     arrayOf(
         Popup.Menu(
@@ -295,7 +295,7 @@ class EmojiSymbolKey(
 )
 
 class PeriodCommaKey(
-    percentWidth: Float = 0.105f,
+    percentWidth: Float = 0.10f,
     variant: Variant = Variant.Normal
 ) : KeyDef(
     Appearance.AltText(
@@ -323,7 +323,7 @@ class PeriodCommaKey(
 
 class LanguageKey(
     percentWidth: Float = 0.12f,
-    variant: Variant = Variant.Normal
+    variant: Variant = Variant.Alternative
 ) : KeyDef(
     Appearance.Image(
         src = R.drawable.ic_echo_lang_zh_24,
@@ -353,11 +353,11 @@ class SpaceKey : KeyDef(
     )
 )
 
-class TextReturnKey(percentWidth: Float = 0.20f) : KeyDef(
+class TextReturnKey(percentWidth: Float = 0.205f) : KeyDef(
     Appearance.Text(
         displayText = "换行",
-        textSize = 16f,
-        textStyle = Typeface.NORMAL,
+        textSize = 15.5f,
+        textStyle = Typeface.BOLD,
         percentWidth = percentWidth,
         variant = Variant.Accent,
         border = Border.Special,

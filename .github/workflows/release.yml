@@ -1,0 +1,59 @@
+name: Release EchoIME
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.4.1)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install MinGW cross-compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64
+      - name: Build Windows Desktop Installer
+        run: |
+          bash scripts/fetch-rime-ice.sh || true
+          bash scripts/package-windows-desktop.sh
+      - name: Generate update-manifest.json
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          WIN_VER="$(python3 -c '
+          import re
+          txt = open("desktop/Cargo.toml", encoding="utf-8").read()
+          m = re.search(r"(?m)^\s*version\s*=\s*\"([^\"]+)\"", txt)
+          print(m.group(1) if m else "")
+          ')"
+          WIN_VER="${WIN_VER:-${TAG#v}}"
+          EXE=$(ls desktop/dist/EchoIME-Windows-Setup-*.exe | head -n 1)
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          LATEST_MANIFEST="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/update-manifest.json"
+          python3 scripts/generate-update-manifest.py \
+            --windows-version "$WIN_VER" \
+            --windows-exe "$EXE" \
+            --windows-url "${BASE}/$(basename "$EXE")" \
+            --merge-from "$LATEST_MANIFEST" \
+            --notes "EchoIME ${TAG} 自动构建发布" \
+            --output desktop/dist/update-manifest.json
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: |
+            desktop/dist/EchoIME-Windows-Setup-*.exe
+            desktop/dist/EchoIME-Windows-x64-*-portable.zip
+            desktop/dist/update-manifest.json

@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
+
+export type WindowMode = "settings" | "wizard";
+export type TabId = "appearance" | "models" | "voice" | "ai" | "sync" | "about";
+
+export interface ModelProvider {
+  id: string;
+  name: string;
+  baseUrl: string;
+  backupUrl: string;
+  hasApiKey: boolean;
+  apiKeyMask: string;
+  llmModels: string[];
+  asrModels: string[];
+  supportsLlm: boolean;
+  supportsAsr: boolean;
+  language: string;
+  timeoutSec: number;
+  builtIn: boolean;
+  note: string;
+}
+
+export interface ModelCard {
+  id: string;
+  name: string;
+  badge: string;
+  description: string;
+  sizeLabel: string;
+  installed: boolean;
+  active: boolean;
+}
+
+export interface NodeOption {
+  nodeId: string;
+  label: string;
+}
+
+export interface IncomingItem {
+  bucketLabel: string;
+  name: string;
+  sizeText: string;
+  remotePath: string;
+}
+
+export interface AvailableUpdate {
+  version: string;
+  url: string;
+  sha256: string;
+  size: number;
+  notes: string;
+  publishedAt: string;
+}
+
+export interface DownloadProgress {
+  label: string;
+  stage: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  ratio: number;
+}
+
+export interface DesktopConfig {
+  serverPrimaryUrl: string;
+  serverBackupUrl: string;
+  serverUsername: string;
+  serverPassword: string;
+  useSeparateEndpoints: boolean;
+  scEnabled: boolean;
+  scPrimaryUrl: string;
+  scBackupUrl: string;
+  scUsername: string;
+  scPassword: string;
+  rimeEnabled: boolean;
+  rimePrimaryUrl: string;
+  rimeBackupUrl: string;
+  rimeUsername: string;
+  rimePassword: string;
+  deviceId: string;
+  displayName: string;
+  rimeSyncIntervalMin: number;
+  downloadsDir: string;
+  voiceHotkey: string;
+  aiHotkey: string;
+  clipboardHotkey: string;
+  asrMode: string;
+  asrPrimaryUrl: string;
+  asrBackupUrl: string;
+  asrApiKey: string;
+  asrModel: string;
+  asrLanguage: string;
+  offlineAsrModelId: string;
+  offlineAsrCliPath: string;
+  llmPostProcessEnabled: boolean;
+  llmPrimaryUrl: string;
+  llmBackupUrl: string;
+  llmApiKey: string;
+  llmModel: string;
+  styleProfileWork: string;
+  styleProfileCasual: string;
+  modelMirrorPrefix: string;
+  imeThemeId: string;
+  imeHorizontal: boolean;
+  imeFontSize: number;
+  imeShowFloatingBar: boolean;
+  imeShowModePill: boolean;
+  imeShowExtraTrayIcon: boolean;
+  onboardingCompleted: boolean;
+  autoCheckUpdates: boolean;
+  updateManifestUrl: string;
+  skippedUpdateVersion: string;
+  lastUpdateCheckMs?: number;
+  // Rime 外观细节
+  fontFace: string;
+  cornerRadius: number;
+  roundCorner: number;
+  borderWidth: number;
+  pageSize: number;
+  shiftMode: string;
+}
+
+export interface AppSnapshot {
+  appVersion: string;
+  windowMode: WindowMode;
+  darkMode: boolean;
+  builtinImeReady: boolean;
+  tsfRegistered: boolean;
+  selfInfo: string;
+  paused: boolean;
+  scHealthy: boolean;
+  webdavHealthy: boolean;
+  sseConnected: boolean;
+  scStatus: string;
+  rimeStatus: string;
+  scCacheText: string;
+  hasPendingLarge: boolean;
+  pendingLargeText: string;
+  rimeEnvSummary: string;
+  voiceRecording: boolean;
+  voiceStatus: string;
+  modelEnvSummary: string;
+  grammarModels: ModelCard[];
+  offlineAsrModels: ModelCard[];
+  modelDownload: DownloadProgress | null;
+  aiInputText: string;
+  aiOutputText: string;
+  aiStatus: string;
+  aiBusy: boolean;
+  nodes: NodeOption[];
+  queuedFiles: string[];
+  incomingFiles: IncomingItem[];
+  logsText: string;
+  availableUpdate: AvailableUpdate | null;
+  updateStatus: string;
+  updateDownload: DownloadProgress | null;
+  providers: ModelProvider[];
+  activeLlmProviderId: string;
+  activeAsrProviderId: string;
+  activeLlmSummary: string;
+  activeAsrSummary: string;
+  config: DesktopConfig;
+}
+
+export interface HostEvent {
+  type: "snapshot" | "toast" | "navigate" | "ai_chunk";
+  payload: unknown;
+}
+
+declare global {
+  interface Window {
+    chrome?: {
+      webview?: {
+        postMessage: (msg: string) => void;
+        addEventListener: (
+          type: "message",
+          listener: (e: { data: unknown }) => void
+        ) => void;
+        removeEventListener: (
+          type: "message",
+          listener: (e: { data: unknown }) => void
+        ) => void;
+      };
+    };
+  }
+}
+
+let reqSeq = 1;
+const pending = new Map<
+  number,
+  { resolve: (v: unknown) => void; reject: (e: Error) => void }
+>();
+const listeners = new Set<(ev: HostEvent) => void>();
+
+function initListener() {
+  const wv = window.chrome?.webview;
+  if (!wv) return;
+  wv.addEventListener("message", (event) => {
+    try {
+      const data =
+        typeof event.data === "string" ? JSON.parse(event.data) : event.data;
+      if (data && typeof data === "object" && "replyId" in data) {
+        const id = Number((data as { replyId: number }).replyId);
+        const slot = pending.get(id);
+        if (slot) {
+          pending.delete(id);
+          if ((data as { ok?: boolean }).ok) {
+            slot.resolve((data as { data?: unknown }).data);
+          } else {
+            slot.reject(
+              new Error((data as { error?: string }).error || "操作失败")
+            );
+          }
+        }
+        return;
+      }
+      if (data && typeof data === "object" && "type" in data) {
+        listeners.forEach((fn) => fn(data as HostEvent));
+      }
+    } catch {
+      // ignore malformed messages
+    }
+  });
+}
+
+initListener();
+
+export function onHostEvent(fn: (ev: HostEvent) => void): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+export function invoke<T = unknown>(
+  cmd: string,
+  payload: Record<string, unknown> = {}
+): Promise<T> {
+  const wv = window.chrome?.webview;
+  if (!wv) {
+    return Promise.resolve(undefined as T);
+  }
+  const id = reqSeq++;
+  return new Promise<T>((resolve, reject) => {
+    pending.set(id, {
+      resolve: resolve as (v: unknown) => void,
+      reject,
+    });
+    wv.postMessage(JSON.stringify({ id, cmd, payload }));
+    setTimeout(() => {
+      if (pending.has(id)) {
+        pending.delete(id);
+        reject(new Error("请求超时"));
+      }
+    }, 30000);
+  });
+}

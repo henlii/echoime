@@ -6,7 +6,11 @@ package org.fcitx.fcitx5.android.input.bar.ui
 
 import android.content.Context
 import android.content.res.ColorStateList
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.view.View
 import android.view.ViewPropertyAnimator
+import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.annotation.ColorInt
 import androidx.annotation.DrawableRes
@@ -37,6 +41,17 @@ class ToolButton(context: Context) : CustomGestureView(context) {
         scaleType = ImageView.ScaleType.CENTER_INSIDE
     }
 
+    private val updateBadge = View(context).apply {
+        isClickable = false
+        isFocusable = false
+        visibility = View.GONE
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(0xFFEF4444.toInt())
+            setStroke(dp(1.5f).toInt().coerceAtLeast(1), 0xFFFFFFFF.toInt())
+        }
+    }
+
     var iconRotation: Float
         get() = image.rotation
         set(value) {
@@ -48,6 +63,17 @@ class ToolButton(context: Context) : CustomGestureView(context) {
         setIcon(icon)
         setPressHighlightColor(theme.keyPressHighlightColor)
         add(image, lParams(wrapContent, wrapContent, gravityCenter))
+        add(
+            updateBadge,
+            FrameLayout.LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(1)
+                marginEnd = dp(1)
+            }
+        )
+    }
+
+    fun setUpdateBadgeVisible(visible: Boolean) {
+        updateBadge.visibility = if (visible) View.VISIBLE else View.GONE
     }
 
     fun iconAnimate(): ViewPropertyAnimator = image.animate()

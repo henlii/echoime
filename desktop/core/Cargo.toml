@@ -1,0 +1,11 @@
+[package]
+name = "echoime-core"
+version = "0.4.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Cross-platform shared EchoIME core: librime C ABI engine, IPC protocol, Rime bootstrap, and unified theme tokens"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zip = { version = "2", default-features = false, features = ["deflate"] }

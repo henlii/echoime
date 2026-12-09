@@ -20,6 +20,7 @@ import org.fcitx.fcitx5.android.core.RawConfig
 import org.fcitx.fcitx5.android.data.quickphrase.QuickPhrase
 import org.fcitx.fcitx5.android.echoime.ui.EchoAiSettingsFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoOfflineModelsFragment
+import org.fcitx.fcitx5.android.echoime.ui.EchoOnboardingFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoOnlineModelsFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoSyncSettingsFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoTransferFragment
@@ -96,6 +97,9 @@ sealed class SettingsRoute : Parcelable {
 
     @Serializable
     data object EchoOfflineModels : SettingsRoute()
+
+    @Serializable
+    data object EchoOnboarding : SettingsRoute()
 
     @Serializable
     data object Symbol : SettingsRoute()
@@ -250,6 +254,9 @@ sealed class SettingsRoute : Parcelable {
             }
             fragment<EchoOfflineModelsFragment, EchoOfflineModels> {
                 label = ctx.getString(R.string.echo_offline_models)
+            }
+            fragment<EchoOnboardingFragment, EchoOnboarding> {
+                label = ctx.getString(R.string.echo_onboarding)
             }
             fragment<SymbolSettingsFragment, Symbol> {
                 label = ctx.getString(R.string.emoji_and_symbols)

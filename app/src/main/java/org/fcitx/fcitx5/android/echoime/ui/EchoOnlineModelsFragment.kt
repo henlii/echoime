@@ -6,671 +6,477 @@ package org.fcitx.fcitx5.android.echoime.ui
 
 import android.os.Bundle
 import android.text.InputType
+import android.view.View
+import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
-import androidx.preference.EditTextPreference
 import androidx.preference.Preference
-import androidx.preference.PreferenceCategory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
-import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.echoime.ai.EchoAsrClient
 import org.fcitx.fcitx5.android.echoime.ai.EchoLlmClient
-import org.fcitx.fcitx5.android.echoime.ai.EchoOnlineEndpointCatalog
-import org.fcitx.fcitx5.android.echoime.ai.EchoOnlineEndpointKind
-import org.fcitx.fcitx5.android.echoime.ai.EchoOnlineEndpointPreset
-import org.fcitx.fcitx5.android.echoime.ai.EchoOnlinePresetStore
+import org.fcitx.fcitx5.android.echoime.ai.EchoModelProvider
+import org.fcitx.fcitx5.android.echoime.ai.EchoModelProviderCatalog
+import org.fcitx.fcitx5.android.echoime.ai.EchoModelProviderStore
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
-import org.fcitx.fcitx5.android.utils.addPreference
 import org.fcitx.fcitx5.android.utils.toast
 import splitties.dimensions.dp
 
 /**
- * EchoIME 在线模型管理页：
- * 集中管理在线语音识别（ASR）与在线大模型（LLM）的自定义预设端点、内置公开模板与当前生效参数。
+ * EchoIME 模型与服务商（Provider）独立配置页：
+ * 与桌面端统一对齐，内置 11 家常用 OpenAI 兼容服务商，支持自定义 Provider、
+ * 独立保存各自 API Key、一键设为默认 LLM / ASR 与连通性测试。
  */
 class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
 
     private val voicePrefs get() = AppPrefs.getInstance().echoVoice
 
-    private var asrPresetSwitchPref: Preference? = null
-    private var asrPresetManagePref: Preference? = null
-    private var asrPrimaryUrlPref: EditTextPreference? = null
-    private var asrBackupUrlPref: EditTextPreference? = null
-    private var asrApiKeyPref: EditTextPreference? = null
-    private var asrModelPref: EditTextPreference? = null
-    private var asrLanguagePref: EditTextPreference? = null
-    private var asrPromptPref: EditTextPreference? = null
-    private var asrTimeoutPref: EditTextPreference? = null
-    private var asrStatusPref: Preference? = null
-
-    private var llmPresetSwitchPref: Preference? = null
-    private var llmPresetManagePref: Preference? = null
-    private var llmPrimaryUrlPref: EditTextPreference? = null
-    private var llmBackupUrlPref: EditTextPreference? = null
-    private var llmApiKeyPref: EditTextPreference? = null
-    private var llmModelPref: EditTextPreference? = null
-    private var llmTimeoutPref: EditTextPreference? = null
-    private var llmStatusPref: Preference? = null
-
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
-        val ctx = requireContext()
-        preferenceScreen = preferenceManager.createPreferenceScreen(ctx).apply {
-            addHelpCategory(R.string.echo_voice_asr_category, EchoHelpCatalog.ONLINE_MODELS) {
-                asrPresetSwitchPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_online_preset_switch_asr)
-                    setOnPreferenceClickListener {
-                        showPresetPicker(EchoOnlineEndpointKind.ASR)
-                        true
-                    }
-                }.also { addPreference(it) }
-
-                asrPresetManagePref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_online_preset_manage_asr)
-                    setOnPreferenceClickListener {
-                        showPresetManager(EchoOnlineEndpointKind.ASR)
-                        true
-                    }
-                }.also { addPreference(it) }
-
-                asrPrimaryUrlPref = addTextPref(
-                    title = R.string.echo_voice_asr_primary_url,
-                    pref = voicePrefs.asrPrimaryUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
-                    clearActivePresetOnEdit = EchoOnlineEndpointKind.ASR
-                )
-                asrBackupUrlPref = addTextPref(
-                    title = R.string.echo_voice_asr_backup_url,
-                    pref = voicePrefs.asrBackupUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                )
-                asrApiKeyPref = addPasswordPref(
-                    title = R.string.echo_voice_api_key,
-                    pref = voicePrefs.asrApiKey
-                )
-                asrModelPref = addTextPref(
-                    title = R.string.echo_voice_asr_model,
-                    pref = voicePrefs.asrModel,
-                    inputType = InputType.TYPE_CLASS_TEXT,
-                    clearActivePresetOnEdit = EchoOnlineEndpointKind.ASR
-                )
-                asrLanguagePref = addTextPref(
-                    title = R.string.echo_voice_asr_language,
-                    pref = voicePrefs.asrLanguage,
-                    inputType = InputType.TYPE_CLASS_TEXT
-                )
-                asrPromptPref = addTextPref(
-                    title = R.string.echo_voice_asr_prompt,
-                    pref = voicePrefs.asrPrompt,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
-                    singleLine = false
-                )
-                asrTimeoutPref = addBoundedIntPref(
-                    title = R.string.echo_voice_timeout,
-                    pref = voicePrefs.asrTimeoutSec,
-                    min = 5,
-                    max = 120,
-                    unit = "s"
-                )
-                addPreference(R.string.echo_voice_test_connection) {
-                    runAsyncTest(asrStatusPref, voicePrefs.asrLastStatus) {
-                        EchoAsrClient(
-                            primaryUrl = voicePrefs.asrPrimaryUrl.getValue(),
-                            backupUrl = voicePrefs.asrBackupUrl.getValue(),
-                            apiKey = voicePrefs.asrApiKey.getValue(),
-                            timeoutSec = voicePrefs.asrTimeoutSec.getValue()
-                        ).testConnection()
-                    }
-                }
-                asrStatusPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_voice_status)
-                }.also { addPreference(it) }
-            }
-
-            addHelpCategory(R.string.echo_online_llm_category, EchoHelpCatalog.VOICE_LLM) {
-                llmPresetSwitchPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_online_preset_switch_llm)
-                    setOnPreferenceClickListener {
-                        showPresetPicker(EchoOnlineEndpointKind.LLM)
-                        true
-                    }
-                }.also { addPreference(it) }
-
-                llmPresetManagePref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_online_preset_manage_llm)
-                    setOnPreferenceClickListener {
-                        showPresetManager(EchoOnlineEndpointKind.LLM)
-                        true
-                    }
-                }.also { addPreference(it) }
-
-                llmPrimaryUrlPref = addTextPref(
-                    title = R.string.echo_voice_llm_primary_url,
-                    pref = voicePrefs.llmPrimaryUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
-                    clearActivePresetOnEdit = EchoOnlineEndpointKind.LLM
-                )
-                llmBackupUrlPref = addTextPref(
-                    title = R.string.echo_voice_llm_backup_url,
-                    pref = voicePrefs.llmBackupUrl,
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                )
-                llmApiKeyPref = addPasswordPref(
-                    title = R.string.echo_voice_api_key,
-                    pref = voicePrefs.llmApiKey
-                )
-                llmModelPref = addTextPref(
-                    title = R.string.echo_voice_llm_model,
-                    pref = voicePrefs.llmModel,
-                    inputType = InputType.TYPE_CLASS_TEXT,
-                    clearActivePresetOnEdit = EchoOnlineEndpointKind.LLM
-                )
-                llmTimeoutPref = addBoundedIntPref(
-                    title = R.string.echo_voice_timeout,
-                    pref = voicePrefs.llmTimeoutSec,
-                    min = 5,
-                    max = 120,
-                    unit = "s"
-                )
-                addPreference(R.string.echo_voice_test_connection) {
-                    runAsyncTest(llmStatusPref, voicePrefs.llmLastStatus) {
-                        EchoLlmClient(
-                            primaryUrl = voicePrefs.llmPrimaryUrl.getValue(),
-                            backupUrl = voicePrefs.llmBackupUrl.getValue(),
-                            apiKey = voicePrefs.llmApiKey.getValue(),
-                            timeoutSec = voicePrefs.llmTimeoutSec.getValue()
-                        ).testConnection()
-                    }
-                }
-                llmStatusPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_voice_status)
-                }.also { addPreference(it) }
-            }
-        }
-        syncFieldsFromPrefs()
+        rebuildScreen()
     }
 
     override fun onResume() {
         super.onResume()
-        syncFieldsFromPrefs()
+        if (isAdded) rebuildScreen()
     }
 
-    private fun syncFieldsFromPrefs() {
-        if (!isAdded) return
-        val ctx = requireContext()
-        val customs = EchoOnlinePresetStore.loadCustom(voicePrefs)
-        val customAsrCount = customs.count { it.kind == EchoOnlineEndpointKind.ASR }
-        val customLlmCount = customs.count { it.kind == EchoOnlineEndpointKind.LLM }
-
-        asrPresetSwitchPref?.summary = EchoOnlinePresetStore.describeActiveEndpoint(voicePrefs, EchoOnlineEndpointKind.ASR)
-        asrPresetManagePref?.summary = getString(R.string.echo_online_preset_manage_summary, customAsrCount)
-
-        llmPresetSwitchPref?.summary = EchoOnlinePresetStore.describeActiveEndpoint(voicePrefs, EchoOnlineEndpointKind.LLM)
-        llmPresetManagePref?.summary = getString(R.string.echo_online_preset_manage_summary, customLlmCount)
-
-        syncTextPref(asrPrimaryUrlPref, voicePrefs.asrPrimaryUrl.getValue(), ctx)
-        syncTextPref(asrBackupUrlPref, voicePrefs.asrBackupUrl.getValue(), ctx)
-        syncPasswordPref(asrApiKeyPref, voicePrefs.asrApiKey.getValue(), ctx)
-        syncTextPref(asrModelPref, voicePrefs.asrModel.getValue(), ctx)
-        syncTextPref(asrLanguagePref, voicePrefs.asrLanguage.getValue(), ctx)
-        syncTextPref(asrPromptPref, voicePrefs.asrPrompt.getValue(), ctx)
-        syncIntPref(asrTimeoutPref, voicePrefs.asrTimeoutSec.getValue().coerceIn(5, 120), "s")
-        asrStatusPref?.summary = voicePrefs.asrLastStatus.getValue()
-            .ifBlank { getString(R.string.echo_sync_status_none) }
-
-        syncTextPref(llmPrimaryUrlPref, voicePrefs.llmPrimaryUrl.getValue(), ctx)
-        syncTextPref(llmBackupUrlPref, voicePrefs.llmBackupUrl.getValue(), ctx)
-        syncPasswordPref(llmApiKeyPref, voicePrefs.llmApiKey.getValue(), ctx)
-        syncTextPref(llmModelPref, voicePrefs.llmModel.getValue(), ctx)
-        syncIntPref(llmTimeoutPref, voicePrefs.llmTimeoutSec.getValue().coerceIn(5, 120), "s")
-        llmStatusPref?.summary = voicePrefs.llmLastStatus.getValue()
-            .ifBlank { getString(R.string.echo_sync_status_none) }
-    }
-
-    private fun syncTextPref(pref: EditTextPreference?, value: String, ctx: android.content.Context) {
-        if (pref == null) return
-        pref.text = value
-        pref.summary = value.ifBlank { ctx.getString(R.string.echo_sync_not_configured) }
-    }
-
-    private fun syncPasswordPref(pref: EditTextPreference?, value: String, ctx: android.content.Context) {
-        if (pref == null) return
-        pref.text = value
-        pref.summary = if (value.isEmpty()) {
-            ctx.getString(R.string.echo_sync_not_configured)
-        } else {
-            ctx.getString(R.string.echo_sync_password_set)
-        }
-    }
-
-    private fun syncIntPref(pref: EditTextPreference?, value: Int, unit: String) {
-        if (pref == null) return
-        pref.text = value.toString()
-        pref.summary = "$value $unit"
-    }
-
-    private fun showPresetPicker(kind: EchoOnlineEndpointKind) {
+    private fun rebuildScreen() {
         val ctx = context ?: return
-        val customs = EchoOnlinePresetStore.loadCustom(voicePrefs)
-        val all = EchoOnlinePresetStore.allPresetsFor(kind, customs)
-        val activeId = when (kind) {
-            EchoOnlineEndpointKind.ASR -> voicePrefs.activeAsrPresetId.getValue()
-            EchoOnlineEndpointKind.LLM -> voicePrefs.activeLlmPresetId.getValue()
-        }
-        val labels = all.map { preset ->
-            val tag = if (preset.builtIn) "模板" else "自定义"
-            val modelSuffix = if (preset.model.isNotBlank()) " · ${preset.model}" else ""
-            "[$tag] ${preset.name}$modelSuffix"
-        }.toTypedArray()
-        val checked = all.indexOfFirst { it.id == activeId }
+        val providers = EchoModelProviderStore.loadAll(voicePrefs)
+        val activeLlmId = voicePrefs.activeLlmProviderId.getValue()
+        val activeAsrId = voicePrefs.activeAsrProviderId.getValue()
 
-        AlertDialog.Builder(ctx)
-            .setTitle(
-                if (kind == EchoOnlineEndpointKind.ASR) R.string.echo_online_preset_switch_asr
-                else R.string.echo_online_preset_switch_llm
-            )
-            .setSingleChoiceItems(labels, checked) { dialog, which ->
-                dialog.dismiss()
-                val chosen = all[which]
-                val needKey = when (kind) {
-                    EchoOnlineEndpointKind.ASR -> EchoOnlinePresetStore.applyAsrPreset(voicePrefs, chosen)
-                    EchoOnlineEndpointKind.LLM -> EchoOnlinePresetStore.applyLlmPreset(voicePrefs, chosen)
-                }
-                syncFieldsFromPrefs()
-                if (needKey) {
-                    ctx.toast(getString(R.string.echo_online_preset_applied_need_key, chosen.name))
-                } else {
-                    ctx.toast(getString(R.string.echo_online_preset_applied, chosen.name))
-                }
-            }
-            .setNeutralButton(R.string.echo_online_preset_save_current) { _, _ ->
-                showSaveCurrentPresetDialog(kind)
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
-
-    private fun showPresetManager(kind: EchoOnlineEndpointKind) {
-        val ctx = context ?: return
-        val customs = EchoOnlinePresetStore.loadCustom(voicePrefs).filter { it.kind == kind }
-        val items = mutableListOf(
-            getString(R.string.echo_online_preset_save_current),
-            getString(R.string.echo_online_preset_create_new)
-        )
-        customs.forEach { preset ->
-            val host = EchoOnlineEndpointCatalog.extractHost(preset.primaryUrl).ifEmpty { preset.primaryUrl }
-            items.add("${preset.name}（$host）")
-        }
-
-        AlertDialog.Builder(ctx)
-            .setTitle(
-                if (kind == EchoOnlineEndpointKind.ASR) R.string.echo_online_preset_manage_asr
-                else R.string.echo_online_preset_manage_llm
-            )
-            .setItems(items.toTypedArray()) { _, which ->
-                when (which) {
-                    0 -> showSaveCurrentPresetDialog(kind)
-                    1 -> showEditCustomPresetDialog(kind, existing = null)
-                    else -> {
-                        val target = customs[which - 2]
-                        showCustomPresetActions(target)
-                    }
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
-
-    private fun showSaveCurrentPresetDialog(kind: EchoOnlineEndpointKind) {
-        val ctx = context ?: return
-        val currentUrl = when (kind) {
-            EchoOnlineEndpointKind.ASR -> voicePrefs.asrPrimaryUrl.getValue().trim()
-            EchoOnlineEndpointKind.LLM -> voicePrefs.llmPrimaryUrl.getValue().trim()
-        }
-        if (!EchoOnlineEndpointCatalog.isValidHttpUrl(currentUrl)) {
-            ctx.toast(R.string.echo_online_preset_invalid_url)
-            return
-        }
-        val input = EditText(ctx).apply {
-            isSingleLine = true
-            hint = getString(R.string.echo_online_preset_name_hint)
-            val suggested = EchoOnlineEndpointCatalog.extractHost(currentUrl)
-            setText(suggested)
-            setSelection(text.length)
-        }
-        val container = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            val pad = ctx.dp(20)
-            setPadding(pad, ctx.dp(12), pad, 0)
-            addView(input)
-        }
-        AlertDialog.Builder(ctx)
-            .setTitle(R.string.echo_online_preset_save_current)
-            .setView(container)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val name = input.text?.toString().orEmpty().trim()
-                if (name.isEmpty()) {
-                    ctx.toast(R.string.echo_online_preset_name_required)
-                    return@setPositiveButton
-                }
-                val existingSameName = EchoOnlinePresetStore.loadCustom(voicePrefs)
-                    .firstOrNull { it.kind == kind && it.name == name }
-                val snapshot = EchoOnlinePresetStore.snapshotCurrentAsPreset(
-                    voicePrefs = voicePrefs,
-                    kind = kind,
-                    name = name,
-                    existingId = existingSameName?.id
-                )
-                val saved = EchoOnlinePresetStore.saveCustom(voicePrefs, snapshot)
-                when (kind) {
-                    EchoOnlineEndpointKind.ASR -> voicePrefs.activeAsrPresetId.setValue(saved.id)
-                    EchoOnlineEndpointKind.LLM -> voicePrefs.activeLlmPresetId.setValue(saved.id)
-                }
-                syncFieldsFromPrefs()
-                ctx.toast(getString(R.string.echo_online_preset_saved, saved.name))
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
-
-    private fun showCustomPresetActions(preset: EchoOnlineEndpointPreset) {
-        val ctx = context ?: return
-        val actions = arrayOf(
-            getString(R.string.echo_online_preset_action_apply),
-            getString(R.string.echo_online_preset_action_edit),
-            getString(R.string.echo_online_preset_action_delete)
-        )
-        AlertDialog.Builder(ctx)
-            .setTitle(preset.name)
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> {
-                        when (preset.kind) {
-                            EchoOnlineEndpointKind.ASR -> EchoOnlinePresetStore.applyAsrPreset(voicePrefs, preset)
-                            EchoOnlineEndpointKind.LLM -> EchoOnlinePresetStore.applyLlmPreset(voicePrefs, preset)
+        preferenceScreen = preferenceManager.createPreferenceScreen(ctx).apply {
+            addHelpCategory(R.string.echo_online_models, EchoHelpCatalog.ONLINE_MODELS) {
+                addPreference(
+                    Preference(ctx).apply {
+                        isIconSpaceReserved = false
+                        isSingleLineTitle = false
+                        title = "默认大模型（LLM）"
+                        summary = EchoModelProviderStore.describeActiveLlm(voicePrefs)
+                        setOnPreferenceClickListener {
+                            showQuickTestOrSwitch(isAsr = false, providers = providers)
+                            true
                         }
-                        syncFieldsFromPrefs()
-                        ctx.toast(getString(R.string.echo_online_preset_applied, preset.name))
                     }
-                    1 -> showEditCustomPresetDialog(preset.kind, existing = preset)
-                    2 -> {
-                        AlertDialog.Builder(ctx)
-                            .setTitle(R.string.echo_online_preset_action_delete)
-                            .setMessage(getString(R.string.echo_online_preset_delete_confirm, preset.name))
-                            .setPositiveButton(android.R.string.ok) { _, _ ->
-                                EchoOnlinePresetStore.removeCustom(voicePrefs, preset.id)
-                                syncFieldsFromPrefs()
-                                ctx.toast(R.string.echo_online_preset_deleted)
+                )
+                addPreference(
+                    Preference(ctx).apply {
+                        isIconSpaceReserved = false
+                        isSingleLineTitle = false
+                        title = "默认语音识别（ASR）"
+                        summary = EchoModelProviderStore.describeActiveAsr(voicePrefs)
+                        setOnPreferenceClickListener {
+                            showQuickTestOrSwitch(isAsr = true, providers = providers)
+                            true
+                        }
+                    }
+                )
+            }
+
+            addHelpCategory(R.string.echo_voice_asr_category, EchoHelpCatalog.VOICE_LLM) {
+                title = "模型服务商（Providers）"
+                addPreference(
+                    Preference(ctx).apply {
+                        isIconSpaceReserved = false
+                        title = "+ 添加自定义 Provider"
+                        summary = "任意 OpenAI 兼容中转站、OneAPI、vLLM 或私有网关"
+                        setOnPreferenceClickListener {
+                            showProviderEditor(existing = null)
+                            true
+                        }
+                    }
+                )
+
+                for (p in providers) {
+                    val tags = buildList {
+                        if (p.id == activeLlmId) add("默认 LLM")
+                        if (p.id == activeAsrId) add("默认语音")
+                        if (p.apiKey.isNotBlank()) add("已配 Key")
+                        if (p.supportsAsr) add("支持语音")
+                        if (!p.builtIn) add("自定义")
+                    }
+                    val tagLine = if (tags.isNotEmpty()) "${tags.joinToString(" · ")}\n" else ""
+                    addPreference(
+                        Preference(ctx).apply {
+                            isIconSpaceReserved = false
+                            isSingleLineTitle = false
+                            title = p.name
+                            summary = "$tagLine${p.baseUrl}"
+                            setOnPreferenceClickListener {
+                                showProviderEditor(existing = p)
+                                true
                             }
-                            .setNegativeButton(android.R.string.cancel, null)
-                            .show()
-                    }
+                        }
+                    )
                 }
             }
-            .show()
+        }
     }
 
-    private fun showEditCustomPresetDialog(
-        kind: EchoOnlineEndpointKind,
-        existing: EchoOnlineEndpointPreset?
-    ) {
+    private fun showQuickTestOrSwitch(isAsr: Boolean, providers: List<EchoModelProvider>) {
         val ctx = context ?: return
-        val pad = ctx.dp(18)
-        val layout = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, ctx.dp(8), pad, ctx.dp(4))
-        }
-
-        fun addField(label: String, initial: String, inputType: Int, hint: String = ""): EditText {
-            layout.addView(TextView(ctx).apply {
-                text = label
-                textSize = 12f
-                setPadding(0, ctx.dp(6), 0, ctx.dp(2))
-            })
-            return EditText(ctx).apply {
-                setText(initial)
-                this.hint = hint
-                this.inputType = inputType
-                isSingleLine = true
-            }.also { layout.addView(it) }
-        }
-
-        val nameInput = addField(
-            getString(R.string.echo_online_preset_field_name),
-            existing?.name.orEmpty(),
-            InputType.TYPE_CLASS_TEXT,
-            getString(R.string.echo_online_preset_name_hint)
+        val items = arrayOf(
+            if (isAsr) "测试当前语音接口连通性" else "测试当前大模型接口连通性",
+            "从服务商列表快速切换"
         )
-        val primaryInput = addField(
-            getString(
-                if (kind == EchoOnlineEndpointKind.ASR) R.string.echo_voice_asr_primary_url
-                else R.string.echo_voice_llm_primary_url
-            ),
-            existing?.primaryUrl.orEmpty(),
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
-            "https://api.example.com/v1"
-        )
-        val backupInput = addField(
-            getString(
-                if (kind == EchoOnlineEndpointKind.ASR) R.string.echo_voice_asr_backup_url
-                else R.string.echo_voice_llm_backup_url
-            ),
-            existing?.backupUrl.orEmpty(),
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        )
-        val keyInput = addField(
-            getString(R.string.echo_voice_api_key),
-            existing?.apiKey.orEmpty(),
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        )
-        val modelInput = addField(
-            getString(
-                if (kind == EchoOnlineEndpointKind.ASR) R.string.echo_voice_asr_model
-                else R.string.echo_voice_llm_model
-            ),
-            existing?.model.orEmpty(),
-            InputType.TYPE_CLASS_TEXT
-        )
-        val langInput = if (kind == EchoOnlineEndpointKind.ASR) {
-            addField(
-                getString(R.string.echo_voice_asr_language),
-                existing?.language ?: "zh",
-                InputType.TYPE_CLASS_TEXT
-            )
-        } else {
-            null
-        }
-        val timeoutInput = addField(
-            getString(R.string.echo_voice_timeout),
-            (existing?.timeoutSec ?: if (kind == EchoOnlineEndpointKind.ASR) 25 else 20).toString(),
-            InputType.TYPE_CLASS_NUMBER
-        )
-
-        val scroll = ScrollView(ctx).apply { addView(layout) }
         AlertDialog.Builder(ctx)
-            .setTitle(
-                if (existing == null) R.string.echo_online_preset_create_new
-                else R.string.echo_online_preset_action_edit
-            )
-            .setView(scroll)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                val name = nameInput.text?.toString().orEmpty().trim()
-                val primary = primaryInput.text?.toString().orEmpty().trim()
-                val backup = backupInput.text?.toString().orEmpty().trim()
-                if (name.isEmpty()) {
-                    ctx.toast(R.string.echo_online_preset_name_required)
-                    return@setPositiveButton
+            .setTitle(if (isAsr) "当前语音识别（ASR）" else "当前大模型（LLM）")
+            .setItems(items) { _, which ->
+                if (which == 0) {
+                    runConnectivityTest(
+                        baseUrl = if (isAsr) voicePrefs.asrPrimaryUrl.getValue() else voicePrefs.llmPrimaryUrl.getValue(),
+                        backupUrl = if (isAsr) voicePrefs.asrBackupUrl.getValue() else voicePrefs.llmBackupUrl.getValue(),
+                        apiKey = if (isAsr) voicePrefs.asrApiKey.getValue() else voicePrefs.llmApiKey.getValue(),
+                        timeoutSec = if (isAsr) voicePrefs.asrTimeoutSec.getValue() else voicePrefs.llmTimeoutSec.getValue(),
+                        isAsr = isAsr
+                    )
+                } else {
+                    val candidates = if (isAsr) providers.filter { it.supportsAsr } else providers
+                    val labels = candidates.map {
+                        val mark = if (it.apiKey.isNotBlank()) "（已配 Key）" else ""
+                        "${it.name}$mark"
+                    }.toTypedArray()
+                    AlertDialog.Builder(ctx)
+                        .setTitle(if (isAsr) "选择语音服务商" else "选择大模型服务商")
+                        .setItems(labels) { _, idx ->
+                            showProviderEditor(existing = candidates[idx])
+                        }
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show()
                 }
-                if (!EchoOnlineEndpointCatalog.isValidHttpUrl(primary)) {
-                    ctx.toast(R.string.echo_online_preset_invalid_url)
-                    return@setPositiveButton
-                }
-                if (backup.isNotEmpty() && !EchoOnlineEndpointCatalog.isValidHttpUrl(backup)) {
-                    ctx.toast(R.string.echo_online_preset_invalid_url)
-                    return@setPositiveButton
-                }
-                val timeout = timeoutInput.text?.toString()?.trim()?.toIntOrNull()?.coerceIn(5, 120)
-                    ?: if (kind == EchoOnlineEndpointKind.ASR) 25 else 20
-                val draft = EchoOnlineEndpointPreset(
-                    id = existing?.id.orEmpty(),
-                    kind = kind,
-                    name = name,
-                    primaryUrl = primary,
-                    backupUrl = backup,
-                    apiKey = keyInput.text?.toString().orEmpty().trim(),
-                    model = modelInput.text?.toString().orEmpty().trim(),
-                    language = langInput?.text?.toString().orEmpty().trim(),
-                    prompt = existing?.prompt.orEmpty(),
-                    timeoutSec = timeout,
-                    builtIn = false
-                )
-                val saved = EchoOnlinePresetStore.saveCustom(voicePrefs, draft)
-                val isCurrentlyActive = when (kind) {
-                    EchoOnlineEndpointKind.ASR -> voicePrefs.activeAsrPresetId.getValue() == saved.id
-                    EchoOnlineEndpointKind.LLM -> voicePrefs.activeLlmPresetId.getValue() == saved.id
-                }
-                if (isCurrentlyActive) {
-                    when (kind) {
-                        EchoOnlineEndpointKind.ASR -> EchoOnlinePresetStore.applyAsrPreset(voicePrefs, saved)
-                        EchoOnlineEndpointKind.LLM -> EchoOnlinePresetStore.applyLlmPreset(voicePrefs, saved)
-                    }
-                }
-                syncFieldsFromPrefs()
-                ctx.toast(getString(R.string.echo_online_preset_saved, saved.name))
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private fun runAsyncTest(
-        statusPref: Preference?,
-        statusStore: ManagedPreference.PString,
-        block: () -> Result<String>
-    ) {
-        val appCtx = context?.applicationContext ?: return
-        statusPref?.summary = getString(R.string.echo_sync_in_progress)
-        viewLifecycleOwner.lifecycleScope.launch {
-            val res = withContext(Dispatchers.IO) { block() }
-            val text = res.fold(
-                onSuccess = { it },
-                onFailure = { "测试失败：${it.message ?: it.javaClass.simpleName}" }
+    private fun showProviderEditor(existing: EchoModelProvider?) {
+        val ctx = context ?: return
+        val isNew = existing == null
+        val activeLlmId = voicePrefs.activeLlmProviderId.getValue()
+        val activeAsrId = voicePrefs.activeAsrProviderId.getValue()
+
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ctx.dp(20), ctx.dp(12), ctx.dp(20), ctx.dp(8))
+        }
+
+        fun addLabel(text: String) {
+            root.addView(
+                TextView(ctx).apply {
+                    this.text = text
+                    textSize = 12.5f
+                    setPadding(0, ctx.dp(8), 0, ctx.dp(2))
+                }
             )
-            statusStore.setValue(text)
-            if (isAdded) syncFieldsFromPrefs()
-            appCtx.toast(text)
+        }
+
+        val nameInput = EditText(ctx).apply {
+            hint = "例如：我的 OneAPI / 公司网关"
+            setText(existing?.name.orEmpty())
+            isSingleLine = true
+        }
+        if (isNew || !existing!!.builtIn) {
+            addLabel("服务商名称")
+            root.addView(nameInput)
+        }
+
+        addLabel("API 接口地址（Base URL）")
+        val baseUrlInput = EditText(ctx).apply {
+            hint = "https://api.example.com/v1"
+            setText(existing?.baseUrl.orEmpty())
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+        }
+        root.addView(baseUrlInput)
+
+        addLabel("API Key")
+        val hasSavedKey = existing?.apiKey?.isNotBlank() == true
+        val apiKeyInput = EditText(ctx).apply {
+            hint = if (hasSavedKey) {
+                "已保存（${EchoModelProviderCatalog.maskApiKey(existing!!.apiKey)}），留空保持不变"
+            } else {
+                "输入 API Key（本地 Ollama 可留空）"
+            }
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+        }
+        root.addView(apiKeyInput)
+
+        val clearKeyCheck = CheckBox(ctx).apply {
+            text = "清除已保存的 API Key"
+            visibility = if (hasSavedKey) View.VISIBLE else View.GONE
+        }
+        root.addView(clearKeyCheck)
+
+        addLabel("大模型（LLM）模型名")
+        val llmModelInput = EditText(ctx).apply {
+            hint = "输入模型名或点击下方推荐"
+            val initModel = if (existing != null && existing.id == activeLlmId && voicePrefs.llmModel.getValue().isNotBlank()) {
+                voicePrefs.llmModel.getValue()
+            } else {
+                existing?.llmModels?.firstOrNull().orEmpty()
+            }
+            setText(initModel)
+            isSingleLine = true
+        }
+        root.addView(llmModelInput)
+
+        if (!existing?.llmModels.isNullOrEmpty()) {
+            root.addView(buildModelChipsRow(existing!!.llmModels) { llmModelInput.setText(it) })
+        }
+
+        val supportsAsrCheck = CheckBox(ctx).apply {
+            text = "此服务商支持在线语音识别（ASR）"
+            isChecked = existing?.supportsAsr ?: false
+        }
+        root.addView(supportsAsrCheck)
+
+        val asrSection = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (supportsAsrCheck.isChecked) View.VISIBLE else View.GONE
+        }
+        supportsAsrCheck.setOnCheckedChangeListener { _, checked ->
+            asrSection.visibility = if (checked) View.VISIBLE else View.GONE
+        }
+
+        val asrModelInput = EditText(ctx).apply {
+            hint = "语音模型名（如 whisper-1）"
+            val initAsr = if (existing != null && existing.id == activeAsrId && voicePrefs.asrModel.getValue().isNotBlank()) {
+                voicePrefs.asrModel.getValue()
+            } else {
+                existing?.asrModels?.firstOrNull().orEmpty()
+            }
+            setText(initAsr)
+            isSingleLine = true
+        }
+        asrSection.addView(
+            TextView(ctx).apply {
+                text = "语音识别（ASR）模型名"
+                textSize = 12.5f
+                setPadding(0, ctx.dp(6), 0, ctx.dp(2))
+            }
+        )
+        asrSection.addView(asrModelInput)
+        if (!existing?.asrModels.isNullOrEmpty()) {
+            asrSection.addView(buildModelChipsRow(existing!!.asrModels) { asrModelInput.setText(it) })
+        }
+        val langInput = EditText(ctx).apply {
+            hint = "语言（默认 zh）"
+            setText(existing?.language?.ifBlank { "zh" } ?: "zh")
+            isSingleLine = true
+        }
+        asrSection.addView(langInput)
+        root.addView(asrSection)
+
+        addLabel("备用 Base URL（可选）")
+        val backupUrlInput = EditText(ctx).apply {
+            hint = "留空不启用主备切换"
+            setText(existing?.backupUrl.orEmpty())
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+        }
+        root.addView(backupUrlInput)
+
+        fun collectProvider(): EchoModelProvider? {
+            val url = baseUrlInput.text.toString().trim()
+            if (url.isEmpty()) {
+                ctx.toast("请填写 API 接口地址")
+                return null
+            }
+            val finalKey = when {
+                clearKeyCheck.isChecked -> ""
+                apiKeyInput.text.toString().trim().isNotEmpty() -> apiKeyInput.text.toString().trim()
+                else -> existing?.apiKey.orEmpty()
+            }
+            val llmM = llmModelInput.text.toString().trim()
+            val asrM = asrModelInput.text.toString().trim()
+            val llmList = buildList {
+                if (llmM.isNotEmpty()) add(llmM)
+                existing?.llmModels?.forEach { if (it != llmM) add(it) }
+            }
+            val asrList = buildList {
+                if (asrM.isNotEmpty()) add(asrM)
+                existing?.asrModels?.forEach { if (it != asrM) add(it) }
+            }
+            return EchoModelProvider(
+                id = existing?.id.orEmpty(),
+                name = if (isNew || !existing!!.builtIn) {
+                    nameInput.text.toString().trim().ifEmpty { "自定义服务商" }
+                } else {
+                    existing.name
+                },
+                baseUrl = url,
+                backupUrl = backupUrlInput.text.toString().trim(),
+                apiKey = finalKey,
+                llmModels = llmList,
+                asrModels = asrList,
+                supportsLlm = true,
+                supportsAsr = supportsAsrCheck.isChecked,
+                language = langInput.text.toString().trim().ifEmpty { "zh" },
+                timeoutSec = existing?.timeoutSec ?: 20,
+                builtIn = existing?.builtIn ?: false,
+                note = existing?.note.orEmpty()
+            )
+        }
+
+        // 快捷操作按钮行：设为默认 LLM / 设为默认语音 / 测试连通
+        val actionsRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, ctx.dp(10), 0, ctx.dp(4))
+        }
+        lateinit var dialog: AlertDialog
+
+        actionsRow.addView(
+            Button(ctx).apply {
+                text = "设为默认LLM"
+                textSize = 12f
+                setOnClickListener {
+                    val p = collectProvider() ?: return@setOnClickListener
+                    EchoModelProviderStore.activateAsLlm(voicePrefs, p, llmModelInput.text.toString())
+                    ctx.toast("已设为默认大模型：${p.name}")
+                    dialog.dismiss()
+                    rebuildScreen()
+                }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        actionsRow.addView(
+            Button(ctx).apply {
+                text = "设为默认语音"
+                textSize = 12f
+                setOnClickListener {
+                    val p = collectProvider() ?: return@setOnClickListener
+                    EchoModelProviderStore.activateAsAsr(
+                        voicePrefs,
+                        p,
+                        asrModelInput.text.toString(),
+                        langInput.text.toString()
+                    )
+                    ctx.toast("已设为默认在线语音：${p.name}")
+                    dialog.dismiss()
+                    rebuildScreen()
+                }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        actionsRow.addView(
+            Button(ctx).apply {
+                text = "测连通"
+                textSize = 12f
+                setOnClickListener {
+                    val p = collectProvider() ?: return@setOnClickListener
+                    runConnectivityTest(
+                        baseUrl = p.baseUrl,
+                        backupUrl = p.backupUrl,
+                        apiKey = p.apiKey,
+                        timeoutSec = p.timeoutSec,
+                        isAsr = false
+                    )
+                }
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f)
+        )
+        root.addView(actionsRow)
+
+        val scroll = ScrollView(ctx).apply { addView(root) }
+        val builder = AlertDialog.Builder(ctx)
+            .setTitle(existing?.name ?: "添加自定义 Provider")
+            .setView(scroll)
+            .setPositiveButton("保存", null)
+            .setNegativeButton(android.R.string.cancel, null)
+
+        if (!isNew) {
+            builder.setNeutralButton(if (existing!!.builtIn) "恢复默认" else "删除") { _, _ ->
+                EchoModelProviderStore.deleteOrResetProvider(voicePrefs, existing.id)
+                ctx.toast(if (existing.builtIn) "已恢复默认模板" else "已删除自定义 Provider")
+                rebuildScreen()
+            }
+        }
+
+        dialog = builder.create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+                val p = collectProvider() ?: return@setOnClickListener
+                EchoModelProviderStore.upsertProvider(voicePrefs, p)
+                ctx.toast("已保存服务商配置")
+                dialog.dismiss()
+                rebuildScreen()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun buildModelChipsRow(models: List<String>, onPick: (String) -> Unit): View {
+        val ctx = requireContext()
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, ctx.dp(4), 0, ctx.dp(4))
+        }
+        for (m in models) {
+            row.addView(
+                Button(ctx).apply {
+                    text = m
+                    textSize = 11.5f
+                    isAllCaps = false
+                    setOnClickListener { onPick(m) }
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = ctx.dp(6) }
+            )
+        }
+        return HorizontalScrollView(ctx).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(row)
         }
     }
 
-    private fun PreferenceCategory.addTextPref(
-        @StringRes title: Int,
-        pref: ManagedPreference.PString,
-        inputType: Int,
-        singleLine: Boolean = true,
-        clearActivePresetOnEdit: EchoOnlineEndpointKind? = null
-    ): EditTextPreference {
-        return EditTextPreference(context).apply {
-            key = pref.key
-            setTitle(title)
-            setDialogTitle(title)
-            isIconSpaceReserved = false
-            isSingleLineTitle = false
-            setOnBindEditTextListener { editText ->
-                editText.inputType = inputType
-                editText.isSingleLine = singleLine
+    private fun runConnectivityTest(
+        baseUrl: String,
+        backupUrl: String,
+        apiKey: String,
+        timeoutSec: Int,
+        isAsr: Boolean
+    ) {
+        val appCtx = context ?: return
+        appCtx.toast(if (isAsr) "正在测试语音接口…" else "正在测试大模型接口…")
+        viewLifecycleOwner.lifecycleScope.launch {
+            val result: String = withContext(Dispatchers.IO) {
+                val r: Result<String> = runCatching {
+                    if (isAsr) {
+                        EchoAsrClient(
+                            primaryUrl = baseUrl,
+                            backupUrl = backupUrl,
+                            apiKey = apiKey,
+                            timeoutSec = timeoutSec
+                        ).testConnection()
+                    } else {
+                        EchoLlmClient(
+                            primaryUrl = baseUrl,
+                            backupUrl = backupUrl,
+                            apiKey = apiKey,
+                            timeoutSec = timeoutSec
+                        ).testConnection()
+                    }
+                }.fold(
+                    onSuccess = { it },
+                    onFailure = { Result.failure(it) }
+                )
+                r.getOrElse { "测试失败：${it.message ?: "网络异常"}" }
             }
-            setOnPreferenceChangeListener { preference, newValue ->
-                val trimmed = (newValue as? String).orEmpty().trim()
-                pref.setValue(trimmed)
-                if (clearActivePresetOnEdit == EchoOnlineEndpointKind.ASR) {
-                    voicePrefs.activeAsrPresetId.setValue("")
-                } else if (clearActivePresetOnEdit == EchoOnlineEndpointKind.LLM) {
-                    voicePrefs.activeLlmPresetId.setValue("")
-                }
-                (preference as EditTextPreference).text = trimmed
-                preference.summary = trimmed.ifBlank { context.getString(R.string.echo_sync_not_configured) }
-                syncFieldsFromPrefs()
-                false
-            }
-        }.also { addPreference(it) }
-    }
-
-    private fun PreferenceCategory.addPasswordPref(
-        @StringRes title: Int,
-        pref: ManagedPreference.PString
-    ): EditTextPreference {
-        return EditTextPreference(context).apply {
-            key = pref.key
-            setTitle(title)
-            setDialogTitle(title)
-            isIconSpaceReserved = false
-            isSingleLineTitle = false
-            setOnBindEditTextListener { editText ->
-                editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                editText.isSingleLine = true
-            }
-            setOnPreferenceChangeListener { preference, newValue ->
-                val value = (newValue as? String).orEmpty().trim()
-                pref.setValue(value)
-                (preference as EditTextPreference).text = value
-                preference.summary = if (value.isEmpty()) {
-                    context.getString(R.string.echo_sync_not_configured)
-                } else {
-                    context.getString(R.string.echo_sync_password_set)
-                }
-                false
-            }
-        }.also { addPreference(it) }
-    }
-
-    private fun PreferenceCategory.addBoundedIntPref(
-        @StringRes title: Int,
-        pref: ManagedPreference.PInt,
-        min: Int,
-        max: Int,
-        unit: String
-    ): EditTextPreference {
-        return EditTextPreference(context).apply {
-            key = "${pref.key}_input"
-            isPersistent = false
-            setTitle(title)
-            setDialogTitle(title)
-            isIconSpaceReserved = false
-            isSingleLineTitle = false
-            setOnBindEditTextListener { editText ->
-                editText.inputType = InputType.TYPE_CLASS_NUMBER
-                editText.isSingleLine = true
-            }
-            setOnPreferenceChangeListener { preference, newValue ->
-                val parsed = (newValue as? String)?.trim()?.toIntOrNull()
-                if (parsed == null || parsed !in min..max) {
-                    context.toast("请输入 $min 至 $max（含）之间的整数")
-                    return@setOnPreferenceChangeListener false
-                }
-                pref.setValue(parsed)
-                (preference as EditTextPreference).text = parsed.toString()
-                preference.summary = "$parsed $unit"
-                false
-            }
-        }.also { addPreference(it) }
+            val ctx = this@EchoOnlineModelsFragment.context ?: return@launch
+            ctx.toast(result)
+        }
     }
 }

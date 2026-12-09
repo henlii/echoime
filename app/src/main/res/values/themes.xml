@@ -18,6 +18,7 @@
         <item name="android:windowLightStatusBar" tools:targetApi="m">true</item>
         <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">true</item>
         <item name="alertDialogTheme">@style/Theme.EchoAlertDialog</item>
+        <item name="preferenceTheme">@style/Theme.EchoPreferenceOverlay</item>
         <item name="colorLogFatal">@color/red_A700</item>
         <item name="colorLogError">@color/red_400</item>
         <item name="colorLogWarning">@color/yellow_800</item>
@@ -39,6 +40,27 @@
     <style name="Theme.DialogTheme" parent="@android:style/Theme.DeviceDefault.Light.Dialog">
         <item name="android:windowBackground">@drawable/bg_echo_dialog</item>
         <item name="android:colorAccent">@color/echo_brand</item>
+    </style>
+
+    <style name="Theme.EchoPreferenceOverlay" parent="@style/PreferenceThemeOverlay">
+        <item name="preferenceStyle">@style/EchoPreference</item>
+        <item name="switchPreferenceStyle">@style/EchoSwitchPreference</item>
+        <item name="switchPreferenceCompatStyle">@style/EchoSwitchPreferenceCompat</item>
+        <item name="dialogPreferenceStyle">@style/EchoPreference</item>
+        <item name="editTextPreferenceStyle">@style/EchoPreference</item>
+        <item name="dropdownPreferenceStyle">@style/EchoPreference</item>
+    </style>
+
+    <style name="EchoPreference" parent="@style/Preference.Material">
+        <item name="android:layout">@layout/echo_preference_item</item>
+    </style>
+
+    <style name="EchoSwitchPreference" parent="@style/Preference.SwitchPreference.Material">
+        <item name="android:layout">@layout/echo_preference_item</item>
+    </style>
+
+    <style name="EchoSwitchPreferenceCompat" parent="@style/Preference.SwitchPreferenceCompat.Material">
+        <item name="android:layout">@layout/echo_preference_item</item>
     </style>
 
     <style name="InputViewSnackbarTheme" parent="Theme.MaterialComponents.Light.NoActionBar" />

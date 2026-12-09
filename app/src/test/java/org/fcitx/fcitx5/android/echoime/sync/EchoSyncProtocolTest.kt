@@ -158,6 +158,41 @@ class EchoSyncProtocolTest {
                 pulledText = normalEntry.text
             )
         )
+        // 推送进行中收到 SSE 回推：必须跳过，避免覆盖系统剪贴板导致重新弹出
+        assertTrue(
+            SyncClipboardCoordinator.shouldSkipAutoApplyPulledText(
+                textHash = hash,
+                forceManualPull = false,
+                lastPulledHash = null,
+                lastPushedHash = null,
+                currentLocalText = null,
+                pulledText = normalEntry.text,
+                inFlightPushHash = hash
+            )
+        )
+        // 进程重启后命中持久化已同步哈希：必须跳过
+        assertTrue(
+            SyncClipboardCoordinator.shouldSkipAutoApplyPulledText(
+                textHash = hash,
+                forceManualPull = false,
+                lastPulledHash = null,
+                lastPushedHash = null,
+                currentLocalText = "MyP@ssw0rd!",
+                pulledText = normalEntry.text,
+                persistedSyncedHash = hash
+            )
+        )
+        // 自动轮询时本地剪贴板已是同一文本：无论内存哈希是否已记录，均跳过写回
+        assertTrue(
+            SyncClipboardCoordinator.shouldSkipAutoApplyPulledText(
+                textHash = hash,
+                forceManualPull = false,
+                lastPulledHash = null,
+                lastPushedHash = null,
+                currentLocalText = normalEntry.text,
+                pulledText = normalEntry.text
+            )
+        )
     }
 
     @Test

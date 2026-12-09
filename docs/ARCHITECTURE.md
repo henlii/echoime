@@ -66,7 +66,7 @@ Kotlin 层无需改动 `native-lib.cpp`，直接调用 `fcitx.setAddonSubConfig(
 - 网络栈引入 `com.squareup.okhttp3:okhttp`（JDK `HttpURLConnection` 拒绝 WebDAV `PROPFIND` / `MKCOL` 动词，同时 OkHttp 复用于 M2 的 HTTP/WebSocket AI 接口）。
 - 主备端点切换器（`EndpointFailover`）：同步服务支持统一填写一套「主服务器地址 / 备用服务器地址 / 用户名与密码（或留空用户名填访问令牌走 Bearer 认证）」，也保留折叠的独立覆盖项以兼容外部第三方 SyncClipboard / WebDAV 服务端。单次请求优先连主地址，遇到连接超时、DNS 失败或 5xx 错误时自动回退备用地址，并在连续失败窗口内缓存当前健康地址以降低延迟。
 - 统一 Rust 同步服务端（`server/`，`echoime-sync-server`）：单二进制轻量服务，单端口同时提供 `/api/v1/health` 探测、`/SyncClipboard.json` 与 `/file/{name}`（写入 `<data_dir>/clipboard/` 并自动清理孤儿附件）、RFC 4918 WebDAV（映射 `<data_dir>/dav/`，与剪贴板磁盘物理隔离，承接 Rime 词库与 `echoime-transfer/` 大文件中转并兼容 `rclone`）、`/api/v1/events` SSE 实时推送（剪贴板与收件箱秒级到达，客户端遇 404/405 自动回退轮询）以及每小时后台过期中转文件清理（绝不触碰 Rime 词库目录）。
-- 桌面端原生应用（`desktop/`，`echoime-companion`）：基于 Rust + `Slint` 纯原生渲染（不依赖浏览器内核，零非系统 DLL），支持 Windows/Linux 双平台编译；平时驻留托盘低内存运行，开窗提供 5 页管理界面（含小狼毫 `weasel.custom.yaml`/`default.custom.yaml` 配色与排版实时预览、无损备份写入与一键部署、原生多选文件互传、统一同步配置与剪贴板推送自动重试），并附带 Windows Inno Setup 标准安装包脚本（`desktop/installer/echoime-desktop.iss`）。
+- 桌面端独立输入法（`desktop/`，`echoime-companion` + `echoime-core` + 64/32 位 `echoime-tsf`）：基于 Rust 共享核心（`echoime-core`）、Linux 交叉编译的独立 64/32 位 Windows TSF 插件、进程内动态加载官方 `librime 1.18.0`（独立 `%APPDATA%\EchoIME\Rime` 目录，静默部署与变化驱动同步，无「算法维护」弹窗）、Direct2D/DirectWrite 分层透明渲染层（微信输入法风格自动浅/深色圆角候选窗、光标旁中/英瞬时状态胶囊、可拖拽可隐藏迷你悬浮状态栏、自绘圆角右键菜单、20Hz 实时语音波形浮窗、光标旁迷你 AI 快捷浮窗、`Alt+C` 去重倒序剪贴板历史浮窗）与深浅自适应 `Slint` 7 页设置中心（零本地 HTTP 监听端口，采用 Win32 `WM_COPYDATA` 单实例转发），并附带 Windows Inno Setup 6 图形化安装脚本（`desktop/installer/echoime-desktop.iss`）与一键打包脚本（`scripts/package-windows-desktop.sh`）。
 
 ### 3.2 内置 SyncClipboard 客户端
 

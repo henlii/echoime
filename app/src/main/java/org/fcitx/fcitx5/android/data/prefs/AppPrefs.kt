@@ -40,6 +40,42 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             "echo_toolbar_pinned_ids",
             "ai_assistant,emoji,clipboard,text_editing,undo"
         )
+        val dismissedClipboardSuggestionKey = string(
+            "echo_dismissed_clipboard_suggestion_key",
+            ""
+        )
+        val dismissedClipboardAttachmentKey = string(
+            "echo_dismissed_clipboard_attachment_key",
+            ""
+        )
+        val lastSyncedClipboardHash = string(
+            "echo_last_synced_clipboard_hash",
+            ""
+        )
+        val onboardingCompleted = bool(
+            "echo_onboarding_completed",
+            false
+        )
+        val autoCheckUpdates = bool(
+            "echo_auto_check_updates",
+            true
+        )
+        val updateManifestUrl = string(
+            "echo_update_manifest_url",
+            ""
+        )
+        val skippedUpdateVersionCode = int(
+            "echo_skipped_update_version_code",
+            0
+        )
+        val lastUpdateCheckMs = string(
+            "echo_last_update_check_ms",
+            "0"
+        )
+        val cachedUpdateJson = string(
+            "echo_cached_update_json",
+            ""
+        )
     }
 
     inner class Advanced : ManagedPreferenceCategory(R.string.advanced, sharedPreferences) {
@@ -356,14 +392,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val clipboardSuggestion = switch(
             R.string.clipboard_suggestion, "clipboard_suggestion", true
         ) { clipboardListening.getValue() }
-        val clipboardItemTimeout = int(
-            R.string.clipboard_suggestion_timeout,
-            "clipboard_item_timeout",
-            30,
-            -1,
-            Int.MAX_VALUE,
-            "s"
-        ) { clipboardListening.getValue() && clipboardSuggestion.getValue() }
         val clipboardReturnAfterPaste = switch(
             R.string.clipboard_return_after_paste, "clipboard_return_after_paste", false
         ) { clipboardListening.getValue() }
@@ -426,6 +454,9 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val onlineEndpointPresetsJson = string("echo_online_endpoint_presets_json", "")
         val activeAsrPresetId = string("echo_active_asr_preset_id", "")
         val activeLlmPresetId = string("echo_active_llm_preset_id", "")
+        val modelProvidersJson = string("echo_model_providers_json", "")
+        val activeLlmProviderId = string("echo_active_llm_provider_id", "")
+        val activeAsrProviderId = string("echo_active_asr_provider_id", "")
         val customAiActionsJson = string("echo_custom_ai_actions_json", "")
         val styleProfileWork = string("echo_ai_style_profile_work", "")
         val styleProfileCasual = string("echo_ai_style_profile_casual", "")

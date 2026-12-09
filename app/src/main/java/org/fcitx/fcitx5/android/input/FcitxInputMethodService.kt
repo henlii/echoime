@@ -659,11 +659,13 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             styledColorOrDefault(android.R.attr.colorAccent, DefaultHighlightColor).alpha(0.4f)
         InputFeedbacks.syncSystemPrefs()
         SyncClipboardCoordinator.onImeWindowShown()
+        org.fcitx.fcitx5.android.echoime.sync.RimeWebDavSyncEngine.onImeWindowShown()
     }
 
     override fun onWindowHidden() {
         super.onWindowHidden()
         SyncClipboardCoordinator.onImeWindowHidden()
+        org.fcitx.fcitx5.android.echoime.sync.RimeWebDavSyncEngine.onImeWindowHidden()
     }
 
     override fun onCreateInputView(): View? {
@@ -1188,6 +1190,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         }
         prefs.candidates.unregisterOnChangeListener(recreateCandidatesViewListener)
         ThemeManager.removeOnChangedListener(onThemeChangeListener)
+        org.fcitx.fcitx5.android.echoime.sync.RimeWebDavSyncEngine.onImeWindowHidden()
         super.onDestroy()
         // Fcitx might be used in super.onDestroy()
         FcitxDaemon.disconnect(javaClass.name)

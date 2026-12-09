@@ -1,0 +1,645 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
+ *
+ * Windows 命名管道 IME 服务（承载内置 EchoRimeEngine + 真静默同步/部署）。
+ */
+use crate::candidate_window::{self, ImeUiCommand, ImeUiPreferences};
+use crate::platform::{self, TrayAction};
+use crate::state::AppState;
+use echoime_core::ipc_protocol::IpcRequest;
+#[cfg(windows)]
+use echoime_core::ipc_protocol::{pipe_name_for_user, read_frame, write_frame, IpcResponse};
+use echoime_core::rime_bootstrap::{bootstrap_rime_user_dir, default_echoime_rime_dir};
+use echoime_core::rime_engine::{EchoRimeEngine, IpcRouter};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+#[cfg(windows)]
+use std::sync::TryLockError;
+use std::thread;
+
+fn is_typing_active(
+    composing: bool,
+    last_input_ms: u64,
+    now_ms: u64,
+    quiet_window_ms: u64,
+) -> bool {
+    if composing {
+        return true;
+    }
+    last_input_ms > 0 && now_ms.saturating_sub(last_input_ms) < quiet_window_ms
+}
+
+struct MaintGuard(Arc<AtomicBool>);
+impl MaintGuard {
+    fn enter(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag.clone())
+    }
+}
+impl Drop for MaintGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// 供 `AppState` 与 `rime_sync` 调用的内置 Rime 引擎句柄。
+#[derive(Clone)]
+pub struct BuiltinImeHandle {
+    router: Arc<Mutex<IpcRouter<EchoRimeEngine>>>,
+    busy_maint: Arc<AtomicBool>,
+    last_input_ms: Arc<AtomicU64>,
+    is_composing: Arc<AtomicBool>,
+    user_dir: PathBuf,
+    sync_dir: PathBuf,
+}
+
+impl BuiltinImeHandle {
+    pub fn user_dir(&self) -> &PathBuf {
+        &self.user_dir
+    }
+
+    pub fn sync_dir(&self) -> &PathBuf {
+        &self.sync_dir
+    }
+
+    pub fn is_user_actively_typing(&self, quiet_window_ms: u64) -> bool {
+        is_typing_active(
+            self.is_composing.load(Ordering::Acquire),
+            self.last_input_ms.load(Ordering::Acquire),
+            crate::sync_clipboard::now_ms(),
+            quiet_window_ms,
+        )
+    }
+
+    pub fn wait_until_idle(&self, quiet_window_ms: u64, max_wait: std::time::Duration) -> bool {
+        let start = std::time::Instant::now();
+        while self.is_user_actively_typing(quiet_window_ms) {
+            if start.elapsed() >= max_wait {
+                return false;
+            }
+            thread::sleep(std::time::Duration::from_millis(150));
+        }
+        true
+    }
+
+    pub fn sync_user_data_silent(&self) -> Result<(), String> {
+        let _guard_flag = MaintGuard::enter(&self.busy_maint);
+        let mut guard = self
+            .router
+            .lock()
+            .map_err(|_| "内置 Rime 引擎锁异常".to_string())?;
+        guard.backend_mut().sync_user_data_silent()
+    }
+
+    pub fn deploy_silent(&self) -> Result<(), String> {
+        let _guard_flag = MaintGuard::enter(&self.busy_maint);
+        let mut guard = self
+            .router
+            .lock()
+            .map_err(|_| "内置 Rime 引擎锁异常".to_string())?;
+        guard.backend_mut().deploy_silent()
+    }
+
+    pub fn toggle_ascii_mode(&self) {
+        if let Ok(mut guard) = self.router.lock() {
+            let ev = guard.toggle_option_focused("ascii_mode");
+            candidate_window::push_render_event(ev);
+        }
+    }
+
+    pub fn toggle_simplification(&self) {
+        if let Ok(mut guard) = self.router.lock() {
+            let ev = guard.toggle_option_focused("simplification");
+            candidate_window::push_render_event(ev);
+        }
+    }
+
+    pub fn current_ascii_mode(&self) -> bool {
+        self.router
+            .lock()
+            .map(|g| g.current_ascii_mode())
+            .unwrap_or(false)
+    }
+}
+
+/// 从当前应用状态构造 IME 浮窗偏好快照。
+pub fn prefs_from_state(state: &AppState) -> ImeUiPreferences {
+    let cfg = state.config.read().unwrap();
+    ImeUiPreferences {
+        theme_id: cfg.ime_theme_id.clone(),
+        horizontal: cfg.ime_horizontal,
+        font_size: cfg.ime_font_size,
+        show_floating_bar: cfg.ime_show_floating_bar,
+        show_mode_pill: cfg.ime_show_mode_pill,
+        floating_bar_x: cfg.ime_floating_bar_x,
+        floating_bar_y: cfg.ime_floating_bar_y,
+        voice_recording: state.voice_recording.load(Ordering::Relaxed),
+    }
+}
+
+/// 启动内置 Rime 引擎与命名管道服务（若同目录未放 `rime.dll`，返回 `None` 降级为伴侣模式）。
+pub fn try_start_builtin_ime(
+    state: &Arc<AppState>,
+    action_tx: mpsc::Sender<TrayAction>,
+) -> Option<BuiltinImeHandle> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))?;
+
+    #[cfg(windows)]
+    let dll_path = exe_dir.join("rime.dll");
+    #[cfg(not(windows))]
+    let dll_path = exe_dir.join("librime.so");
+
+    if !dll_path.is_file() {
+        state.log(format!(
+            "未检测到 {}，当前以伴侣模式运行",
+            dll_path.display()
+        ));
+        return None;
+    }
+
+    let device_id = state.config.read().unwrap().device_id.clone();
+    let user_dir = default_echoime_rime_dir();
+    let sync_dir = user_dir.join("sync");
+    let shared_candidate = exe_dir.join("rime-data");
+    let shared_dir = if shared_candidate.is_dir() || std::fs::create_dir_all(&shared_candidate).is_ok() {
+        shared_candidate
+    } else {
+        user_dir.clone()
+    };
+    let log_dir = user_dir.join("logs");
+    let rime_ice_zip = exe_dir.join("rime-ice.zip");
+
+    match bootstrap_rime_user_dir(
+        &user_dir,
+        &sync_dir,
+        &device_id,
+        rime_ice_zip.is_file().then_some(rime_ice_zip.as_path()),
+    ) {
+        Ok(report) => {
+            if report.extracted_rime_ice || report.created_default_custom {
+                state.log(format!(
+                    "已初始化独立 EchoIME Rime 目录：{}",
+                    user_dir.display()
+                ));
+            }
+        }
+        Err(e) => {
+            state.log(format!("初始化独立 Rime 目录失败：{e}"));
+            return None;
+        }
+    }
+
+    let engine = match EchoRimeEngine::start(&dll_path, &shared_dir, &user_dir, &log_dir) {
+        Ok(e) => {
+            state.log(format!(
+                "内置 librime 引擎已静默启动（版本 {}，目录 {}）",
+                e.version(),
+                user_dir.display()
+            ));
+            e
+        }
+        Err(e) => {
+            state.log(format!("启动内置 librime 失败（降级为伴侣模式）：{e}"));
+            return None;
+        }
+    };
+
+    let router = Arc::new(Mutex::new(IpcRouter::new(engine)));
+    let busy_maint = Arc::new(AtomicBool::new(false));
+    let last_input_ms = Arc::new(AtomicU64::new(0));
+    let is_composing = Arc::new(AtomicBool::new(false));
+    let handle = BuiltinImeHandle {
+        router: router.clone(),
+        busy_maint: busy_maint.clone(),
+        last_input_ms: last_input_ms.clone(),
+        is_composing: is_composing.clone(),
+        user_dir,
+        sync_dir,
+    };
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ImeUiCommand>();
+    candidate_window::start_ime_ui_thread(prefs_from_state(state), cmd_tx);
+    {
+        let st = state.clone();
+        let r = router.clone();
+        let tx = action_tx.clone();
+        thread::spawn(move || handle_ime_ui_commands(st, r, tx, cmd_rx));
+    }
+    register_server_exe_in_hkcu();
+
+    #[cfg(windows)]
+    {
+        let st = state.clone();
+        thread::spawn(move || {
+            run_windows_pipe_server(st, router, busy_maint, last_input_ms, is_composing, action_tx)
+        });
+    }
+
+    Some(handle)
+}
+
+fn handle_ime_ui_commands(
+    state: Arc<AppState>,
+    router: Arc<Mutex<IpcRouter<EchoRimeEngine>>>,
+    action_tx: mpsc::Sender<TrayAction>,
+    cmd_rx: mpsc::Receiver<ImeUiCommand>,
+) {
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            ImeUiCommand::SelectCandidate {
+                session_id: _,
+                index,
+                label,
+            } => {
+                let select_vk = if label.is_empty() {
+                    if index < 9 {
+                        Some(0x31 + index as u16)
+                    } else {
+                        None
+                    }
+                } else if label.chars().count() == 1 {
+                    match label.chars().next() {
+                        Some(c @ '1'..='9') => Some(c as u16),
+                        Some(c) if c.is_ascii_alphabetic() => {
+                            Some(c.to_ascii_uppercase() as u16)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(vk) = select_vk {
+                    platform::send_single_vk(vk);
+                }
+            }
+            ImeUiCommand::ChangePage {
+                session_id,
+                backward,
+            } => {
+                if let Ok(mut guard) = router.lock() {
+                    let (_, ev) = guard.handle(IpcRequest::ChangePage {
+                        session_id,
+                        backward,
+                    });
+                    if let Some(ev) = ev {
+                        candidate_window::push_render_event(ev);
+                    }
+                }
+            }
+            ImeUiCommand::ToggleAsciiMode => {
+                if let Ok(mut guard) = router.lock() {
+                    let ev = guard.toggle_option_focused("ascii_mode");
+                    candidate_window::push_render_event(ev);
+                }
+            }
+            ImeUiCommand::ToggleSimplification => {
+                if let Ok(mut guard) = router.lock() {
+                    let ev = guard.toggle_option_focused("simplification");
+                    candidate_window::push_render_event(ev);
+                }
+            }
+            ImeUiCommand::ToggleHorizontal => {
+                {
+                    let mut cfg = state.config.write().unwrap();
+                    cfg.ime_horizontal = !cfg.ime_horizontal;
+                    let _ = cfg.save_atomic(&state.config_path);
+                }
+                candidate_window::update_preferences(prefs_from_state(&state));
+            }
+            ImeUiCommand::HideFloatingBar => {
+                {
+                    let mut cfg = state.config.write().unwrap();
+                    cfg.ime_show_floating_bar = false;
+                    let _ = cfg.save_atomic(&state.config_path);
+                }
+                candidate_window::update_preferences(prefs_from_state(&state));
+            }
+            ImeUiCommand::SaveFloatingBarPos { x, y } => {
+                let mut cfg = state.config.write().unwrap();
+                cfg.ime_floating_bar_x = x;
+                cfg.ime_floating_bar_y = y;
+                let _ = cfg.save_atomic(&state.config_path);
+            }
+            ImeUiCommand::ShowFloatingBarMenu { x, y } => {
+                let _ = action_tx.send(TrayAction::ShowContextMenu { x, y });
+            }
+            ImeUiCommand::ToggleVoiceInput => {
+                let _ = action_tx.send(TrayAction::VoiceHotkey);
+            }
+            ImeUiCommand::OpenAiAssistant => {
+                let _ = action_tx.send(TrayAction::AiHotkey);
+            }
+            ImeUiCommand::OpenSettings => {
+                let _ = action_tx.send(TrayAction::OpenUi);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn register_server_exe_in_hkcu() {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let subkey: Vec<u16> = "Software\\EchoIME\\IME\0".encode_utf16().collect();
+    let val_name: Vec<u16> = "ServerExe\0".encode_utf16().collect();
+    let exe_w: Vec<u16> = exe
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            let _ = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                exe_w.as_ptr() as *const u8,
+                (exe_w.len() * 2) as u32,
+            );
+            RegCloseKey(hkey);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn register_server_exe_in_hkcu() {}
+
+#[cfg(windows)]
+fn nonblocking_maint_response(req: &IpcRequest) -> IpcResponse {
+    match req {
+        IpcRequest::Echo { session_id } => IpcResponse::Alive {
+            session_id: *session_id,
+        },
+        IpcRequest::StartSession { .. } => IpcResponse::Error {
+            message: "词库维护中".to_string(),
+        },
+        IpcRequest::ProcessKey { .. }
+        | IpcRequest::CommitComposition { .. }
+        | IpcRequest::ClearComposition { .. }
+        | IpcRequest::SelectCandidate { .. }
+        | IpcRequest::HighlightCandidate { .. }
+        | IpcRequest::ChangePage { .. } => IpcResponse::KeyResult {
+            eaten: false,
+            commit: None,
+            context: Default::default(),
+            status: Default::default(),
+        },
+        IpcRequest::FocusIn { .. }
+        | IpcRequest::GetStatus { .. }
+        | IpcRequest::SetOption { .. }
+        | IpcRequest::ToggleOption { .. } => IpcResponse::State {
+            context: Default::default(),
+            status: Default::default(),
+        },
+        IpcRequest::EndSession { .. }
+        | IpcRequest::FocusOut { .. }
+        | IpcRequest::UpdateCaret { .. }
+        | IpcRequest::ShowContextMenu { .. } => IpcResponse::Ok,
+    }
+}
+
+#[cfg(windows)]
+fn run_windows_pipe_server(
+    state: Arc<AppState>,
+    router: Arc<Mutex<IpcRouter<EchoRimeEngine>>>,
+    busy_maint: Arc<AtomicBool>,
+    last_input_ms: Arc<AtomicU64>,
+    is_composing: Arc<AtomicBool>,
+    action_tx: mpsc::Sender<TrayAction>,
+) {
+    use std::io::{self, Read, Write};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+
+    struct PipeStream(HANDLE);
+    impl Read for PipeStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut n = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    self.0,
+                    buf.as_mut_ptr(),
+                    buf.len().min(u32::MAX as usize) as u32,
+                    &mut n,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(n as usize)
+        }
+    }
+    impl Write for PipeStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut n = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    self.0,
+                    buf.as_ptr(),
+                    buf.len().min(u32::MAX as usize) as u32,
+                    &mut n,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(n as usize)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            unsafe {
+                FlushFileBuffers(self.0);
+            }
+            Ok(())
+        }
+    }
+
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "default".to_string());
+    let pipe_name = pipe_name_for_user(&user);
+    let pipe_w: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+    state.log(format!("EchoIME 命名管道服务已监听：{pipe_name}"));
+
+    // 放行 Low Integrity 与 ALL APPLICATION PACKAGES（UWP/Win11 记事本等），仅授予读写权限并拒绝远程客户端
+    let sddl: Vec<u16> = "S:(ML;;NW;;;LW)D:(A;;GRGW;;;SY)(A;;GRGW;;;AU)(A;;GRGW;;;AC)\0"
+        .encode_utf16()
+        .collect();
+    let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let has_sd = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut sd,
+            std::ptr::null_mut(),
+        ) != 0
+    };
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let sa_ptr = if has_sd {
+        &mut sa as *mut SECURITY_ATTRIBUTES
+    } else {
+        std::ptr::null_mut()
+    };
+
+    const PIPE_REJECT_REMOTE_CLIENTS_FLAG: u32 = 0x0000_0008;
+    while !state.shutdown.load(Ordering::Relaxed) {
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS_FLAG,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                sa_ptr,
+            )
+        };
+        if pipe == INVALID_HANDLE_VALUE {
+            thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        }
+        let connected = unsafe {
+            let ok = ConnectNamedPipe(pipe, std::ptr::null_mut());
+            ok != 0 || GetLastError() == ERROR_PIPE_CONNECTED
+        };
+        if !connected {
+            unsafe {
+                CloseHandle(pipe);
+            }
+            continue;
+        }
+
+        let r = router.clone();
+        let busy = busy_maint.clone();
+        let last_in = last_input_ms.clone();
+        let comp = is_composing.clone();
+        let tx = action_tx.clone();
+        let raw_handle = pipe as isize;
+        thread::spawn(move || {
+            let mut stream = PipeStream(raw_handle as HANDLE);
+            loop {
+                let req: IpcRequest = match read_frame(&mut stream) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                if let IpcRequest::ShowContextMenu { x, y, .. } = req {
+                    let _ = tx.send(TrayAction::ShowContextMenu { x, y });
+                    if write_frame(&mut stream, &IpcResponse::Ok).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if matches!(
+                    req,
+                    IpcRequest::ProcessKey { .. }
+                        | IpcRequest::SelectCandidate { .. }
+                        | IpcRequest::HighlightCandidate { .. }
+                        | IpcRequest::ChangePage { .. }
+                        | IpcRequest::CommitComposition { .. }
+                ) {
+                    last_in.store(crate::sync_clipboard::now_ms(), Ordering::Release);
+                }
+                let clear_comp = matches!(
+                    req,
+                    IpcRequest::FocusOut { .. }
+                        | IpcRequest::EndSession { .. }
+                        | IpcRequest::ClearComposition { .. }
+                        | IpcRequest::CommitComposition { .. }
+                );
+                let (resp, ui_ev) = if busy.load(Ordering::Acquire) {
+                    match r.try_lock() {
+                        Ok(mut guard) => guard.handle(req),
+                        Err(TryLockError::WouldBlock) => (nonblocking_maint_response(&req), None),
+                        Err(TryLockError::Poisoned(_)) => (
+                            IpcResponse::Error {
+                                message: "引擎锁异常".to_string(),
+                            },
+                            None,
+                        ),
+                    }
+                } else {
+                    match r.lock() {
+                        Ok(mut guard) => guard.handle(req),
+                        Err(_) => (
+                            IpcResponse::Error {
+                                message: "引擎锁异常".to_string(),
+                            },
+                            None,
+                        ),
+                    }
+                };
+                if clear_comp {
+                    comp.store(false, Ordering::Release);
+                } else if let Some(ref ev) = ui_ev {
+                    comp.store(ev.status.is_composing, Ordering::Release);
+                }
+                if let Some(ev) = ui_ev {
+                    candidate_window::push_render_event(ev);
+                }
+                if write_frame(&mut stream, &resp).is_err() {
+                    break;
+                }
+            }
+            unsafe {
+                DisconnectNamedPipe(raw_handle as HANDLE);
+                CloseHandle(raw_handle as HANDLE);
+            }
+        });
+    }
+
+    if has_sd && !sd.is_null() {
+        unsafe {
+            LocalFree(sd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_typing_active;
+
+    #[test]
+    fn typing_active_checks_composing_and_quiet_window() {
+        assert!(is_typing_active(true, 0, 10_000, 5_000));
+        assert!(is_typing_active(false, 8_000, 10_000, 5_000));
+        assert!(!is_typing_active(false, 4_000, 10_000, 5_000));
+        assert!(!is_typing_active(false, 0, 10_000, 5_000));
+    }
+}

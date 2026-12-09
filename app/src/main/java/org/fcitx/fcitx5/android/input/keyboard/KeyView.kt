@@ -346,7 +346,7 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
     }
 
     private fun softHintColor(): Int =
-        theme.keyTextColor.alpha(if (theme.isDark) 0.45f else 0.36f)
+        theme.keyTextColor.alpha(if (theme.isDark) 0.42f else 0.34f)
 
     private fun applyTopRightAltTextPosition() {
         altText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.FontMetrics
@@ -373,42 +373,60 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
 
     private fun applyTopCenterAltTextPosition(isPunctuationKey: Boolean = false) {
         appearanceView.clipChildren = false
-        val boundsMode = if (isPunctuationKey) {
-            AutoScaleTextView.VerticalBoundsMode.TightGlyph
-        } else {
-            AutoScaleTextView.VerticalBoundsMode.CapHeight
-        }
-        altText.verticalBoundsMode = boundsMode
-        mainText.verticalBoundsMode = boundsMode
         altText.includeFontPadding = false
         mainText.includeFontPadding = false
-        altText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (isPunctuationKey) 12.5f else 10f)
+        altText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (isPunctuationKey) 12.5f else 9.5f)
         altText.setTypeface(altText.typeface, Typeface.NORMAL)
         altText.setTextColor(softHintColor())
         altText.visibility = View.VISIBLE
-        val gapPx = maxOf(4, dp(1.7f).roundToInt())
-        altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
-            // reset
-            bottomToBottom = unset; bottomMargin = 0
-            leftMargin = 0; rightMargin = 0
-            // set
-            topToTop = parentId; topMargin = vMargin
-            bottomToTop = mainText.existingOrNewId
-            leftToLeft = parentId
-            rightToRight = parentId
-            verticalChainStyle = ConstraintLayout.LayoutParams.CHAIN_PACKED
-            verticalBias = 0.5f
-        }
-        mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
-            // reset
-            topToTop = unset
-            bottomToTop = unset
-            leftMargin = 0; rightMargin = 0
-            // set
-            leftToLeft = parentId
-            rightToRight = parentId
-            topToBottom = altText.existingOrNewId; topMargin = gapPx
-            bottomToBottom = parentId; bottomMargin = vMargin
+
+        if (isPunctuationKey) {
+            altText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.TightGlyph
+            mainText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.TightGlyph
+            val gapPx = maxOf(4, dp(1.8f).roundToInt())
+            altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
+                bottomToBottom = unset; bottomMargin = 0
+                leftMargin = 0; rightMargin = 0
+                topToTop = parentId; topMargin = vMargin
+                bottomToTop = mainText.existingOrNewId
+                leftToLeft = parentId
+                rightToRight = parentId
+                verticalChainStyle = ConstraintLayout.LayoutParams.CHAIN_PACKED
+                verticalBias = 0.5f
+            }
+            mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
+                topToTop = unset
+                bottomToTop = unset
+                leftMargin = 0; rightMargin = 0
+                leftToLeft = parentId
+                rightToRight = parentId
+                topToBottom = altText.existingOrNewId; topMargin = gapPx
+                bottomToBottom = parentId; bottomMargin = vMargin
+            }
+        } else {
+            // 微信输入法风格：主字母落在键帽中间偏下，顶部数字/符号在主字母上方的空白区垂直居中
+            altText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.TightGlyph
+            mainText.verticalBoundsMode = AutoScaleTextView.VerticalBoundsMode.CapHeight
+            mainText.updateLayoutParams<ConstraintLayout.LayoutParams> {
+                topToBottom = unset
+                bottomToTop = unset
+                leftMargin = 0; rightMargin = 0
+                leftToLeft = parentId
+                rightToRight = parentId
+                topToTop = parentId; topMargin = vMargin
+                bottomToBottom = parentId; bottomMargin = vMargin
+                verticalBias = 0.64f
+            }
+            altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
+                bottomToBottom = unset
+                topToBottom = unset
+                leftMargin = 0; rightMargin = 0
+                leftToLeft = parentId
+                rightToRight = parentId
+                topToTop = parentId; topMargin = vMargin + dp(1)
+                bottomToTop = mainText.existingOrNewId; bottomMargin = 0
+                verticalBias = 0.5f
+            }
         }
     }
 

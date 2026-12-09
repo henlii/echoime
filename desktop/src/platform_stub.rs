@@ -23,9 +23,13 @@ pub enum TrayAction {
     PullClipboard,
     OpenDownloads,
     TogglePause,
+    ToggleFloatingBar,
+    ShowContextMenu { x: i32, y: i32 },
     ClipboardChanged,
     VoiceHotkey,
     AiHotkey,
+    ClipboardHotkey,
+    ExternalOpenOrSend(Vec<String>),
     Exit,
 }
 
@@ -35,15 +39,27 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
 }
 
-pub fn open_ui_window(_port: u16, _token: &str) {}
+pub fn forward_to_running_instance(_send_files: &[String]) -> bool {
+    false
+}
 pub fn open_folder(_path: &Path) {}
+pub fn open_system_keyboard_settings() {}
 
 pub fn pick_files_dialog() -> Vec<String> {
     Vec::new()
 }
 pub fn show_balloon(_title: &str, _body: &str) {}
 pub fn request_tray_quit() {}
-pub fn reload_hotkeys(_voice: &str, _ai: &str) {}
+pub fn reload_hotkeys(_voice: &str, _ai: &str, _clipboard: &str) {}
+pub fn send_single_vk(_vk: u16) {}
+pub fn current_voice_level() -> f32 {
+    0.0
+}
+pub fn cancel_audio_recording() {}
+pub fn is_tsf_ime_registered() -> bool {
+    false
+}
+pub fn sync_tray_icon_visibility(_show: bool) {}
 pub fn get_foreground_window() -> isize {
     0
 }
@@ -51,6 +67,9 @@ pub fn capture_selected_text(_state: &AppState) -> Option<String> {
     None
 }
 pub fn paste_text_to_window(_state: &AppState, _target_hwnd: isize, _text: &str) -> bool {
+    false
+}
+pub fn paste_image_file_to_window(_state: &AppState, _target_hwnd: isize, _path: &Path) -> bool {
     false
 }
 pub fn start_audio_recording() -> Result<(), String> {

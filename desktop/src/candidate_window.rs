@@ -1,0 +1,2092 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
+ *
+ * 桌面端独立输入法 2 期：微信输入法风格 Direct2D 分层浮窗总控
+ * 1. EchoImeCandidateWindow   —— 自动浅/深色圆角柔阴影候选窗（横/竖排、高亮胶囊、翻页箭头、悬停与滚轮）
+ * 2. EchoImeModePillWindow    —— 光标旁「中/英/简/繁」瞬时状态胶囊（鼠标穿透、平滑淡出）
+ * 3. EchoImeFloatingBarWindow —— 可拖拽可隐藏迷你悬浮状态栏（钴蓝徽章 | 中/英 | 简/繁 | 语音 | AI | 设置）
+ */
+use echoime_core::rime_engine::UiRenderEvent;
+use std::sync::mpsc::Sender;
+
+#[derive(Debug, Clone)]
+pub enum ImeUiCommand {
+    SelectCandidate {
+        session_id: u64,
+        index: usize,
+        label: String,
+    },
+    ChangePage {
+        session_id: u64,
+        backward: bool,
+    },
+    ToggleAsciiMode,
+    ToggleSimplification,
+    ToggleHorizontal,
+    HideFloatingBar,
+    ToggleVoiceInput,
+    OpenAiAssistant,
+    OpenSettings,
+    SaveFloatingBarPos {
+        x: i32,
+        y: i32,
+    },
+    ShowFloatingBarMenu {
+        x: i32,
+        y: i32,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ImeUiPreferences {
+    pub theme_id: String,
+    pub horizontal: bool,
+    pub font_size: u32,
+    pub show_floating_bar: bool,
+    pub show_mode_pill: bool,
+    pub floating_bar_x: i32,
+    pub floating_bar_y: i32,
+    pub voice_recording: bool,
+}
+
+impl Default for ImeUiPreferences {
+    fn default() -> Self {
+        Self {
+            theme_id: "auto".to_string(),
+            horizontal: true,
+            font_size: 16,
+            show_floating_bar: true,
+            show_mode_pill: true,
+            floating_bar_x: -1,
+            floating_bar_y: -1,
+            voice_recording: false,
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use crate::d2d_layered::{
+        place_popup_near_caret, utf8_byte_offset_to_utf16,
+        win::{
+            create_text_format, detect_fallback_caret, draw_card_with_shadow, draw_layout,
+            is_system_dark_mode, make_brush, measure_text, monitor_dpi_and_work_area, D2dContext,
+            LayeredSurface,
+        },
+    };
+    use echoime_core::ipc_protocol::{CaretRect, ImeStatus};
+    use echoime_core::theme_tokens::{resolve_theme, ThemeTokens};
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::thread;
+    use std::time::Instant;
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+    use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+        GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+        SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+        HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR,
+        WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    };
+    use windows_numerics::Vector2;
+
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    const WM_CAPTURECHANGED: u32 = 0x0215;
+    const WM_CANCELMODE: u32 = 0x001F;
+
+    const WM_ECHO_RENDER: u32 = WM_APP + 21;
+    const WM_ECHO_PREFS: u32 = WM_APP + 22;
+    const WM_ECHO_VOICE: u32 = WM_APP + 23;
+    const WM_ECHO_QUIT: u32 = WM_APP + 24;
+
+    const TIMER_PILL_FADE: usize = 1;
+    const TIMER_BAR_TOOLTIP: usize = 2;
+    const PILL_HOLD_MS: u128 = 650;
+    const PILL_FADE_MS: u128 = 220;
+    const BAR_TOOLTIP_DELAY_MS: u32 = 320;
+
+    const SHADOW_PAD: f32 = 12.0;
+    const PILL_SHADOW_PAD: f32 = 10.0;
+    const FLOAT_BAR_W: f32 = 196.0;
+    const FLOAT_BAR_H: f32 = 36.0;
+
+    static LATEST_EVENT: OnceLock<Mutex<Option<UiRenderEvent>>> = OnceLock::new();
+    static LATEST_PREFS: OnceLock<Mutex<Option<ImeUiPreferences>>> = OnceLock::new();
+    static LATEST_VOICE: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
+    static CMD_SENDER: OnceLock<Mutex<Option<Sender<ImeUiCommand>>>> = OnceLock::new();
+    static CAND_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+
+    fn latest_event() -> &'static Mutex<Option<UiRenderEvent>> {
+        LATEST_EVENT.get_or_init(|| Mutex::new(None))
+    }
+    fn latest_prefs() -> &'static Mutex<Option<ImeUiPreferences>> {
+        LATEST_PREFS.get_or_init(|| Mutex::new(None))
+    }
+    fn latest_voice() -> &'static Mutex<Option<bool>> {
+        LATEST_VOICE.get_or_init(|| Mutex::new(None))
+    }
+    fn cmd_sender() -> &'static Mutex<Option<Sender<ImeUiCommand>>> {
+        CMD_SENDER.get_or_init(|| Mutex::new(None))
+    }
+
+    fn send_cmd(cmd: ImeUiCommand) {
+        if let Ok(guard) = cmd_sender().lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.send(cmd);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CandHit {
+        None,
+        Candidate(usize),
+        PrevPage,
+        NextPage,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BarHit {
+        None,
+        Logo,
+        Ascii,
+        Simp,
+        Voice,
+        Ai,
+        Settings,
+    }
+
+    struct CandHitRegion {
+        index: usize,
+        label: String,
+        rect: D2D_RECT_F,
+    }
+
+    struct UiThreadState {
+        d2d: D2dContext,
+        cand_hwnd: HWND,
+        pill_hwnd: HWND,
+        bar_hwnd: HWND,
+        tip_hwnd: HWND,
+        cand_surface: LayeredSurface,
+        pill_surface: LayeredSurface,
+        bar_surface: LayeredSurface,
+        tip_surface: LayeredSurface,
+
+        prefs: ImeUiPreferences,
+        system_dark: bool,
+        last_event: Option<UiRenderEvent>,
+        last_status: ImeStatus,
+
+        // 候选窗交互缓存
+        cand_scale: f32,
+        cand_hits: Vec<CandHitRegion>,
+        prev_rect: Option<D2D_RECT_F>,
+        next_rect: Option<D2D_RECT_F>,
+        cand_hover: CandHit,
+        cand_tracking: bool,
+
+        // 光标旁中/英状态胶囊
+        pill_text: String,
+        pill_is_accent: bool,
+        pill_shown_at: Option<Instant>,
+        pill_pos: (i32, i32),
+        pill_dpi: f32,
+
+        // 悬浮状态栏交互缓存
+        bar_x: i32,
+        bar_y: i32,
+        bar_dpi: f32,
+        bar_scale: f32,
+        bar_hover: BarHit,
+        bar_tracking: bool,
+        bar_dragging: bool,
+        bar_drag_moved: bool,
+        bar_drag_start_cursor: POINT,
+        bar_drag_start_win: (i32, i32),
+        bar_down_hit: BarHit,
+        bar_tooltip_hit: BarHit,
+    }
+
+    thread_local! {
+        static UI_STATE: RefCell<Option<UiThreadState>> = const { RefCell::new(None) };
+    }
+
+    fn point_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
+        x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+    }
+
+    fn resolved_theme(prefs: &ImeUiPreferences, system_dark: bool) -> ThemeTokens {
+        resolve_theme(&prefs.theme_id, system_dark)
+    }
+
+    impl UiThreadState {
+        fn current_theme(&self) -> ThemeTokens {
+            resolved_theme(&self.prefs, self.system_dark)
+        }
+
+        fn bar_button_rects() -> [(BarHit, D2D_RECT_F); 6] {
+            let cy = SHADOW_PAD + FLOAT_BAR_H * 0.5;
+            let btn_h = 26.0;
+            let top = cy - btn_h * 0.5;
+            let bottom = cy + btn_h * 0.5;
+            let mut x = SHADOW_PAD + 6.0;
+            let logo = D2D_RECT_F {
+                left: x,
+                top,
+                right: x + 26.0,
+                bottom,
+            };
+            x += 32.0;
+            let ascii = D2D_RECT_F {
+                left: x,
+                top,
+                right: x + 28.0,
+                bottom,
+            };
+            x += 30.0;
+            let simp = D2D_RECT_F {
+                left: x,
+                top,
+                right: x + 28.0,
+                bottom,
+            };
+            x += 30.0;
+            let voice = D2D_RECT_F {
+                left: x,
+                top,
+                right: x + 28.0,
+                bottom,
+            };
+            x += 30.0;
+            let ai = D2D_RECT_F {
+                left: x,
+                top,
+                right: x + 28.0,
+                bottom,
+            };
+            x += 30.0;
+            let settings = D2D_RECT_F {
+                left: x,
+                top,
+                right: x + 28.0,
+                bottom,
+            };
+            [
+                (BarHit::Logo, logo),
+                (BarHit::Ascii, ascii),
+                (BarHit::Simp, simp),
+                (BarHit::Voice, voice),
+                (BarHit::Ai, ai),
+                (BarHit::Settings, settings),
+            ]
+        }
+
+        fn ensure_bar_initial_pos(&mut self) {
+            let unset = self.prefs.floating_bar_x == -1 && self.prefs.floating_bar_y == -1;
+            let (dpi, work) = monitor_dpi_and_work_area(
+                if unset { 0 } else { self.prefs.floating_bar_x },
+                if unset { 0 } else { self.prefs.floating_bar_y },
+            );
+            let scale = (dpi / 96.0).clamp(1.0, 4.0);
+            let win_w = ((FLOAT_BAR_W + SHADOW_PAD * 2.0) * scale).ceil() as i32;
+            let win_h = ((FLOAT_BAR_H + SHADOW_PAD * 2.0) * scale).ceil() as i32;
+            let pad_px = (SHADOW_PAD * scale).round() as i32;
+            if unset {
+                self.bar_x = work.right - win_w + pad_px - 20;
+                self.bar_y = work.bottom - win_h + pad_px - 16;
+            } else {
+                self.bar_x = self
+                    .prefs
+                    .floating_bar_x
+                    .clamp(work.left - pad_px + 4, work.right - win_w + pad_px - 4);
+                self.bar_y = self
+                    .prefs
+                    .floating_bar_y
+                    .clamp(work.top - pad_px + 4, work.bottom - win_h + pad_px - 4);
+            }
+            self.bar_dpi = dpi;
+            self.bar_scale = scale;
+        }
+
+        fn render_candidate(&mut self) {
+            let Some(ev) = self.last_event.clone() else {
+                unsafe {
+                    let _ = ShowWindow(self.cand_hwnd, SW_HIDE);
+                }
+                return;
+            };
+            if !ev.visible || (ev.context.preedit.is_empty() && ev.context.candidates.is_empty()) {
+                self.cand_hits.clear();
+                self.prev_rect = None;
+                self.next_rect = None;
+                self.cand_hover = CandHit::None;
+                unsafe {
+                    let _ = ShowWindow(self.cand_hwnd, SW_HIDE);
+                }
+                return;
+            }
+
+            // 候选窗出现时隐藏瞬时中/英胶囊，避免重叠
+            if self.pill_shown_at.is_some() {
+                self.hide_mode_pill();
+            }
+
+            let theme = self.current_theme();
+            let font_sz = self.prefs.font_size.clamp(13, 24) as f32;
+            let horizontal = self.prefs.horizontal;
+            let caret = if ev.caret.left == 0 && ev.caret.top == 0 && ev.caret.bottom == 0 {
+                detect_fallback_caret().unwrap_or(CaretRect {
+                    left: 360,
+                    top: 280,
+                    right: 362,
+                    bottom: 302,
+                })
+            } else {
+                ev.caret
+            };
+            let (dpi, work) = monitor_dpi_and_work_area(caret.left, caret.bottom);
+            let scale = (dpi / 96.0).clamp(1.0, 4.0);
+            self.cand_scale = scale;
+
+            let Some(fmt_pre) =
+                create_text_format(&self.d2d.dwrite_factory, (font_sz - 1.0).max(12.0), DWRITE_FONT_WEIGHT_NORMAL)
+            else {
+                return;
+            };
+            let Some(fmt_cand) =
+                create_text_format(&self.d2d.dwrite_factory, font_sz, DWRITE_FONT_WEIGHT_NORMAL)
+            else {
+                return;
+            };
+            let Some(fmt_label) =
+                create_text_format(&self.d2d.dwrite_factory, (font_sz - 2.0).max(11.0), DWRITE_FONT_WEIGHT_MEDIUM)
+            else {
+                return;
+            };
+            let Some(fmt_comment) =
+                create_text_format(&self.d2d.dwrite_factory, (font_sz - 3.0).max(11.0), DWRITE_FONT_WEIGHT_NORMAL)
+            else {
+                return;
+            };
+            let Some(fmt_arrow) =
+                create_text_format(&self.d2d.dwrite_factory, font_sz + 1.0, DWRITE_FONT_WEIGHT_MEDIUM)
+            else {
+                return;
+            };
+
+            let has_preedit = !ev.context.preedit.is_empty();
+            let has_cands = !ev.context.candidates.is_empty();
+            let show_pager = has_cands && (ev.context.page_no > 0 || !ev.context.is_last_page);
+
+            let pre_measured = if has_preedit {
+                measure_text(&self.d2d.dwrite_factory, &fmt_pre, &ev.context.preedit)
+            } else {
+                None
+            };
+            let pre_row_h = if let Some((_, h, _)) = &pre_measured {
+                (*h + 12.0).max(28.0)
+            } else {
+                0.0
+            };
+            let pre_w = pre_measured.as_ref().map(|(w, _, _)| *w + 26.0).unwrap_or(0.0);
+
+            struct MeasuredCand {
+                label: String,
+                label_w: f32,
+                label_h: f32,
+                label_layout: windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+                text_w: f32,
+                text_h: f32,
+                text_layout: windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+                comment: Option<(f32, f32, windows::Win32::Graphics::DirectWrite::IDWriteTextLayout)>,
+                pill_w: f32,
+                pill_h: f32,
+            }
+
+            let mut measured_cands: Vec<MeasuredCand> = Vec::with_capacity(ev.context.candidates.len());
+            for (idx, cand) in ev.context.candidates.iter().enumerate() {
+                let lbl = ev
+                    .context
+                    .select_labels
+                    .get(idx)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}", idx + 1));
+                let Some((lw, lh, ll)) = measure_text(&self.d2d.dwrite_factory, &fmt_label, &lbl) else {
+                    continue;
+                };
+                let Some((tw, th, tl)) = measure_text(&self.d2d.dwrite_factory, &fmt_cand, &cand.text) else {
+                    continue;
+                };
+                let comment = if !cand.comment.is_empty() {
+                    measure_text(&self.d2d.dwrite_factory, &fmt_comment, &cand.comment)
+                } else {
+                    None
+                };
+                let cw = comment.as_ref().map(|(w, _, _)| *w + 4.0).unwrap_or(0.0);
+                let pill_w = (8.0 + lw + 4.0 + tw + cw + 8.0).max(38.0);
+                let pill_h = (th.max(lh) + 10.0).max(30.0);
+                measured_cands.push(MeasuredCand {
+                    label: lbl,
+                    label_w: lw,
+                    label_h: lh,
+                    label_layout: ll,
+                    text_w: tw,
+                    text_h: th,
+                    text_layout: tl,
+                    comment,
+                    pill_w,
+                    pill_h,
+                });
+            }
+
+            let pager_w = if show_pager { 52.0 } else { 0.0 };
+            let (cand_area_w, cand_area_h) = if !has_cands {
+                (0.0, 0.0)
+            } else if horizontal {
+                let items_w: f32 = measured_cands.iter().map(|c| c.pill_w).sum::<f32>()
+                    + (measured_cands.len().saturating_sub(1) as f32) * 4.0;
+                let max_h = measured_cands
+                    .iter()
+                    .map(|c| c.pill_h)
+                    .fold(30.0f32, f32::max);
+                (16.0 + items_w + pager_w, max_h + 12.0)
+            } else {
+                let max_w = measured_cands
+                    .iter()
+                    .map(|c| c.pill_w)
+                    .fold(140.0f32, f32::max);
+                let total_h: f32 = measured_cands.iter().map(|c| c.pill_h).sum::<f32>()
+                    + (measured_cands.len().saturating_sub(1) as f32) * 4.0;
+                let footer_h = if show_pager { 28.0 } else { 0.0 };
+                (max_w + 16.0, total_h + 12.0 + footer_h)
+            };
+
+            let card_w = pre_w.max(cand_area_w).clamp(112.0, 760.0);
+            let card_h = (pre_row_h + cand_area_h).max(36.0);
+            let dip_w = card_w + SHADOW_PAD * 2.0;
+            let dip_h = card_h + SHADOW_PAD * 2.0;
+
+            let card_w_px = (card_w * scale).ceil() as i32;
+            let card_h_px = (card_h * scale).ceil() as i32;
+            let shadow_px = (SHADOW_PAD * scale).round() as i32;
+            let gap_px = (6.0 * scale).round() as i32;
+            let (win_x, win_y) = place_popup_near_caret(
+                caret.left,
+                caret.top,
+                caret.bottom,
+                card_w_px,
+                card_h_px,
+                shadow_px,
+                work,
+                gap_px,
+            );
+
+            // 预计算命中区域
+            self.cand_hits.clear();
+            self.prev_rect = None;
+            self.next_rect = None;
+            let cand_top = SHADOW_PAD + pre_row_h + 6.0;
+            if has_cands {
+                if horizontal {
+                    let mut x = SHADOW_PAD + 8.0;
+                    for (idx, item) in measured_cands.iter().enumerate() {
+                        let r = D2D_RECT_F {
+                            left: x,
+                            top: cand_top,
+                            right: x + item.pill_w,
+                            bottom: cand_top + item.pill_h,
+                        };
+                        self.cand_hits.push(CandHitRegion {
+                            index: idx,
+                            label: item.label.clone(),
+                            rect: r,
+                        });
+                        x += item.pill_w + 4.0;
+                    }
+                    if show_pager {
+                        let pr_right = SHADOW_PAD + card_w - 6.0;
+                        let py = cand_top + (cand_area_h - 12.0 - 26.0).max(0.0) * 0.5;
+                        self.next_rect = Some(D2D_RECT_F {
+                            left: pr_right - 22.0,
+                            top: py,
+                            right: pr_right,
+                            bottom: py + 26.0,
+                        });
+                        self.prev_rect = Some(D2D_RECT_F {
+                            left: pr_right - 46.0,
+                            top: py,
+                            right: pr_right - 24.0,
+                            bottom: py + 26.0,
+                        });
+                    }
+                } else {
+                    let mut y = cand_top;
+                    for (idx, item) in measured_cands.iter().enumerate() {
+                        let r = D2D_RECT_F {
+                            left: SHADOW_PAD + 8.0,
+                            top: y,
+                            right: SHADOW_PAD + card_w - 8.0,
+                            bottom: y + item.pill_h,
+                        };
+                        self.cand_hits.push(CandHitRegion {
+                            index: idx,
+                            label: item.label.clone(),
+                            rect: r,
+                        });
+                        y += item.pill_h + 4.0;
+                    }
+                    if show_pager {
+                        let pr_right = SHADOW_PAD + card_w - 8.0;
+                        let py = y + 2.0;
+                        self.next_rect = Some(D2D_RECT_F {
+                            left: pr_right - 22.0,
+                            top: py,
+                            right: pr_right,
+                            bottom: py + 24.0,
+                        });
+                        self.prev_rect = Some(D2D_RECT_F {
+                            left: pr_right - 46.0,
+                            top: py,
+                            right: pr_right - 24.0,
+                            bottom: py + 24.0,
+                        });
+                    }
+                }
+            }
+
+            let hover = self.cand_hover;
+            let hi_idx = ev.context.highlighted_index;
+            let has_prev = ev.context.page_no > 0;
+            let has_next = !ev.context.is_last_page;
+            let prev_rect = self.prev_rect;
+            let next_rect = self.next_rect;
+            let hit_rects: Vec<D2D_RECT_F> = self.cand_hits.iter().map(|h| h.rect).collect();
+            let caret_utf16 = utf8_byte_offset_to_utf16(&ev.context.preedit, ev.context.caret_pos);
+
+            let prev_glyph = measure_text(&self.d2d.dwrite_factory, &fmt_arrow, "‹");
+            let next_glyph = measure_text(&self.d2d.dwrite_factory, &fmt_arrow, "›");
+
+            let card_rect = D2D_RECT_F {
+                left: SHADOW_PAD,
+                top: SHADOW_PAD,
+                right: SHADOW_PAD + card_w,
+                bottom: SHADOW_PAD + card_h,
+            };
+
+            let ok = self.cand_surface.render_layered(
+                &mut self.d2d,
+                self.cand_hwnd,
+                win_x,
+                win_y,
+                dip_w,
+                dip_h,
+                dpi,
+                255,
+                |rt, _dw| {
+                    draw_card_with_shadow(rt, card_rect, theme.corner_radius_px as f32, &theme);
+
+                    // 1. 预编辑栏 + 品牌色竖光标
+                    if let Some((_, pre_h, ref pre_layout)) = pre_measured {
+                        let px = card_rect.left + 12.0;
+                        let py = card_rect.top + (pre_row_h - pre_h) * 0.5;
+                        draw_layout(rt, px, py, pre_layout, theme.text_primary_argb);
+
+                        let mut cx = 0.0f32;
+                        let mut cy = 0.0f32;
+                        let mut htm = DWRITE_HIT_TEST_METRICS::default();
+                        unsafe {
+                            if pre_layout
+                                .HitTestTextPosition(caret_utf16, false, &mut cx, &mut cy, &mut htm)
+                                .is_ok()
+                            {
+                                if let Some(caret_b) = make_brush(rt, theme.accent_argb) {
+                                    let lx = px + cx + 0.5;
+                                    rt.DrawLine(
+                                        Vector2 { X: lx, Y: py + 2.0 },
+                                        Vector2 {
+                                            X: lx,
+                                            Y: py + pre_h - 2.0,
+                                        },
+                                        &caret_b,
+                                        1.5,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+
+                        if has_cands {
+                            if let Some(div_b) = make_brush(rt, theme.divider_argb()) {
+                                let dy = card_rect.top + pre_row_h;
+                                unsafe {
+                                    rt.DrawLine(
+                                        Vector2 {
+                                            X: card_rect.left + 10.0,
+                                            Y: dy,
+                                        },
+                                        Vector2 {
+                                            X: card_rect.right - 10.0,
+                                            Y: dy,
+                                        },
+                                        &div_b,
+                                        1.0,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. 候选词胶囊
+                    for (idx, item) in measured_cands.iter().enumerate() {
+                        let Some(&rect) = hit_rects.get(idx) else {
+                            continue;
+                        };
+                        let is_hi = idx == hi_idx;
+                        let is_hov = hover == CandHit::Candidate(idx) && !is_hi;
+                        if is_hi {
+                            if let Some(b) = make_brush(rt, theme.accent_argb) {
+                                let rr = D2D1_ROUNDED_RECT {
+                                    rect,
+                                    radiusX: theme.item_radius_px as f32,
+                                    radiusY: theme.item_radius_px as f32,
+                                };
+                                unsafe {
+                                    rt.FillRoundedRectangle(&rr, &b);
+                                }
+                            }
+                        } else if is_hov {
+                            if let Some(b) = make_brush(rt, theme.hover_argb) {
+                                let rr = D2D1_ROUNDED_RECT {
+                                    rect,
+                                    radiusX: theme.item_radius_px as f32,
+                                    radiusY: theme.item_radius_px as f32,
+                                };
+                                unsafe {
+                                    rt.FillRoundedRectangle(&rr, &b);
+                                }
+                            }
+                        }
+
+                        let lbl_color = if is_hi {
+                            theme.hi_index_label_argb()
+                        } else {
+                            theme.index_label_argb()
+                        };
+                        let txt_color = if is_hi {
+                            theme.accent_text_argb
+                        } else {
+                            theme.text_primary_argb
+                        };
+                        let cmt_color = if is_hi {
+                            theme.hi_index_label_argb()
+                        } else {
+                            theme.comment_argb()
+                        };
+
+                        let mut tx = rect.left + 8.0;
+                        let item_h = rect.bottom - rect.top;
+                        draw_layout(
+                            rt,
+                            tx,
+                            rect.top + (item_h - item.label_h) * 0.5,
+                            &item.label_layout,
+                            lbl_color,
+                        );
+                        tx += item.label_w + 4.0;
+                        draw_layout(
+                            rt,
+                            tx,
+                            rect.top + (item_h - item.text_h) * 0.5,
+                            &item.text_layout,
+                            txt_color,
+                        );
+                        if let Some((_, ch, ref cl)) = item.comment {
+                            tx += item.text_w + 4.0;
+                            draw_layout(
+                                rt,
+                                tx,
+                                rect.top + (item_h - ch) * 0.5,
+                                cl,
+                                cmt_color,
+                            );
+                        }
+                    }
+
+                    // 3. 翻页箭头 ‹ ›
+                    if let (Some(pr), Some(nr)) = (prev_rect, next_rect) {
+                        if horizontal {
+                            if let Some(div_b) = make_brush(rt, theme.divider_argb()) {
+                                let vx = pr.left - 4.0;
+                                unsafe {
+                                    rt.DrawLine(
+                                        Vector2 { X: vx, Y: pr.top + 4.0 },
+                                        Vector2 {
+                                            X: vx,
+                                            Y: pr.bottom - 4.0,
+                                        },
+                                        &div_b,
+                                        1.0,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        if hover == CandHit::PrevPage && has_prev {
+                            if let Some(b) = make_brush(rt, theme.hover_argb) {
+                                let rr = D2D1_ROUNDED_RECT {
+                                    rect: pr,
+                                    radiusX: 6.0,
+                                    radiusY: 6.0,
+                                };
+                                unsafe {
+                                    rt.FillRoundedRectangle(&rr, &b);
+                                }
+                            }
+                        }
+                        if hover == CandHit::NextPage && has_next {
+                            if let Some(b) = make_brush(rt, theme.hover_argb) {
+                                let rr = D2D1_ROUNDED_RECT {
+                                    rect: nr,
+                                    radiusX: 6.0,
+                                    radiusY: 6.0,
+                                };
+                                unsafe {
+                                    rt.FillRoundedRectangle(&rr, &b);
+                                }
+                            }
+                        }
+                        if let Some((gw, gh, ref gl)) = prev_glyph {
+                            let c = if has_prev {
+                                theme.text_secondary_argb
+                            } else {
+                                theme.disabled_argb()
+                            };
+                            draw_layout(
+                                rt,
+                                pr.left + (pr.right - pr.left - gw) * 0.5,
+                                pr.top + (pr.bottom - pr.top - gh) * 0.5 - 1.0,
+                                gl,
+                                c,
+                            );
+                        }
+                        if let Some((gw, gh, ref gl)) = next_glyph {
+                            let c = if has_next {
+                                theme.text_secondary_argb
+                            } else {
+                                theme.disabled_argb()
+                            };
+                            draw_layout(
+                                rt,
+                                nr.left + (nr.right - nr.left - gw) * 0.5,
+                                nr.top + (nr.bottom - nr.top - gh) * 0.5 - 1.0,
+                                gl,
+                                c,
+                            );
+                        }
+                    }
+                },
+            );
+
+            if ok {
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.cand_hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    let _ = ShowWindow(self.cand_hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+
+        fn show_mode_pill(&mut self, badge: &str, caret_hint: CaretRect) {
+            if !self.prefs.show_mode_pill {
+                return;
+            }
+            let caret = if caret_hint.left == 0 && caret_hint.top == 0 && caret_hint.bottom == 0 {
+                detect_fallback_caret().unwrap_or(CaretRect {
+                    left: 360,
+                    top: 280,
+                    right: 362,
+                    bottom: 302,
+                })
+            } else {
+                caret_hint
+            };
+            let (dpi, work) = monitor_dpi_and_work_area(caret.left, caret.bottom);
+            let scale = (dpi / 96.0).clamp(1.0, 4.0);
+            let card_w = 38.0f32;
+            let card_h = 32.0f32;
+            let (wx, wy) = place_popup_near_caret(
+                caret.left + (8.0 * scale).round() as i32,
+                caret.top,
+                caret.bottom,
+                (card_w * scale).ceil() as i32,
+                (card_h * scale).ceil() as i32,
+                (PILL_SHADOW_PAD * scale).round() as i32,
+                work,
+                (4.0 * scale).round() as i32,
+            );
+            self.pill_text = badge.to_string();
+            self.pill_is_accent = badge != "英";
+            self.pill_shown_at = Some(Instant::now());
+            self.pill_pos = (wx, wy);
+            self.pill_dpi = dpi;
+            self.render_mode_pill(255);
+            unsafe {
+                let _ = SetWindowPos(
+                    self.pill_hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(self.pill_hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetTimer(Some(self.pill_hwnd), TIMER_PILL_FADE, 30, None);
+            }
+        }
+
+        fn render_mode_pill(&mut self, alpha: u8) {
+            let theme = self.current_theme();
+            let card_w = 38.0f32;
+            let card_h = 32.0f32;
+            let dip_w = card_w + PILL_SHADOW_PAD * 2.0;
+            let dip_h = card_h + PILL_SHADOW_PAD * 2.0;
+            let Some(fmt) = create_text_format(
+                &self.d2d.dwrite_factory,
+                16.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+            ) else {
+                return;
+            };
+            let measured = measure_text(&self.d2d.dwrite_factory, &fmt, &self.pill_text);
+            let text_color = if self.pill_is_accent {
+                theme.accent_argb
+            } else {
+                theme.text_secondary_argb
+            };
+            let card_rect = D2D_RECT_F {
+                left: PILL_SHADOW_PAD,
+                top: PILL_SHADOW_PAD,
+                right: PILL_SHADOW_PAD + card_w,
+                bottom: PILL_SHADOW_PAD + card_h,
+            };
+            let (wx, wy) = self.pill_pos;
+            let dpi = self.pill_dpi;
+            self.pill_surface.render_layered(
+                &mut self.d2d,
+                self.pill_hwnd,
+                wx,
+                wy,
+                dip_w,
+                dip_h,
+                dpi,
+                alpha,
+                |rt, _dw| {
+                    draw_card_with_shadow(rt, card_rect, 10.0, &theme);
+                    if let Some((tw, th, ref tl)) = measured {
+                        draw_layout(
+                            rt,
+                            card_rect.left + (card_w - tw) * 0.5,
+                            card_rect.top + (card_h - th) * 0.5,
+                            tl,
+                            text_color,
+                        );
+                    }
+                },
+            );
+        }
+
+        fn hide_mode_pill(&mut self) {
+            self.pill_shown_at = None;
+            unsafe {
+                let _ = KillTimer(Some(self.pill_hwnd), TIMER_PILL_FADE);
+                let _ = ShowWindow(self.pill_hwnd, SW_HIDE);
+            }
+        }
+
+        fn tick_mode_pill(&mut self) {
+            let Some(shown_at) = self.pill_shown_at else {
+                self.hide_mode_pill();
+                return;
+            };
+            let elapsed = shown_at.elapsed().as_millis();
+            if elapsed < PILL_HOLD_MS {
+                return;
+            }
+            let fade_elapsed = elapsed - PILL_HOLD_MS;
+            if fade_elapsed >= PILL_FADE_MS {
+                self.hide_mode_pill();
+            } else {
+                let ratio = 1.0 - (fade_elapsed as f32 / PILL_FADE_MS as f32);
+                let alpha = (ratio * 255.0).clamp(0.0, 255.0) as u8;
+                self.render_mode_pill(alpha);
+            }
+        }
+
+        fn hide_bar_tooltip(&mut self) {
+            self.bar_tooltip_hit = BarHit::None;
+            unsafe {
+                let _ = KillTimer(Some(self.bar_hwnd), TIMER_BAR_TOOLTIP);
+                let _ = ShowWindow(self.tip_hwnd, SW_HIDE);
+            }
+        }
+
+        fn bar_tooltip_text(hit: BarHit) -> Option<&'static str> {
+            match hit {
+                BarHit::Logo => Some("打开 EchoIME 设置中心"),
+                BarHit::Ascii => Some("切换中 / 英输入 (Shift)"),
+                BarHit::Simp => Some("切换简 / 繁体"),
+                BarHit::Voice => Some("语音输入 (Alt+V)"),
+                BarHit::Ai => Some("AI 快捷助手 (Alt+Q)"),
+                BarHit::Settings => Some("更多功能菜单"),
+                BarHit::None => None,
+            }
+        }
+
+        fn show_bar_tooltip(&mut self, hit: BarHit) {
+            let Some(text) = Self::bar_tooltip_text(hit) else {
+                self.hide_bar_tooltip();
+                return;
+            };
+            let rects = Self::bar_button_rects();
+            let Some((_, btn_r)) = rects.iter().find(|(h, _)| *h == hit) else {
+                self.hide_bar_tooltip();
+                return;
+            };
+            let theme = self.current_theme();
+            let Some(fmt) = create_text_format(
+                &self.d2d.dwrite_factory,
+                12.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+            ) else {
+                return;
+            };
+            let Some((tw, th, tl)) = measure_text(&self.d2d.dwrite_factory, &fmt, text) else {
+                return;
+            };
+            let card_w = tw + 18.0;
+            let card_h = (th + 10.0).max(26.0);
+            let pad = 8.0f32;
+            let dip_w = card_w + pad * 2.0;
+            let dip_h = card_h + pad * 2.0;
+
+            let scale = self.bar_scale;
+            let btn_cx = self.bar_x + (((btn_r.left + btn_r.right) * 0.5) * scale).round() as i32;
+            let bar_top_px = self.bar_y + (SHADOW_PAD * scale).round() as i32;
+            let bar_bottom_px = self.bar_y + ((SHADOW_PAD + FLOAT_BAR_H) * scale).round() as i32;
+            let (_, work) = monitor_dpi_and_work_area(btn_cx, bar_top_px);
+            let win_w = (dip_w * scale).ceil() as i32;
+            let _win_h = (dip_h * scale).ceil() as i32;
+            let pad_px = (pad * scale).round() as i32;
+            let gap = (6.0 * scale).round() as i32;
+
+            let mut wx = btn_cx - win_w / 2;
+            wx = wx.clamp(work.left - pad_px + 4, work.right - win_w + pad_px - 4);
+            let above_y = bar_top_px - gap - (card_h * scale).ceil() as i32 - pad_px;
+            let wy = if above_y + pad_px >= work.top + 4 {
+                above_y
+            } else {
+                bar_bottom_px + gap - pad_px
+            };
+
+            let card_rect = D2D_RECT_F {
+                left: pad,
+                top: pad,
+                right: pad + card_w,
+                bottom: pad + card_h,
+            };
+            let ok = self.tip_surface.render_layered(
+                &mut self.d2d,
+                self.tip_hwnd,
+                wx,
+                wy,
+                dip_w,
+                dip_h,
+                self.bar_dpi,
+                255,
+                |rt, _dw| {
+                    draw_card_with_shadow(rt, card_rect, 7.0, &theme);
+                    draw_layout(
+                        rt,
+                        card_rect.left + (card_w - tw) * 0.5,
+                        card_rect.top + (card_h - th) * 0.5,
+                        &tl,
+                        theme.text_primary_argb,
+                    );
+                },
+            );
+            if ok {
+                self.bar_tooltip_hit = hit;
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.tip_hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    let _ = ShowWindow(self.tip_hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+
+        fn render_floating_bar(&mut self) {
+            if !self.prefs.show_floating_bar {
+                self.hide_bar_tooltip();
+                unsafe {
+                    let _ = ShowWindow(self.bar_hwnd, SW_HIDE);
+                }
+                return;
+            }
+            let theme = self.current_theme();
+            let dip_w = FLOAT_BAR_W + SHADOW_PAD * 2.0;
+            let dip_h = FLOAT_BAR_H + SHADOW_PAD * 2.0;
+            let Some(fmt_btn) = create_text_format(
+                &self.d2d.dwrite_factory,
+                14.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            ) else {
+                return;
+            };
+            let ascii_lbl = if self.last_status.is_ascii_mode {
+                "英"
+            } else {
+                "中"
+            };
+            let simp_lbl = if self.last_status.is_simplified {
+                "简"
+            } else {
+                "繁"
+            };
+            let ascii_m = measure_text(&self.d2d.dwrite_factory, &fmt_btn, ascii_lbl);
+            let simp_m = measure_text(&self.d2d.dwrite_factory, &fmt_btn, simp_lbl);
+            let rects = Self::bar_button_rects();
+            let hover = self.bar_hover;
+            let is_ascii = self.last_status.is_ascii_mode;
+            let voice_rec = self.prefs.voice_recording;
+            let card_rect = D2D_RECT_F {
+                left: SHADOW_PAD,
+                top: SHADOW_PAD,
+                right: SHADOW_PAD + FLOAT_BAR_W,
+                bottom: SHADOW_PAD + FLOAT_BAR_H,
+            };
+
+            let ok = self.bar_surface.render_layered(
+                &mut self.d2d,
+                self.bar_hwnd,
+                self.bar_x,
+                self.bar_y,
+                dip_w,
+                dip_h,
+                self.bar_dpi,
+                255,
+                |rt, _dw| {
+                    draw_card_with_shadow(rt, card_rect, FLOAT_BAR_H * 0.5, &theme);
+
+                    // 悬停背景
+                    for (hit, r) in rects {
+                        if hit == BarHit::Logo {
+                            continue;
+                        }
+                        let fill_color = if hit == BarHit::Voice && voice_rec {
+                            Some(theme.recording_argb())
+                        } else if hover == hit {
+                            Some(theme.hover_argb)
+                        } else {
+                            None
+                        };
+                        if let Some(c) = fill_color {
+                            if let Some(b) = make_brush(rt, c) {
+                                let rr = D2D1_ROUNDED_RECT {
+                                    rect: r,
+                                    radiusX: 8.0,
+                                    radiusY: 8.0,
+                                };
+                                unsafe {
+                                    rt.FillRoundedRectangle(&rr, &b);
+                                }
+                            }
+                        }
+                    }
+
+                    // 1. 钴蓝 Echo 徽章（圆底 + 白色声波条）
+                    let logo_r = rects[0].1;
+                    let lcx = (logo_r.left + logo_r.right) * 0.5;
+                    let lcy = (logo_r.top + logo_r.bottom) * 0.5;
+                    if let Some(b) = make_brush(rt, theme.accent_argb) {
+                        let ell = D2D1_ELLIPSE {
+                            point: Vector2 { X: lcx, Y: lcy },
+                            radiusX: 11.5,
+                            radiusY: 11.5,
+                        };
+                        unsafe {
+                            rt.FillEllipse(&ell, &b);
+                        }
+                    }
+                    if let Some(w_b) = make_brush(rt, 0xFFFFFFFF) {
+                        unsafe {
+                            // 中心竖条 + 左右对称短声波
+                            rt.DrawLine(
+                                Vector2 { X: lcx, Y: lcy - 5.0 },
+                                Vector2 { X: lcx, Y: lcy + 5.0 },
+                                &w_b,
+                                2.0,
+                                None,
+                            );
+                            rt.DrawLine(
+                                Vector2 { X: lcx - 4.0, Y: lcy - 3.0 },
+                                Vector2 { X: lcx - 4.0, Y: lcy + 3.0 },
+                                &w_b,
+                                1.8,
+                                None,
+                            );
+                            rt.DrawLine(
+                                Vector2 { X: lcx + 4.0, Y: lcy - 3.0 },
+                                Vector2 { X: lcx + 4.0, Y: lcy + 3.0 },
+                                &w_b,
+                                1.8,
+                                None,
+                            );
+                        }
+                    }
+
+                    // 2. 中 / 英
+                    if let Some((tw, th, ref tl)) = ascii_m {
+                        let r = rects[1].1;
+                        let color = if is_ascii {
+                            theme.text_secondary_argb
+                        } else {
+                            theme.accent_argb
+                        };
+                        draw_layout(
+                            rt,
+                            r.left + (r.right - r.left - tw) * 0.5,
+                            r.top + (r.bottom - r.top - th) * 0.5,
+                            tl,
+                            color,
+                        );
+                    }
+
+                    // 3. 简 / 繁
+                    if let Some((tw, th, ref tl)) = simp_m {
+                        let r = rects[2].1;
+                        draw_layout(
+                            rt,
+                            r.left + (r.right - r.left - tw) * 0.5,
+                            r.top + (r.bottom - r.top - th) * 0.5,
+                            tl,
+                            theme.text_primary_argb,
+                        );
+                    }
+
+                    // 4. 麦克风矢量图标
+                    let vr = rects[3].1;
+                    let vcx = (vr.left + vr.right) * 0.5;
+                    let vcy = (vr.top + vr.bottom) * 0.5;
+                    let mic_color = if voice_rec {
+                        0xFFFFFFFF
+                    } else {
+                        theme.text_primary_argb
+                    };
+                    if let Some(mb) = make_brush(rt, mic_color) {
+                        let capsule = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: vcx - 3.2,
+                                top: vcy - 7.0,
+                                right: vcx + 3.2,
+                                bottom: vcy + 1.5,
+                            },
+                            radiusX: 3.2,
+                            radiusY: 3.2,
+                        };
+                        unsafe {
+                            rt.DrawRoundedRectangle(&capsule, &mb, 1.5, None);
+                            rt.DrawLine(
+                                Vector2 { X: vcx - 5.5, Y: vcy + 1.5 },
+                                Vector2 { X: vcx - 5.5, Y: vcy + 3.5 },
+                                &mb,
+                                1.4,
+                                None,
+                            );
+                            rt.DrawLine(
+                                Vector2 { X: vcx + 5.5, Y: vcy + 1.5 },
+                                Vector2 { X: vcx + 5.5, Y: vcy + 3.5 },
+                                &mb,
+                                1.4,
+                                None,
+                            );
+                            rt.DrawLine(
+                                Vector2 { X: vcx - 5.5, Y: vcy + 3.5 },
+                                Vector2 { X: vcx + 5.5, Y: vcy + 3.5 },
+                                &mb,
+                                1.4,
+                                None,
+                            );
+                            rt.DrawLine(
+                                Vector2 { X: vcx, Y: vcy + 3.5 },
+                                Vector2 { X: vcx, Y: vcy + 7.0 },
+                                &mb,
+                                1.5,
+                                None,
+                            );
+                            rt.DrawLine(
+                                Vector2 { X: vcx - 3.0, Y: vcy + 7.0 },
+                                Vector2 { X: vcx + 3.0, Y: vcy + 7.0 },
+                                &mb,
+                                1.5,
+                                None,
+                            );
+                        }
+                    }
+
+                    // 5. AI 四角星矢量图标
+                    let ar = rects[4].1;
+                    let acx = (ar.left + ar.right) * 0.5;
+                    let acy = (ar.top + ar.bottom) * 0.5;
+                    if let Some(ab) = make_brush(rt, theme.accent_argb) {
+                        unsafe {
+                            rt.DrawLine(
+                                Vector2 { X: acx, Y: acy - 6.5 },
+                                Vector2 { X: acx, Y: acy + 6.5 },
+                                &ab,
+                                1.6,
+                                None,
+                            );
+                            rt.DrawLine(
+                                Vector2 { X: acx - 6.5, Y: acy },
+                                Vector2 { X: acx + 6.5, Y: acy },
+                                &ab,
+                                1.6,
+                                None,
+                            );
+                            rt.DrawLine(
+                                Vector2 { X: acx - 3.2, Y: acy - 3.2 },
+                                Vector2 { X: acx + 3.2, Y: acy + 3.2 },
+                                &ab,
+                                1.3,
+                                None,
+                            );
+                            rt.DrawLine(
+                                Vector2 { X: acx + 3.2, Y: acy - 3.2 },
+                                Vector2 { X: acx - 3.2, Y: acy + 3.2 },
+                                &ab,
+                                1.3,
+                                None,
+                            );
+                        }
+                    }
+
+                    // 6. 设置三点图标
+                    let sr = rects[5].1;
+                    let scx = (sr.left + sr.right) * 0.5;
+                    let scy = (sr.top + sr.bottom) * 0.5;
+                    if let Some(sb) = make_brush(rt, theme.text_secondary_argb) {
+                        for dx in [-4.5f32, 0.0, 4.5] {
+                            let dot = D2D1_ELLIPSE {
+                                point: Vector2 {
+                                    X: scx + dx,
+                                    Y: scy,
+                                },
+                                radiusX: 1.4,
+                                radiusY: 1.4,
+                            };
+                            unsafe {
+                                rt.FillEllipse(&dot, &sb);
+                            }
+                        }
+                    }
+                },
+            );
+
+            if ok {
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.bar_hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    let _ = ShowWindow(self.bar_hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+    }
+
+    fn hit_test_cand(st: &UiThreadState, px: i32, py: i32) -> CandHit {
+        let dx = px as f32 / st.cand_scale;
+        let dy = py as f32 / st.cand_scale;
+        for h in &st.cand_hits {
+            if point_in_rect(dx, dy, h.rect) {
+                return CandHit::Candidate(h.index);
+            }
+        }
+        if let Some(r) = st.prev_rect {
+            if point_in_rect(dx, dy, r) {
+                return CandHit::PrevPage;
+            }
+        }
+        if let Some(r) = st.next_rect {
+            if point_in_rect(dx, dy, r) {
+                return CandHit::NextPage;
+            }
+        }
+        CandHit::None
+    }
+
+    fn hit_test_bar(st: &UiThreadState, px: i32, py: i32) -> BarHit {
+        let dx = px as f32 / st.bar_scale;
+        let dy = py as f32 / st.bar_scale;
+        for (hit, r) in UiThreadState::bar_button_rects() {
+            if point_in_rect(dx, dy, r) {
+                return hit;
+            }
+        }
+        BarHit::None
+    }
+
+    unsafe extern "system" fn cand_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_SETTINGCHANGE => {
+                UI_STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        let dark = is_system_dark_mode();
+                        if dark != st.system_dark {
+                            st.system_dark = dark;
+                            st.render_candidate();
+                            st.render_floating_bar();
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_ECHO_RENDER => {
+                let ev = latest_event().lock().ok().and_then(|mut g| g.take());
+                if let Some(ev) = ev {
+                    UI_STATE.with(|cell| {
+                        if let Some(ref mut st) = *cell.borrow_mut() {
+                            let status_changed = st.last_status.is_ascii_mode
+                                != ev.status.is_ascii_mode
+                                || st.last_status.is_simplified != ev.status.is_simplified;
+                            st.last_status = ev.status.clone();
+                            let badge = ev.mode_badge.clone();
+                            let caret = ev.caret;
+                            let visible = ev.visible;
+                            st.last_event = Some(ev);
+                            st.render_candidate();
+                            if status_changed {
+                                st.render_floating_bar();
+                            }
+                            if let Some(b) = badge {
+                                if !visible {
+                                    st.show_mode_pill(&b, caret);
+                                }
+                            }
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_ECHO_PREFS => {
+                let prefs = latest_prefs().lock().ok().and_then(|mut g| g.take());
+                if let Some(prefs) = prefs {
+                    UI_STATE.with(|cell| {
+                        if let Some(ref mut st) = *cell.borrow_mut() {
+                            st.prefs = prefs;
+                            st.ensure_bar_initial_pos();
+                            st.render_candidate();
+                            st.render_floating_bar();
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_ECHO_VOICE => {
+                let rec = latest_voice().lock().ok().and_then(|mut g| g.take());
+                if let Some(rec) = rec {
+                    UI_STATE.with(|cell| {
+                        if let Some(ref mut st) = *cell.borrow_mut() {
+                            st.prefs.voice_recording = rec;
+                            st.render_floating_bar();
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_ECHO_QUIT => {
+                let hwnds = UI_STATE.with(|cell| {
+                    cell.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut b| b.take())
+                        .map(|st| (st.tip_hwnd, st.pill_hwnd, st.bar_hwnd, st.cand_hwnd))
+                });
+                if let Some((tip, pill, bar, cand)) = hwnds {
+                    let _ = DestroyWindow(tip);
+                    let _ = DestroyWindow(pill);
+                    let _ = DestroyWindow(bar);
+                    let _ = DestroyWindow(cand);
+                }
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                UI_STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        if !st.cand_tracking {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            st.cand_tracking = true;
+                        }
+                        let hit = hit_test_cand(st, px, py);
+                        if hit != st.cand_hover {
+                            st.cand_hover = hit;
+                            st.render_candidate();
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                UI_STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        st.cand_tracking = false;
+                        if st.cand_hover != CandHit::None {
+                            st.cand_hover = CandHit::None;
+                            st.render_candidate();
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                let hand = UI_STATE.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|st| st.cand_hover != CandHit::None)
+                        .unwrap_or(false)
+                });
+                if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+                    SetCursor(Some(cur));
+                }
+                LRESULT(1)
+            }
+            WM_LBUTTONUP => {
+                let px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                UI_STATE.with(|cell| {
+                    if let Some(ref st) = *cell.borrow() {
+                        let Some(ref ev) = st.last_event else {
+                            return;
+                        };
+                        match hit_test_cand(st, px, py) {
+                            CandHit::Candidate(idx) => {
+                                let label = st
+                                    .cand_hits
+                                    .iter()
+                                    .find(|h| h.index == idx)
+                                    .map(|h| h.label.clone())
+                                    .unwrap_or_else(|| format!("{}", idx + 1));
+                                send_cmd(ImeUiCommand::SelectCandidate {
+                                    session_id: ev.session_id,
+                                    index: idx,
+                                    label,
+                                });
+                            }
+                            CandHit::PrevPage if ev.context.page_no > 0 => {
+                                send_cmd(ImeUiCommand::ChangePage {
+                                    session_id: ev.session_id,
+                                    backward: true,
+                                });
+                            }
+                            CandHit::NextPage if !ev.context.is_last_page => {
+                                send_cmd(ImeUiCommand::ChangePage {
+                                    session_id: ev.session_id,
+                                    backward: false,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                UI_STATE.with(|cell| {
+                    if let Some(ref st) = *cell.borrow() {
+                        if let Some(ref ev) = st.last_event {
+                            if delta > 0 && ev.context.page_no > 0 {
+                                send_cmd(ImeUiCommand::ChangePage {
+                                    session_id: ev.session_id,
+                                    backward: true,
+                                });
+                            } else if delta < 0 && !ev.context.is_last_page {
+                                send_cmd(ImeUiCommand::ChangePage {
+                                    session_id: ev.session_id,
+                                    backward: false,
+                                });
+                            }
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_DESTROY => LRESULT(0),
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    unsafe extern "system" fn pill_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_TIMER if wparam.0 == TIMER_PILL_FADE => {
+                UI_STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        st.tick_mode_pill();
+                    }
+                });
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    unsafe extern "system" fn tip_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_MOUSEACTIVATE {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe extern "system" fn bar_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bar_wnd_proc_inner(hwnd, msg, wparam, lparam)
+        }))
+        .unwrap_or(LRESULT(0))
+    }
+
+    unsafe fn bar_wnd_proc_inner(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_TIMER if wparam.0 == TIMER_BAR_TOOLTIP => {
+                let _ = KillTimer(Some(hwnd), TIMER_BAR_TOOLTIP);
+                UI_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ref mut st) = *b {
+                            if !st.bar_dragging && st.bar_hover != BarHit::None {
+                                let hit = st.bar_hover;
+                                st.show_bar_tooltip(hit);
+                            }
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                UI_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ref mut st) = *b {
+                            if st.bar_dragging {
+                                st.hide_bar_tooltip();
+                                let mut cur = POINT::default();
+                                if GetCursorPos(&mut cur).is_ok() {
+                                    let dx = cur.x - st.bar_drag_start_cursor.x;
+                                    let dy = cur.y - st.bar_drag_start_cursor.y;
+                                    if dx.abs() > 4 || dy.abs() > 4 {
+                                        st.bar_drag_moved = true;
+                                    }
+                                    if st.bar_drag_moved {
+                                        let (dpi, work) = monitor_dpi_and_work_area(cur.x, cur.y);
+                                        let scale = (dpi / 96.0).clamp(1.0, 4.0);
+                                        let win_w = ((FLOAT_BAR_W + SHADOW_PAD * 2.0) * scale)
+                                            .ceil() as i32;
+                                        let win_h = ((FLOAT_BAR_H + SHADOW_PAD * 2.0) * scale)
+                                            .ceil() as i32;
+                                        let pad_px = (SHADOW_PAD * scale).round() as i32;
+                                        st.bar_dpi = dpi;
+                                        st.bar_scale = scale;
+                                        st.bar_x = (st.bar_drag_start_win.0 + dx).clamp(
+                                            work.left - pad_px + 4,
+                                            work.right - win_w + pad_px - 4,
+                                        );
+                                        st.bar_y = (st.bar_drag_start_win.1 + dy).clamp(
+                                            work.top - pad_px + 4,
+                                            work.bottom - win_h + pad_px - 4,
+                                        );
+                                        st.render_floating_bar();
+                                    }
+                                }
+                                return;
+                            }
+                            if !st.bar_tracking {
+                                let mut tme = TRACKMOUSEEVENT {
+                                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                    dwFlags: TME_LEAVE,
+                                    hwndTrack: hwnd,
+                                    dwHoverTime: 0,
+                                };
+                                let _ = TrackMouseEvent(&mut tme);
+                                st.bar_tracking = true;
+                            }
+                            let hit = hit_test_bar(st, px, py);
+                            if hit != st.bar_hover {
+                                st.bar_hover = hit;
+                                st.render_floating_bar();
+                                st.hide_bar_tooltip();
+                                if hit != BarHit::None {
+                                    let _ = SetTimer(
+                                        Some(hwnd),
+                                        TIMER_BAR_TOOLTIP,
+                                        BAR_TOOLTIP_DELAY_MS,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                UI_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ref mut st) = *b {
+                            st.bar_tracking = false;
+                            st.hide_bar_tooltip();
+                            if st.bar_hover != BarHit::None {
+                                st.bar_hover = BarHit::None;
+                                st.render_floating_bar();
+                            }
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                let hand = UI_STATE.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|st| st.bar_hover != BarHit::None))
+                        .unwrap_or(false)
+                });
+                if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+                    SetCursor(Some(cur));
+                }
+                LRESULT(1)
+            }
+            WM_LBUTTONDOWN => {
+                let px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let should_capture = UI_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ref mut st) = *b {
+                            st.hide_bar_tooltip();
+                            let mut cur = POINT::default();
+                            let _ = GetCursorPos(&mut cur);
+                            st.bar_dragging = true;
+                            st.bar_drag_moved = false;
+                            st.bar_drag_start_cursor = cur;
+                            st.bar_drag_start_win = (st.bar_x, st.bar_y);
+                            st.bar_down_hit = hit_test_bar(st, px, py);
+                            return true;
+                        }
+                    }
+                    false
+                });
+                // 必须在释放 RefCell 借用后再调用 SetCapture，避免同步重入 WM_CAPTURECHANGED
+                if should_capture {
+                    SetCapture(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let action = UI_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ref mut st) = *b {
+                            if st.bar_dragging {
+                                st.bar_dragging = false;
+                                let moved = st.bar_drag_moved;
+                                st.bar_drag_moved = false;
+                                let pos = (st.bar_x, st.bar_y);
+                                let hit = st.bar_down_hit;
+                                let menu_pt = (
+                                    st.bar_x + ((FLOAT_BAR_W + SHADOW_PAD - 14.0) * st.bar_scale).round() as i32,
+                                    st.bar_y + (SHADOW_PAD * st.bar_scale).round() as i32,
+                                );
+                                return Some((moved, pos, hit, menu_pt));
+                            }
+                        }
+                    }
+                    None
+                });
+                // 先释放 RefCell 再调 ReleaseCapture，彻底避免 WM_CAPTURECHANGED 重入导致 RefCell panic
+                if let Some((moved, pos, hit, menu_pt)) = action {
+                    let _ = ReleaseCapture();
+                    if moved {
+                        send_cmd(ImeUiCommand::SaveFloatingBarPos { x: pos.0, y: pos.1 });
+                    } else {
+                        match hit {
+                            BarHit::Logo => send_cmd(ImeUiCommand::OpenSettings),
+                            BarHit::Settings => {
+                                send_cmd(ImeUiCommand::ShowFloatingBarMenu {
+                                    x: menu_pt.0,
+                                    y: menu_pt.1,
+                                });
+                            }
+                            BarHit::Ascii => send_cmd(ImeUiCommand::ToggleAsciiMode),
+                            BarHit::Simp => send_cmd(ImeUiCommand::ToggleSimplification),
+                            BarHit::Voice => send_cmd(ImeUiCommand::ToggleVoiceInput),
+                            BarHit::Ai => send_cmd(ImeUiCommand::OpenAiAssistant),
+                            BarHit::None => {}
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                let save_pos = UI_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ref mut st) = *b {
+                            if st.bar_dragging {
+                                let moved = st.bar_drag_moved;
+                                let pos = (st.bar_x, st.bar_y);
+                                st.bar_dragging = false;
+                                st.bar_drag_moved = false;
+                                if moved {
+                                    return Some(pos);
+                                }
+                            }
+                        }
+                    }
+                    None
+                });
+                if let Some((x, y)) = save_pos {
+                    send_cmd(ImeUiCommand::SaveFloatingBarPos { x, y });
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                UI_STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ref mut st) = *b {
+                            st.hide_bar_tooltip();
+                        }
+                    }
+                });
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                send_cmd(ImeUiCommand::ShowFloatingBarMenu { x: pt.x, y: pt.y });
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub fn start_ime_ui_thread(initial_prefs: ImeUiPreferences, cmd_tx: Sender<ImeUiCommand>) {
+        if let Ok(mut g) = cmd_sender().lock() {
+            *g = Some(cmd_tx);
+        }
+        let _ = latest_event();
+        let _ = latest_prefs();
+        let _ = latest_voice();
+
+        thread::spawn(move || unsafe {
+            let Ok(d2d) = D2dContext::new() else {
+                return;
+            };
+            let Ok(hinst) = GetModuleHandleW(None) else {
+                return;
+            };
+
+            let cand_cls = w!("EchoImeCandidateWindow");
+            let pill_cls = w!("EchoImeModePillWindow");
+            let bar_cls = w!("EchoImeFloatingBarWindow");
+            let tip_cls = w!("EchoImeBarTooltipWindow");
+
+            let register = |cls, proc_fn| {
+                let wc = WNDCLASSW {
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(proc_fn),
+                    hInstance: hinst.into(),
+                    lpszClassName: cls,
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+            };
+            register(cand_cls, cand_wnd_proc);
+            register(pill_cls, pill_wnd_proc);
+            register(bar_cls, bar_wnd_proc);
+            register(tip_cls, tip_wnd_proc);
+
+            let Ok(cand_hwnd) = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                cand_cls,
+                w!("EchoIME Candidates"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            ) else {
+                return;
+            };
+
+            let Ok(pill_hwnd) = CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TOPMOST
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TRANSPARENT,
+                pill_cls,
+                w!("EchoIME Mode"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            ) else {
+                let _ = DestroyWindow(cand_hwnd);
+                return;
+            };
+
+            let Ok(bar_hwnd) = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                bar_cls,
+                w!("EchoIME Bar"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            ) else {
+                let _ = DestroyWindow(pill_hwnd);
+                let _ = DestroyWindow(cand_hwnd);
+                return;
+            };
+
+            let Ok(tip_hwnd) = CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TOPMOST
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TRANSPARENT,
+                tip_cls,
+                w!("EchoIME Tip"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            ) else {
+                let _ = DestroyWindow(bar_hwnd);
+                let _ = DestroyWindow(pill_hwnd);
+                let _ = DestroyWindow(cand_hwnd);
+                return;
+            };
+
+            let mut st = UiThreadState {
+                d2d,
+                cand_hwnd,
+                pill_hwnd,
+                bar_hwnd,
+                tip_hwnd,
+                cand_surface: LayeredSurface::new(),
+                pill_surface: LayeredSurface::new(),
+                bar_surface: LayeredSurface::new(),
+                tip_surface: LayeredSurface::new(),
+                prefs: initial_prefs,
+                system_dark: is_system_dark_mode(),
+                last_event: None,
+                last_status: ImeStatus {
+                    is_simplified: true,
+                    ..Default::default()
+                },
+                cand_scale: 1.0,
+                cand_hits: Vec::new(),
+                prev_rect: None,
+                next_rect: None,
+                cand_hover: CandHit::None,
+                cand_tracking: false,
+                pill_text: String::new(),
+                pill_is_accent: true,
+                pill_shown_at: None,
+                pill_pos: (0, 0),
+                pill_dpi: 96.0,
+                bar_x: 0,
+                bar_y: 0,
+                bar_dpi: 96.0,
+                bar_scale: 1.0,
+                bar_hover: BarHit::None,
+                bar_tracking: false,
+                bar_dragging: false,
+                bar_drag_moved: false,
+                bar_drag_start_cursor: POINT::default(),
+                bar_drag_start_win: (0, 0),
+                bar_down_hit: BarHit::None,
+                bar_tooltip_hit: BarHit::None,
+            };
+            st.ensure_bar_initial_pos();
+            st.render_floating_bar();
+
+            CAND_HWND_RAW.store(cand_hwnd.0 as isize, Ordering::SeqCst);
+            UI_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(st);
+            });
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            CAND_HWND_RAW.store(0, Ordering::SeqCst);
+        });
+    }
+
+    pub fn push_render_event(ev: UiRenderEvent) {
+        if let Ok(mut g) = latest_event().lock() {
+            *g = Some(ev);
+        }
+        let raw = CAND_HWND_RAW.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_ECHO_RENDER, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn update_preferences(prefs: ImeUiPreferences) {
+        if let Ok(mut g) = latest_prefs().lock() {
+            *g = Some(prefs);
+        }
+        let raw = CAND_HWND_RAW.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_ECHO_PREFS, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn set_voice_recording(recording: bool) {
+        if let Ok(mut g) = latest_voice().lock() {
+            *g = Some(recording);
+        }
+        let raw = CAND_HWND_RAW.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_ECHO_VOICE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn shutdown_ime_ui() {
+        let raw = CAND_HWND_RAW.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_ECHO_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win_impl::{
+    push_render_event, set_voice_recording, shutdown_ime_ui, start_ime_ui_thread,
+    update_preferences,
+};
+
+#[cfg(not(windows))]
+pub fn start_ime_ui_thread(_initial_prefs: ImeUiPreferences, _cmd_tx: Sender<ImeUiCommand>) {}
+
+#[cfg(not(windows))]
+pub fn push_render_event(_ev: UiRenderEvent) {}
+
+#[cfg(not(windows))]
+pub fn update_preferences(_prefs: ImeUiPreferences) {}
+
+#[cfg(not(windows))]
+pub fn set_voice_recording(_recording: bool) {}
+
+#[cfg(not(windows))]
+pub fn shutdown_ime_ui() {}

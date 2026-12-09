@@ -1,0 +1,1590 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
+ *
+ * 桌面设置中心与独立配置向导的 JSON IPC 指令桥（无本地 HTTP 端口）。
+ */
+use crate::ai_client::{
+    build_effective_ai_system_prompt, find_ai_action, mask_api_key, merged_model_providers,
+    pull_ai_profile_from_cloud, push_ai_profile_to_cloud, stream_chat_completion,
+    test_asr_endpoint, test_llm_endpoint, test_provider_endpoint, ModelProviderConfig, StyleBucket,
+};
+use crate::config::{data_dir, is_valid_device_id, models_dir};
+use crate::failover::EndpointFailover;
+use crate::models::{
+    apply_grammar_and_deploy, asr_models, delete_model, detect_active_grammar_language,
+    download_model, find_model_by_id, grammar_models, is_model_installed,
+};
+use crate::platform;
+use crate::state::{AppState, ModelDownloadProgress};
+use crate::sync_clipboard::{now_ms, CachedAttachment, PullOutcome, SyncClipboardClient};
+use crate::transfer::TransferEngine;
+use crate::updater::{
+    check_for_update, current_app_version, download_and_verify_installer, launch_windows_installer,
+};
+use crate::weasel_config::{
+    default_rime_user_dir, detect_rime_status, load_weasel_config, save_weasel_config,
+    trigger_weasel_deploy, WeaselAppearanceConfig,
+};
+use crate::webdav::WebDavClient;
+use crate::webview_window::{self, WindowKind};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+
+static LAST_SETTINGS_SNAPSHOT: OnceLock<Mutex<String>> = OnceLock::new();
+static LAST_WIZARD_SNAPSHOT: OnceLock<Mutex<String>> = OnceLock::new();
+static DEPLOY_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub fn reset_snapshot_cache(kind: WindowKind) {
+    let slot = match kind {
+        WindowKind::Settings => LAST_SETTINGS_SNAPSHOT.get_or_init(|| Mutex::new(String::new())),
+        WindowKind::Wizard => LAST_WIZARD_SNAPSHOT.get_or_init(|| Mutex::new(String::new())),
+    };
+    if let Ok(mut g) = slot.lock() {
+        g.clear();
+    }
+}
+
+fn active_rime_user_dir(state: &AppState) -> PathBuf {
+    if let Some(ref handle) = *state.builtin_ime.read().unwrap() {
+        handle.user_dir().clone()
+    } else {
+        default_rime_user_dir()
+    }
+}
+
+fn system_dark_now() -> bool {
+    #[cfg(windows)]
+    {
+        crate::d2d_layered::win::is_system_dark_mode()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn fmt_size(b: i64) -> String {
+    if b < 0 {
+        return "未知大小".to_string();
+    }
+    if b < 1024 {
+        return format!("{b} B");
+    }
+    if b < 1_048_576 {
+        return format!("{:.1} KB", b as f64 / 1024.0);
+    }
+    format!("{:.2} MB", b as f64 / 1_048_576.0)
+}
+
+pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
+    let snap = state.snapshot();
+    let cfg = state.config.read().unwrap().clone();
+    let builtin_ready = state.builtin_ime.read().unwrap().is_some();
+    let tsf_registered = platform::is_tsf_ime_registered();
+    let rime_dir = active_rime_user_dir(state);
+    let wcfg = load_weasel_config(&rime_dir);
+    let tok = echoime_core::theme_tokens::resolve_theme(&cfg.ime_theme_id, system_dark_now());
+
+    let rime_env_summary = if builtin_ready {
+        let has_ice = rime_dir.join("rime_ice.schema.yaml").is_file();
+        format!(
+            "独立目录：{} · 内置 librime 1.18.0 · 雾凇词库：{}",
+            rime_dir.display(),
+            if has_ice { "已就绪" } else { "待引导" }
+        )
+    } else {
+        let env_st = detect_rime_status(&rime_dir, &cfg.weasel_deployer_path);
+        format!(
+            "Rime 目录：{}（{}） · 雾凇词库：{}",
+            env_st.rime_dir.display(),
+            if env_st.rime_dir_exists { "存在" } else { "未找到" },
+            if env_st.has_rime_ice { "已安装" } else { "未检测到" }
+        )
+    };
+
+    let mroot = models_dir();
+    let active_gram = detect_active_grammar_language(&rime_dir);
+    let active_asr = cfg.offline_asr_model_id.clone();
+    let grammar_models_json: Vec<Value> = grammar_models()
+        .into_iter()
+        .map(|m| {
+            let installed = is_model_installed(m, &rime_dir, &mroot);
+            let active = active_gram.as_deref().is_some()
+                && active_gram.as_deref() == m.grammar_language;
+            json!({
+                "id": m.id,
+                "name": m.display_name,
+                "badge": m.short_badge,
+                "description": m.description,
+                "sizeLabel": format!("约 {} MB", m.approx_size_mb),
+                "installed": installed,
+                "active": active,
+            })
+        })
+        .collect();
+    let offline_asr_json: Vec<Value> = asr_models()
+        .into_iter()
+        .map(|m| {
+            let installed = is_model_installed(m, &rime_dir, &mroot);
+            let active = installed && active_asr == m.id;
+            json!({
+                "id": m.id,
+                "name": m.display_name,
+                "badge": m.short_badge,
+                "description": m.description,
+                "sizeLabel": format!("约 {} MB", m.approx_size_mb),
+                "installed": installed,
+                "active": active,
+            })
+        })
+        .collect();
+
+    let model_dl = state.download_progress.read().unwrap().clone().map(|dp| {
+        let ratio = if dp.total_bytes > 0 {
+            (dp.downloaded_bytes as f64 / dp.total_bytes as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        json!({
+            "label": dp.model_name,
+            "stage": dp.stage,
+            "downloadedBytes": dp.downloaded_bytes,
+            "totalBytes": dp.total_bytes,
+            "ratio": ratio,
+        })
+    });
+
+    let update_dl = state
+        .update_download_progress
+        .read()
+        .unwrap()
+        .clone()
+        .map(|dp| {
+            let ratio = if dp.total_bytes > 0 {
+                (dp.downloaded_bytes as f64 / dp.total_bytes as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            json!({
+                "label": format!("v{}", dp.version),
+                "stage": dp.stage,
+                "downloadedBytes": dp.downloaded_bytes,
+                "totalBytes": dp.total_bytes,
+                "ratio": ratio,
+            })
+        });
+
+    let mut nodes: Vec<Value> = snap
+        .nodes
+        .iter()
+        .map(|n| {
+            json!({
+                "nodeId": n.node_id,
+                "label": format!("{} ({})", n.display_name, n.node_id),
+            })
+        })
+        .collect();
+    nodes.push(json!({ "nodeId": "__shared__", "label": "公共中转目录" }));
+
+    let incoming: Vec<Value> = snap
+        .incoming
+        .iter()
+        .map(|f| {
+            json!({
+                "bucketLabel": if f.bucket == "inbox" { "发给本机" } else { "公共中转" },
+                "name": f.name,
+                "sizeText": fmt_size(f.size),
+                "remotePath": f.remote_path,
+            })
+        })
+        .collect();
+
+    let start = snap.logs.len().saturating_sub(100);
+    let logs_text = snap.logs[start..].join("\n");
+    let gram_label = active_gram.as_deref().unwrap_or("未启用");
+    let mode_label = if cfg.asr_mode == "offline" { "离线" } else { "在线" };
+    let available_update = state.available_update.read().unwrap().clone();
+    let update_status = state.update_status.read().unwrap().clone();
+
+    let providers_full = merged_model_providers(&cfg);
+    let providers_json: Vec<Value> = providers_full
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "baseUrl": p.base_url,
+                "backupUrl": p.backup_url,
+                "hasApiKey": !p.api_key.trim().is_empty(),
+                "apiKeyMask": mask_api_key(&p.api_key),
+                "llmModels": p.llm_models,
+                "asrModels": p.asr_models,
+                "supportsLlm": p.supports_llm,
+                "supportsAsr": p.supports_asr,
+                "language": p.language,
+                "timeoutSec": p.timeout_sec,
+                "builtIn": p.built_in,
+                "note": p.note,
+            })
+        })
+        .collect();
+    let active_llm_provider_name = providers_full
+        .iter()
+        .find(|p| p.id == cfg.active_llm_provider_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_default();
+    let active_asr_provider_name = providers_full
+        .iter()
+        .find(|p| p.id == cfg.active_asr_provider_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_default();
+    let active_llm_summary = if cfg.llm_primary_url.trim().is_empty() {
+        "未配置".to_string()
+    } else if !active_llm_provider_name.is_empty() {
+        format!(
+            "{} · {}",
+            active_llm_provider_name,
+            if cfg.llm_model.trim().is_empty() {
+                "默认模型"
+            } else {
+                cfg.llm_model.trim()
+            }
+        )
+    } else {
+        format!(
+            "{} · {}",
+            cfg.llm_primary_url.trim(),
+            if cfg.llm_model.trim().is_empty() {
+                "默认模型"
+            } else {
+                cfg.llm_model.trim()
+            }
+        )
+    };
+    let active_asr_summary = if cfg.asr_mode == "offline" {
+        if cfg.offline_asr_model_id.trim().is_empty() {
+            "离线端侧 · 未选择模型".to_string()
+        } else {
+            format!("离线端侧 · {}", cfg.offline_asr_model_id.trim())
+        }
+    } else if cfg.asr_primary_url.trim().is_empty() {
+        "在线 API · 未配置".to_string()
+    } else if !active_asr_provider_name.is_empty() {
+        format!(
+            "在线 · {} · {}",
+            active_asr_provider_name,
+            if cfg.asr_model.trim().is_empty() {
+                "whisper-1"
+            } else {
+                cfg.asr_model.trim()
+            }
+        )
+    } else {
+        format!(
+            "在线 · {} · {}",
+            cfg.asr_primary_url.trim(),
+            if cfg.asr_model.trim().is_empty() {
+                "whisper-1"
+            } else {
+                cfg.asr_model.trim()
+            }
+        )
+    };
+
+    let cfg_json = json!({
+        "serverPrimaryUrl": cfg.server_primary_url,
+        "serverBackupUrl": cfg.server_backup_url,
+        "serverUsername": cfg.server_username,
+        "serverPassword": "",
+        "useSeparateEndpoints": cfg.use_separate_endpoints,
+        "scEnabled": cfg.sc_enabled,
+        "scPrimaryUrl": cfg.sc_primary_url,
+        "scBackupUrl": cfg.sc_backup_url,
+        "scUsername": cfg.sc_username,
+        "scPassword": "",
+        "rimeEnabled": cfg.rime_enabled,
+        "rimePrimaryUrl": cfg.rime_primary_url,
+        "rimeBackupUrl": cfg.rime_backup_url,
+        "rimeUsername": cfg.rime_username,
+        "rimePassword": "",
+        "deviceId": cfg.device_id,
+        "displayName": cfg.display_name,
+        "rimeSyncIntervalMin": cfg.rime_sync_interval_min,
+        "downloadsDir": cfg.downloads_dir,
+        "voiceHotkey": cfg.voice_hotkey,
+        "aiHotkey": cfg.ai_hotkey,
+        "clipboardHotkey": cfg.clipboard_hotkey,
+        "asrMode": cfg.asr_mode,
+        "asrPrimaryUrl": cfg.asr_primary_url,
+        "asrBackupUrl": cfg.asr_backup_url,
+        "asrApiKey": "",
+        "asrModel": cfg.asr_model,
+        "asrLanguage": cfg.asr_language,
+        "offlineAsrModelId": cfg.offline_asr_model_id,
+        "offlineAsrCliPath": cfg.offline_asr_cli_path,
+        "llmPostProcessEnabled": cfg.llm_post_process_enabled,
+        "llmPrimaryUrl": cfg.llm_primary_url,
+        "llmBackupUrl": cfg.llm_backup_url,
+        "llmApiKey": "",
+        "llmModel": cfg.llm_model,
+        "styleProfileWork": cfg.style_profile_work,
+        "styleProfileCasual": cfg.style_profile_casual,
+        "modelMirrorPrefix": cfg.model_mirror_prefix,
+        "imeThemeId": cfg.ime_theme_id,
+        "imeHorizontal": cfg.ime_horizontal,
+        "imeFontSize": cfg.ime_font_size,
+        "imeShowFloatingBar": cfg.ime_show_floating_bar,
+        "imeShowModePill": cfg.ime_show_mode_pill,
+        "imeShowExtraTrayIcon": cfg.ime_show_extra_tray_icon,
+        "onboardingCompleted": cfg.onboarding_completed,
+        "autoCheckUpdates": cfg.auto_check_updates,
+        "updateManifestUrl": cfg.update_manifest_url,
+        "skippedUpdateVersion": cfg.skipped_update_version,
+        "lastUpdateCheckMs": cfg.last_update_check_ms,
+        "fontFace": wcfg.font_face,
+        "cornerRadius": wcfg.corner_radius,
+        "roundCorner": wcfg.round_corner,
+        "borderWidth": wcfg.border_width,
+        "pageSize": wcfg.page_size,
+        "shiftMode": wcfg.shift_switch_mode,
+    });
+
+    json!({
+        "appVersion": current_app_version(),
+        "windowMode": match kind { WindowKind::Wizard => "wizard", WindowKind::Settings => "settings" },
+        "darkMode": tok.is_dark,
+        "builtinImeReady": builtin_ready,
+        "tsfRegistered": tsf_registered,
+        "selfInfo": format!("本机节点：{} ({})", snap.self_node.display_name, snap.self_node.node_id),
+        "paused": snap.paused,
+        "scHealthy": snap.sc_healthy,
+        "webdavHealthy": snap.webdav_healthy,
+        "sseConnected": snap.sse_connected,
+        "scStatus": snap.sc_status,
+        "rimeStatus": snap.rime_status,
+        "scCacheText": match &snap.cached_attachment {
+            Some(c) => format!("最新缓存：{}（{}）", c.file_name, fmt_size(c.size as i64)),
+            None => "暂无附件缓存".to_string(),
+        },
+        "hasPendingLarge": snap.pending_large.is_some(),
+        "pendingLargeText": snap.pending_large.as_ref().map(|p| format!("远端大文件：{}（{}）", p.data_name, fmt_size(p.size as i64))).unwrap_or_default(),
+        "rimeEnvSummary": rime_env_summary,
+        "voiceRecording": state.voice_recording.load(Ordering::Relaxed),
+        "voiceStatus": state.voice_status.read().unwrap().clone(),
+        "modelEnvSummary": format!("万象语法：{gram_label} · 语音模式：{mode_label}"),
+        "grammarModels": grammar_models_json,
+        "offlineAsrModels": offline_asr_json,
+        "modelDownload": model_dl,
+        "aiInputText": state.ai_input_text.read().unwrap().clone(),
+        "aiOutputText": state.ai_output_text.read().unwrap().clone(),
+        "aiStatus": state.ai_status.read().unwrap().clone(),
+        "aiBusy": state.ai_busy.load(Ordering::Relaxed),
+        "nodes": nodes,
+        "queuedFiles": snap.queued_send_files,
+        "incomingFiles": incoming,
+        "logsText": logs_text,
+        "availableUpdate": available_update,
+        "updateStatus": update_status,
+        "updateDownload": update_dl,
+        "providers": providers_json,
+        "activeLlmProviderId": cfg.active_llm_provider_id,
+        "activeAsrProviderId": cfg.active_asr_provider_id,
+        "activeLlmSummary": active_llm_summary,
+        "activeAsrSummary": active_asr_summary,
+        "config": cfg_json
+    })
+}
+
+pub fn push_toast(msg: impl Into<String>) {
+    let ev = json!({ "type": "toast", "payload": msg.into() });
+    webview_window::push_event_all(&ev.to_string());
+}
+
+pub fn push_snapshot(state: &AppState) {
+    let (settings_open, wizard_open) = webview_window::open_window_kinds();
+    if !settings_open && !wizard_open {
+        return;
+    }
+    if settings_open {
+        let ev_str = json!({
+            "type": "snapshot",
+            "payload": build_snapshot_json(state, WindowKind::Settings)
+        })
+        .to_string();
+        let slot = LAST_SETTINGS_SNAPSHOT.get_or_init(|| Mutex::new(String::new()));
+        let changed = slot
+            .lock()
+            .map(|mut prev| {
+                if *prev == ev_str {
+                    false
+                } else {
+                    *prev = ev_str.clone();
+                    true
+                }
+            })
+            .unwrap_or(true);
+        if changed {
+            webview_window::push_event_to(WindowKind::Settings, &ev_str);
+        }
+    }
+    if wizard_open {
+        let ev_str = json!({
+            "type": "snapshot",
+            "payload": build_snapshot_json(state, WindowKind::Wizard)
+        })
+        .to_string();
+        let slot = LAST_WIZARD_SNAPSHOT.get_or_init(|| Mutex::new(String::new()));
+        let changed = slot
+            .lock()
+            .map(|mut prev| {
+                if *prev == ev_str {
+                    false
+                } else {
+                    *prev = ev_str.clone();
+                    true
+                }
+            })
+            .unwrap_or(true);
+        if changed {
+            webview_window::push_event_to(WindowKind::Wizard, &ev_str);
+        }
+    }
+}
+
+fn str_field(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+fn bool_field(v: &Value, k: &str) -> Option<bool> {
+    v.get(k).and_then(|x| x.as_bool())
+}
+
+fn u64_field(v: &Value, k: &str) -> Option<u64> {
+    v.get(k).and_then(|x| x.as_u64())
+}
+
+pub fn handle_command(
+    state: Arc<AppState>,
+    kind: WindowKind,
+    cmd: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    match cmd {
+        "ui_ready" => {
+            reset_snapshot_cache(kind);
+            Ok(build_snapshot_json(&state, kind))
+        }
+        "get_snapshot" => Ok(build_snapshot_json(&state, kind)),
+        "refresh_status" => {
+            push_snapshot(&state);
+            let tsf = platform::is_tsf_ime_registered();
+            let ime = state.builtin_ime.read().unwrap().is_some();
+            push_toast(format!(
+                "检测完成：TSF {} · 内置引擎 {}",
+                if tsf { "已注册" } else { "未注册" },
+                if ime { "已就绪" } else { "初始化中" }
+            ));
+            Ok(json!({}))
+        }
+        "open_win_keyboard" => {
+            platform::open_system_keyboard_settings();
+            Ok(json!({}))
+        }
+        "open_wizard" => {
+            webview_window::request_open_wizard(state);
+            Ok(json!({}))
+        }
+        "open_settings_tab" => {
+            let tab = str_field(&payload, "tab").unwrap_or_else(|| "appearance".to_string());
+            webview_window::request_open_settings(state, Some(tab), None);
+            Ok(json!({}))
+        }
+        "complete_wizard" => {
+            {
+                let mut cfg = state.config.write().unwrap();
+                cfg.onboarding_completed = true;
+                cfg.save_atomic(&state.config_path)?;
+            }
+            webview_window::request_close_wizard();
+            if bool_field(&payload, "openSettings").unwrap_or(false) {
+                webview_window::request_open_settings(state.clone(), Some("appearance".into()), None);
+            }
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "toggle_pause" => {
+            let prev = state.paused.fetch_xor(true, Ordering::Relaxed);
+            let msg = if prev { "已恢复自动同步" } else { "已暂停自动同步" };
+            state.log(msg);
+            push_toast(msg);
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "toggle_voice" => {
+            crate::handle_voice_hotkey(state.clone());
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "sync_rime_now" => {
+            let st = state.clone();
+            push_toast("正在同步 Rime 词库…");
+            thread::spawn(move || {
+                crate::trigger_rime_sync(&st, true);
+                let msg = st.rime_status.read().unwrap().clone();
+                push_toast(msg);
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "pull_clipboard_now" => {
+            let st = state.clone();
+            push_toast("正在拉取远端剪贴板…");
+            thread::spawn(move || {
+                let _ = crate::poll_sc_once(&st, true);
+                let msg = st.sc_status.read().unwrap().clone();
+                push_toast(msg);
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "open_downloads" => {
+            let dl = PathBuf::from(&state.config.read().unwrap().downloads_dir);
+            platform::open_folder(&dl);
+            Ok(json!({}))
+        }
+        "open_rime_dir" => {
+            platform::open_folder(&active_rime_user_dir(&state));
+            Ok(json!({}))
+        }
+        "open_data_dir" => {
+            platform::open_folder(&data_dir());
+            Ok(json!({}))
+        }
+        "save_appearance" => {
+            let rime_dir = active_rime_user_dir(&state);
+            let old_wcfg = load_weasel_config(&rime_dir);
+            let mut wcfg = old_wcfg.clone();
+            if let Some(v) = str_field(&payload, "fontFace") {
+                if !v.trim().is_empty() {
+                    wcfg.font_face = v.trim().to_string();
+                }
+            }
+            if let Some(v) = u64_field(&payload, "pageSize") {
+                wcfg.page_size = (v as i32).clamp(3, 9);
+            }
+            if let Some(v) = str_field(&payload, "shiftMode") {
+                wcfg.shift_switch_mode = v;
+            }
+            let (theme_id, show_extra) = {
+                let mut cfg = state.config.write().unwrap();
+                if let Some(v) = str_field(&payload, "imeThemeId") {
+                    cfg.ime_theme_id = v;
+                }
+                if let Some(v) = bool_field(&payload, "imeHorizontal") {
+                    cfg.ime_horizontal = v;
+                    wcfg.horizontal = v;
+                }
+                if let Some(v) = u64_field(&payload, "imeFontSize") {
+                    cfg.ime_font_size = (v as u32).clamp(13, 24);
+                    wcfg.font_point = cfg.ime_font_size as i32;
+                }
+                if let Some(v) = bool_field(&payload, "imeShowFloatingBar") {
+                    cfg.ime_show_floating_bar = v;
+                }
+                if let Some(v) = bool_field(&payload, "imeShowModePill") {
+                    cfg.ime_show_mode_pill = v;
+                }
+                if let Some(v) = bool_field(&payload, "imeShowExtraTrayIcon") {
+                    cfg.ime_show_extra_tray_icon = v;
+                }
+                cfg.save_atomic(&state.config_path)?;
+                (cfg.ime_theme_id.clone(), cfg.ime_show_extra_tray_icon)
+            };
+            let wcfg_changed = wcfg.font_face != old_wcfg.font_face
+                || wcfg.horizontal != old_wcfg.horizontal
+                || wcfg.font_point != old_wcfg.font_point
+                || wcfg.page_size != old_wcfg.page_size
+                || wcfg.shift_switch_mode != old_wcfg.shift_switch_mode;
+            let need_rime_deploy = wcfg.page_size != old_wcfg.page_size
+                || wcfg.shift_switch_mode != old_wcfg.shift_switch_mode;
+            if wcfg_changed {
+                let _ = save_weasel_config(&rime_dir, &WeaselAppearanceConfig { ..wcfg });
+            }
+            crate::candidate_window::update_preferences(crate::ime_server::prefs_from_state(&state));
+            crate::overlay_popups::update_theme_id(theme_id);
+            platform::sync_tray_icon_visibility(show_extra || !platform::is_tsf_ime_registered());
+            if need_rime_deploy {
+                let gen = DEPLOY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                let st = state.clone();
+                thread::spawn(move || {
+                    thread::sleep(std::time::Duration::from_millis(250));
+                    if DEPLOY_GEN.load(Ordering::Acquire) != gen {
+                        return;
+                    }
+                    if let Some(ref handle) = *st.builtin_ime.read().unwrap() {
+                        handle.wait_until_idle(1_500, std::time::Duration::from_secs(3));
+                        let _ = handle.deploy_silent();
+                    } else {
+                        let dep = st.config.read().unwrap().weasel_deployer_path.clone();
+                        let _ = trigger_weasel_deploy(&dep);
+                    }
+                });
+            }
+            push_toast("外观设置已保存并立即生效");
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "save_model_config" => {
+            let (vh, ah, ch) = {
+                let mut cfg = state.config.write().unwrap();
+                if let Some(v) = str_field(&payload, "voiceHotkey") {
+                    cfg.voice_hotkey = v;
+                }
+                if let Some(v) = str_field(&payload, "aiHotkey") {
+                    cfg.ai_hotkey = v;
+                }
+                if let Some(v) = str_field(&payload, "clipboardHotkey") {
+                    cfg.clipboard_hotkey = v;
+                }
+                if let Some(v) = str_field(&payload, "asrMode") {
+                    cfg.asr_mode = v;
+                }
+                if let Some(v) = str_field(&payload, "asrPrimaryUrl") {
+                    cfg.asr_primary_url = v.trim().to_string();
+                }
+                if let Some(v) = str_field(&payload, "asrBackupUrl") {
+                    cfg.asr_backup_url = v.trim().to_string();
+                }
+                if let Some(v) = str_field(&payload, "asrApiKey") {
+                    if !v.trim().is_empty() {
+                        cfg.asr_api_key = v.trim().to_string();
+                    }
+                }
+                if let Some(v) = str_field(&payload, "asrModel") {
+                    cfg.asr_model = v.trim().to_string();
+                }
+                if let Some(v) = str_field(&payload, "asrLanguage") {
+                    cfg.asr_language = v;
+                }
+                if let Some(v) = bool_field(&payload, "llmPostProcessEnabled") {
+                    cfg.llm_post_process_enabled = v;
+                }
+                if let Some(v) = str_field(&payload, "llmPrimaryUrl") {
+                    cfg.llm_primary_url = v.trim().to_string();
+                }
+                if let Some(v) = str_field(&payload, "llmBackupUrl") {
+                    cfg.llm_backup_url = v.trim().to_string();
+                }
+                if let Some(v) = str_field(&payload, "llmApiKey") {
+                    if !v.trim().is_empty() {
+                        cfg.llm_api_key = v.trim().to_string();
+                    }
+                }
+                if let Some(v) = str_field(&payload, "llmModel") {
+                    cfg.llm_model = v.trim().to_string();
+                }
+                if let Some(v) = str_field(&payload, "modelMirrorPrefix") {
+                    cfg.model_mirror_prefix = v.trim().to_string();
+                }
+                cfg.resolve_defaults();
+                cfg.save_atomic(&state.config_path)?;
+                (
+                    cfg.voice_hotkey.clone(),
+                    cfg.ai_hotkey.clone(),
+                    cfg.clipboard_hotkey.clone(),
+                )
+            };
+            platform::reload_hotkeys(&vh, &ah, &ch);
+            push_toast("语音与模型配置已保存");
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "save_provider" => {
+            let mut id = str_field(&payload, "id").unwrap_or_default().trim().to_string();
+            let name = str_field(&payload, "name").unwrap_or_default().trim().to_string();
+            let base_url = str_field(&payload, "baseUrl").unwrap_or_default().trim().to_string();
+            let backup_url = str_field(&payload, "backupUrl").unwrap_or_default().trim().to_string();
+            let api_key_in = str_field(&payload, "apiKey").unwrap_or_default().trim().to_string();
+            let clear_api_key = bool_field(&payload, "clearApiKey").unwrap_or(false);
+            let supports_asr = bool_field(&payload, "supportsAsr").unwrap_or(false);
+            let language = str_field(&payload, "language")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "zh".to_string());
+            let timeout_sec = u64_field(&payload, "timeoutSec").unwrap_or(20).clamp(5, 120);
+            let llm_models: Vec<String> = payload
+                .get("llmModels")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let asr_models: Vec<String> = payload
+                .get("asrModels")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if base_url.is_empty() {
+                return Err("请填写服务商接口地址（Base URL）".to_string());
+            }
+            if id.is_empty() {
+                id = format!("custom_{}", now_ms());
+            }
+            {
+                let mut cfg = state.config.write().unwrap();
+                let merged = merged_model_providers(&cfg);
+                let prev = merged.iter().find(|p| p.id == id);
+                let final_key = if clear_api_key {
+                    String::new()
+                } else if !api_key_in.is_empty() {
+                    api_key_in
+                } else {
+                    prev.map(|p| p.api_key.clone()).unwrap_or_default()
+                };
+                let final_name = if !name.is_empty() {
+                    name
+                } else {
+                    prev.map(|p| p.name.clone()).unwrap_or_else(|| id.clone())
+                };
+                let is_builtin = prev.map(|p| p.built_in).unwrap_or(false);
+                let note = prev.map(|p| p.note.clone()).unwrap_or_default();
+                let updated = ModelProviderConfig {
+                    id: id.clone(),
+                    name: final_name,
+                    base_url: base_url.clone(),
+                    backup_url: backup_url.clone(),
+                    api_key: final_key.clone(),
+                    llm_models,
+                    asr_models,
+                    supports_llm: true,
+                    supports_asr,
+                    language: language.clone(),
+                    timeout_sec,
+                    built_in: is_builtin,
+                    note,
+                };
+                if let Some(slot) = cfg.model_providers.iter_mut().find(|p| p.id == id) {
+                    *slot = updated;
+                } else {
+                    cfg.model_providers.push(updated);
+                }
+                if cfg.active_llm_provider_id == id {
+                    cfg.llm_primary_url = base_url.clone();
+                    cfg.llm_backup_url = backup_url.clone();
+                    cfg.llm_api_key = final_key.clone();
+                    cfg.llm_timeout_sec = timeout_sec;
+                }
+                if cfg.active_asr_provider_id == id {
+                    cfg.asr_primary_url = base_url;
+                    cfg.asr_backup_url = backup_url;
+                    cfg.asr_api_key = final_key;
+                    cfg.asr_language = language;
+                    cfg.asr_timeout_sec = timeout_sec;
+                }
+                cfg.save_atomic(&state.config_path)?;
+            }
+            push_toast("服务商配置已保存");
+            push_snapshot(&state);
+            Ok(json!({ "id": id }))
+        }
+        "delete_provider" => {
+            let id = str_field(&payload, "id").unwrap_or_default().trim().to_string();
+            if id.is_empty() {
+                return Err("缺少服务商 ID".to_string());
+            }
+            let is_builtin = crate::ai_client::builtin_model_providers()
+                .iter()
+                .any(|p| p.id == id);
+            {
+                let mut cfg = state.config.write().unwrap();
+                cfg.model_providers.retain(|p| p.id != id);
+                if !is_builtin {
+                    if cfg.active_llm_provider_id == id {
+                        cfg.active_llm_provider_id.clear();
+                    }
+                    if cfg.active_asr_provider_id == id {
+                        cfg.active_asr_provider_id.clear();
+                    }
+                }
+                cfg.save_atomic(&state.config_path)?;
+            }
+            push_toast(if is_builtin {
+                "已恢复默认服务商模板"
+            } else {
+                "已删除自定义服务商"
+            });
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "set_active_provider" => {
+            let role = str_field(&payload, "role").unwrap_or_else(|| "llm".to_string());
+            let id = str_field(&payload, "providerId").unwrap_or_default().trim().to_string();
+            let model = str_field(&payload, "model").unwrap_or_default().trim().to_string();
+            let lang_in = str_field(&payload, "language").unwrap_or_default().trim().to_string();
+            let base_override = str_field(&payload, "baseUrl").unwrap_or_default().trim().to_string();
+            let backup_override = str_field(&payload, "backupUrl").unwrap_or_default().trim().to_string();
+            let key_override = str_field(&payload, "apiKey").unwrap_or_default().trim().to_string();
+            let clear_key = bool_field(&payload, "clearApiKey").unwrap_or(false);
+            if id.is_empty() {
+                return Err("请先选择一个服务商".to_string());
+            }
+            let label = {
+                let mut cfg = state.config.write().unwrap();
+                let merged = merged_model_providers(&cfg);
+                let mut prov = merged
+                    .into_iter()
+                    .find(|p| p.id == id)
+                    .ok_or_else(|| "未找到对应服务商".to_string())?;
+                if !base_override.is_empty() {
+                    prov.base_url = base_override;
+                }
+                if payload.get("backupUrl").is_some() {
+                    prov.backup_url = backup_override;
+                }
+                if clear_key {
+                    prov.api_key.clear();
+                } else if !key_override.is_empty() {
+                    prov.api_key = key_override;
+                }
+                if !lang_in.is_empty() {
+                    prov.language = lang_in;
+                }
+                if role == "asr" {
+                    prov.supports_asr = true;
+                    if !model.is_empty() && !prov.asr_models.iter().any(|m| m == &model) {
+                        prov.asr_models.insert(0, model.clone());
+                    }
+                    let chosen_model = if !model.is_empty() {
+                        model
+                    } else {
+                        prov.asr_models
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "whisper-1".to_string())
+                    };
+                    cfg.asr_mode = "online".to_string();
+                    cfg.asr_primary_url = prov.base_url.clone();
+                    cfg.asr_backup_url = prov.backup_url.clone();
+                    cfg.asr_api_key = prov.api_key.clone();
+                    cfg.asr_model = chosen_model.clone();
+                    cfg.asr_language = prov.language.clone();
+                    cfg.asr_timeout_sec = prov.timeout_sec;
+                    cfg.active_asr_provider_id = prov.id.clone();
+                    if let Some(slot) = cfg.model_providers.iter_mut().find(|p| p.id == prov.id) {
+                        *slot = prov.clone();
+                    } else {
+                        cfg.model_providers.push(prov.clone());
+                    }
+                    cfg.save_atomic(&state.config_path)?;
+                    format!("已设为默认在线语音：{} · {}", prov.name, chosen_model)
+                } else {
+                    if !model.is_empty() && !prov.llm_models.iter().any(|m| m == &model) {
+                        prov.llm_models.insert(0, model.clone());
+                    }
+                    let chosen_model = if !model.is_empty() {
+                        model
+                    } else {
+                        prov.llm_models.first().cloned().unwrap_or_default()
+                    };
+                    cfg.llm_primary_url = prov.base_url.clone();
+                    cfg.llm_backup_url = prov.backup_url.clone();
+                    cfg.llm_api_key = prov.api_key.clone();
+                    cfg.llm_model = chosen_model.clone();
+                    cfg.llm_timeout_sec = prov.timeout_sec;
+                    cfg.active_llm_provider_id = prov.id.clone();
+                    if let Some(slot) = cfg.model_providers.iter_mut().find(|p| p.id == prov.id) {
+                        *slot = prov.clone();
+                    } else {
+                        cfg.model_providers.push(prov.clone());
+                    }
+                    cfg.save_atomic(&state.config_path)?;
+                    format!("已设为默认大模型：{} · {}", prov.name, chosen_model)
+                }
+            };
+            push_toast(label);
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "test_provider" => {
+            let role = str_field(&payload, "role").unwrap_or_else(|| "llm".to_string());
+            let id = str_field(&payload, "providerId").unwrap_or_default().trim().to_string();
+            let base_override = str_field(&payload, "baseUrl").unwrap_or_default().trim().to_string();
+            let backup_override = str_field(&payload, "backupUrl").unwrap_or_default().trim().to_string();
+            let key_override = str_field(&payload, "apiKey").unwrap_or_default().trim().to_string();
+            let cfg = state.config.read().unwrap().clone();
+            let merged = merged_model_providers(&cfg);
+            let prov = merged.into_iter().find(|p| p.id == id);
+            let base_url = if !base_override.is_empty() {
+                base_override
+            } else {
+                prov.as_ref().map(|p| p.base_url.clone()).unwrap_or_default()
+            };
+            let backup_url = if !backup_override.is_empty() {
+                backup_override
+            } else {
+                prov.as_ref().map(|p| p.backup_url.clone()).unwrap_or_default()
+            };
+            let api_key = if !key_override.is_empty() {
+                key_override
+            } else {
+                prov.as_ref().map(|p| p.api_key.clone()).unwrap_or_default()
+            };
+            let timeout_sec = prov.as_ref().map(|p| p.timeout_sec).unwrap_or(20);
+            let is_asr = role == "asr";
+            push_toast(if is_asr {
+                "正在测试语音接口连通性…"
+            } else {
+                "正在测试大模型接口连通性…"
+            });
+            thread::spawn(move || {
+                match test_provider_endpoint(&base_url, &backup_url, &api_key, timeout_sec, is_asr) {
+                    Ok(m) => push_toast(m),
+                    Err(e) => push_toast(format!("连通测试失败：{e}")),
+                }
+            });
+            Ok(json!({}))
+        }
+        "test_asr" => {
+            let cfg = state.config.read().unwrap().clone();
+            push_toast("正在测试在线语音接口…");
+            thread::spawn(move || match test_asr_endpoint(&cfg) {
+                Ok(m) => push_toast(m),
+                Err(e) => push_toast(format!("语音接口测试失败：{e}")),
+            });
+            Ok(json!({}))
+        }
+        "test_llm" => {
+            let cfg = state.config.read().unwrap().clone();
+            push_toast("正在测试大模型接口…");
+            thread::spawn(move || match test_llm_endpoint(&cfg) {
+                Ok(m) => push_toast(m),
+                Err(e) => push_toast(format!("大模型测试失败：{e}")),
+            });
+            Ok(json!({}))
+        }
+        "download_model" => {
+            let id = str_field(&payload, "id").unwrap_or_default();
+            let Some(spec) = find_model_by_id(&id) else {
+                return Err("未找到对应模型".to_string());
+            };
+            {
+                let mut dl = state.download_progress.write().unwrap();
+                if dl.is_some() {
+                    return Err("已有模型正在下载中".to_string());
+                }
+                *dl = Some(ModelDownloadProgress {
+                    model_id: spec.id.to_string(),
+                    model_name: spec.display_name.to_string(),
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    stage: "正在连接…".to_string(),
+                });
+            }
+            state.download_cancel.store(false, Ordering::Relaxed);
+            push_snapshot(&state);
+            let st = state.clone();
+            let rime_dir = active_rime_user_dir(&state);
+            let mroot = models_dir();
+            let mirror = state.config.read().unwrap().model_mirror_prefix.clone();
+            thread::spawn(move || {
+                let mut last_push = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now);
+                let mut last_stage = String::new();
+                let res = download_model(
+                    spec,
+                    &mirror,
+                    &mroot,
+                    &rime_dir,
+                    &st.download_cancel,
+                    |done, total, stage| {
+                        let stage_changed = stage != last_stage;
+                        if stage_changed {
+                            last_stage = stage.to_string();
+                        }
+                        *st.download_progress.write().unwrap() = Some(ModelDownloadProgress {
+                            model_id: spec.id.to_string(),
+                            model_name: spec.display_name.to_string(),
+                            downloaded_bytes: done,
+                            total_bytes: total,
+                            stage: stage.to_string(),
+                        });
+                        if stage_changed
+                            || last_push.elapsed() >= std::time::Duration::from_millis(200)
+                        {
+                            last_push = std::time::Instant::now();
+                            push_snapshot(&st);
+                        }
+                    },
+                );
+                *st.download_progress.write().unwrap() = None;
+                match res {
+                    Ok(_) => {
+                        st.log(format!("模型下载完成：{}", spec.display_name));
+                        push_toast(format!("下载完成：{}", spec.display_name));
+                    }
+                    Err(e) => push_toast(format!("下载失败：{e}")),
+                }
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "cancel_model_download" => {
+            state.download_cancel.store(true, Ordering::Relaxed);
+            push_toast("正在取消下载…");
+            Ok(json!({}))
+        }
+        "activate_model" => {
+            let id = str_field(&payload, "id").unwrap_or_default();
+            let Some(spec) = find_model_by_id(&id) else {
+                return Err("未找到模型".to_string());
+            };
+            if spec.grammar_language.is_some() {
+                let rime_dir = active_rime_user_dir(&state);
+                let deployer = state.config.read().unwrap().weasel_deployer_path.clone();
+                let st = state.clone();
+                thread::spawn(move || {
+                    let res = apply_grammar_and_deploy(&rime_dir, &deployer, spec.grammar_language);
+                    if res.is_ok() {
+                        if let Some(ref handle) = *st.builtin_ime.read().unwrap() {
+                            handle.wait_until_idle(1_500, std::time::Duration::from_secs(3));
+                            let _ = handle.deploy_silent();
+                        }
+                        let mut cfg = st.config.write().unwrap();
+                        cfg.active_grammar_id = spec.id.to_string();
+                        let _ = cfg.save_atomic(&st.config_path);
+                        push_toast(format!("已启用：{}", spec.display_name));
+                    } else if let Err(e) = res {
+                        push_toast(format!("启用失败：{e}"));
+                    }
+                    push_snapshot(&st);
+                });
+            } else {
+                let mut cfg = state.config.write().unwrap();
+                cfg.offline_asr_model_id = spec.id.to_string();
+                cfg.asr_mode = "offline".to_string();
+                cfg.save_atomic(&state.config_path)?;
+                push_toast(format!("已切换离线语音模型：{}", spec.display_name));
+                push_snapshot(&state);
+            }
+            Ok(json!({}))
+        }
+        "delete_model" => {
+            let id = str_field(&payload, "id").unwrap_or_default();
+            let Some(spec) = find_model_by_id(&id) else {
+                return Err("未找到模型".to_string());
+            };
+            let rime_dir = active_rime_user_dir(&state);
+            let deployer = state.config.read().unwrap().weasel_deployer_path.clone();
+            let mroot = models_dir();
+            delete_model(spec, &rime_dir, &deployer, &mroot)?;
+            push_toast(format!("已删除模型：{}", spec.display_name));
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "push_ai_profile" => {
+            let include_keys = bool_field(&payload, "includeKeys").unwrap_or(false);
+            let cfg = state.config.read().unwrap().clone();
+            let ep = state.webdav_endpoint();
+            push_toast("正在推送 AI 模型配置到云端…");
+            thread::spawn(move || match push_ai_profile_to_cloud(&ep, &cfg, include_keys) {
+                Ok(()) => push_toast("已推送 AI 模型配置到云端"),
+                Err(e) => push_toast(format!("推送失败：{e}")),
+            });
+            Ok(json!({}))
+        }
+        "pull_ai_profile" => {
+            let st = state.clone();
+            let ep = state.webdav_endpoint();
+            push_toast("正在从云端拉取 AI 模型配置…");
+            thread::spawn(move || match pull_ai_profile_from_cloud(&ep) {
+                Ok(profile) => {
+                    let mut cfg = st.config.write().unwrap();
+                    cfg.style_profile_work = profile.style_profile_work;
+                    cfg.style_profile_casual = profile.style_profile_casual;
+                    if !profile.llm_system_prompt.trim().is_empty() {
+                        cfg.llm_system_prompt = profile.llm_system_prompt;
+                    }
+                    if !profile.model_mirror_prefix.trim().is_empty() {
+                        cfg.model_mirror_prefix = profile.model_mirror_prefix;
+                    }
+                    let _ = cfg.save_atomic(&st.config_path);
+                    drop(cfg);
+                    push_toast("已从云端拉取 AI 模型配置");
+                    push_snapshot(&st);
+                }
+                Err(e) => push_toast(format!("拉取失败：{e}")),
+            });
+            Ok(json!({}))
+        }
+        "run_ai_action" => {
+            let action_id = str_field(&payload, "actionId").unwrap_or_default();
+            let input_text = str_field(&payload, "inputText").unwrap_or_default();
+            let style = str_field(&payload, "styleBucket").unwrap_or_else(|| "auto".to_string());
+            if input_text.trim().is_empty() {
+                return Err("请先输入或选中需要处理的文本".to_string());
+            }
+            let Some(spec) = find_ai_action(&action_id) else {
+                return Err("未知 AI 动作".to_string());
+            };
+            *state.ai_input_text.write().unwrap() = input_text.clone();
+            *state.ai_output_text.write().unwrap() = String::new();
+            state.ai_busy.store(true, Ordering::Relaxed);
+            state.ai_cancel.store(false, Ordering::Relaxed);
+            *state.ai_status.write().unwrap() = format!("正在执行「{}」…", spec.label);
+            let cfg = state.config.read().unwrap().clone();
+            let bucket = match style.as_str() {
+                "work" => StyleBucket::Work,
+                "casual" => StyleBucket::Casual,
+                _ => StyleBucket::Auto,
+            };
+            let sys_prompt = build_effective_ai_system_prompt(
+                spec,
+                bucket,
+                &input_text,
+                &cfg.style_profile_work,
+                &cfg.style_profile_casual,
+            );
+            let st = state.clone();
+            thread::spawn(move || {
+                let mut acc = String::new();
+                let res = stream_chat_completion(
+                    &cfg,
+                    &sys_prompt,
+                    &input_text,
+                    &st.ai_cancel,
+                    |chunk| {
+                        acc.push_str(chunk);
+                        *st.ai_output_text.write().unwrap() = acc.clone();
+                        let ev = json!({ "type": "ai_chunk", "payload": acc });
+                        webview_window::push_event_to(WindowKind::Settings, &ev.to_string());
+                    },
+                );
+                st.ai_busy.store(false, Ordering::Relaxed);
+                match res {
+                    Ok(final_txt) => {
+                        *st.ai_output_text.write().unwrap() = final_txt;
+                        *st.ai_status.write().unwrap() = format!("{}完成", spec.label);
+                    }
+                    Err(e) => {
+                        *st.ai_status.write().unwrap() = format!("失败：{e}");
+                        push_toast(format!("AI 生成失败：{e}"));
+                    }
+                }
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "stop_ai_stream" => {
+            state.ai_cancel.store(true, Ordering::Relaxed);
+            *state.ai_status.write().unwrap() = "已停止生成".to_string();
+            Ok(json!({}))
+        }
+        "copy_ai_output" => {
+            let txt = str_field(&payload, "text").unwrap_or_default();
+            if txt.trim().is_empty() {
+                return Err("暂无可复制的输出".to_string());
+            }
+            if platform::write_clipboard_text(&txt) {
+                push_toast("已复制到剪贴板");
+            }
+            Ok(json!({}))
+        }
+        "paste_ai_output" => {
+            let txt = str_field(&payload, "text").unwrap_or_default();
+            if txt.trim().is_empty() {
+                return Err("暂无可粘贴的输出".to_string());
+            }
+            let hwnd = state.last_foreground_hwnd.load(Ordering::Relaxed);
+            let st = state.clone();
+            thread::spawn(move || {
+                if platform::paste_text_to_window(&st, hwnd, &txt) {
+                    push_toast("已粘贴回原窗口");
+                } else {
+                    push_toast("粘贴失败，结果已写入剪贴板");
+                }
+            });
+            Ok(json!({}))
+        }
+        "clear_ai_pane" => {
+            *state.ai_input_text.write().unwrap() = String::new();
+            *state.ai_output_text.write().unwrap() = String::new();
+            *state.ai_status.write().unwrap() = "就绪".to_string();
+            Ok(json!({}))
+        }
+        "save_style_profiles" => {
+            let mut cfg = state.config.write().unwrap();
+            if let Some(v) = str_field(&payload, "work") {
+                cfg.style_profile_work = v.trim().to_string();
+            }
+            if let Some(v) = str_field(&payload, "casual") {
+                cfg.style_profile_casual = v.trim().to_string();
+            }
+            cfg.save_atomic(&state.config_path)?;
+            push_toast("个人风格画像已保存");
+            Ok(json!({}))
+        }
+        "save_sync_config" => {
+            {
+                let mut cfg = state.config.write().unwrap();
+                if let Some(v) = str_field(&payload, "serverPrimaryUrl") {
+                    cfg.server_primary_url = v.trim().to_string();
+                }
+                if let Some(v) = str_field(&payload, "serverBackupUrl") {
+                    cfg.server_backup_url = v.trim().to_string();
+                }
+                if let Some(v) = str_field(&payload, "serverUsername") {
+                    cfg.server_username = v.trim().to_string();
+                }
+                if let Some(v) = str_field(&payload, "serverPassword") {
+                    if !v.is_empty() {
+                        cfg.server_password = v;
+                    }
+                }
+                if let Some(v) = bool_field(&payload, "scEnabled") {
+                    cfg.sc_enabled = v;
+                }
+                if let Some(v) = bool_field(&payload, "rimeEnabled") {
+                    cfg.rime_enabled = v;
+                }
+                if let Some(v) = str_field(&payload, "displayName") {
+                    if !v.trim().is_empty() {
+                        cfg.display_name = v.trim().to_string();
+                    }
+                }
+                if let Some(v) = str_field(&payload, "deviceId") {
+                    if is_valid_device_id(&v) {
+                        cfg.device_id = v.trim().to_string();
+                    }
+                }
+                if let Some(v) = u64_field(&payload, "rimeSyncIntervalMin") {
+                    cfg.rime_sync_interval_min = v.clamp(5, 1440);
+                }
+                if let Some(v) = str_field(&payload, "downloadsDir") {
+                    if !v.trim().is_empty() {
+                        cfg.downloads_dir = v.trim().to_string();
+                    }
+                }
+                cfg.resolve_defaults();
+                cfg.save_atomic(&state.config_path)?;
+            }
+            state.log("已通过设置中心保存同步配置");
+            push_toast("同步配置已保存");
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "test_server" => {
+            let ep = state.unified_endpoint();
+            if !ep.is_configured() {
+                return Err("请先填写统一后端主地址".to_string());
+            }
+            push_toast("正在测试服务器连通性…");
+            thread::spawn(move || {
+                let fo = EndpointFailover::new(ep);
+                let ok_sc = SyncClipboardClient::new(fo.config().clone(), 1024 * 1024)
+                    .and_then(|c| c.test_connection());
+                let ok_dav = WebDavClient::new(fo.config().clone())
+                    .and_then(|c| c.test_connection());
+                match (ok_sc, ok_dav) {
+                    (Ok(_), Ok(_)) => push_toast("服务器连通正常（剪贴板与 WebDAV 均可用）"),
+                    (Ok(_), Err(e)) => push_toast(format!("剪贴板可用，WebDAV 失败：{e}")),
+                    (Err(e), Ok(_)) => push_toast(format!("WebDAV 可用，剪贴板失败：{e}")),
+                    (Err(e1), Err(_)) => push_toast(format!("连接失败：{e1}")),
+                }
+            });
+            Ok(json!({}))
+        }
+        "refresh_inbox" => {
+            let st = state.clone();
+            let ep = state.webdav_endpoint();
+            let self_id = state.config.read().unwrap().device_id.clone();
+            thread::spawn(move || {
+                if let Ok(nodes) = TransferEngine::discover_nodes(&ep, &self_id) {
+                    *st.nodes.write().unwrap() = nodes;
+                }
+                if let Ok(list) = TransferEngine::list_incoming(&ep, &self_id) {
+                    *st.incoming.write().unwrap() = list;
+                }
+                push_toast("已刷新设备列表与收件箱");
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "pick_and_send_files" => {
+            let target = str_field(&payload, "targetNode").filter(|s| s != "__shared__");
+            let st = state.clone();
+            thread::spawn(move || {
+                let files = platform::pick_files_dialog();
+                if files.is_empty() {
+                    return;
+                }
+                let ep = st.webdav_endpoint();
+                let mut ok = 0usize;
+                for f in files {
+                    let p = std::path::Path::new(&f);
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("file.bin");
+                    if TransferEngine::send_file_to_target(&ep, p, fname, target.as_deref()).is_ok() {
+                        ok += 1;
+                    }
+                }
+                push_toast(format!("已发送 {ok} 个文件"));
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "send_queued_files" => {
+            let target = str_field(&payload, "targetNode").filter(|s| s != "__shared__");
+            let files: Vec<String> = state.queued_send_files.lock().unwrap().drain(..).collect();
+            let st = state.clone();
+            thread::spawn(move || {
+                let ep = st.webdav_endpoint();
+                let mut ok = 0usize;
+                for f in files {
+                    let p = std::path::Path::new(&f);
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("file.bin");
+                    if TransferEngine::send_file_to_target(&ep, p, fname, target.as_deref()).is_ok() {
+                        ok += 1;
+                    }
+                }
+                push_toast(format!("已发送 {ok} 个队列文件"));
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "download_incoming" => {
+            let remote = str_field(&payload, "remotePath").unwrap_or_default();
+            let ep = state.webdav_endpoint();
+            let dl = PathBuf::from(&state.config.read().unwrap().downloads_dir);
+            push_toast("正在下载文件…");
+            thread::spawn(move || {
+                let _ = fs::create_dir_all(&dl);
+                match TransferEngine::download_remote_file(&ep, &remote, &dl) {
+                    Ok((dst, _)) => {
+                        let name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                        push_toast(format!("已下载到接收目录：{name}"));
+                    }
+                    Err(e) => push_toast(format!("下载失败：{e}")),
+                }
+            });
+            Ok(json!({}))
+        }
+        "delete_incoming" => {
+            let remote = str_field(&payload, "remotePath").unwrap_or_default();
+            let st = state.clone();
+            let ep = state.webdav_endpoint();
+            thread::spawn(move || {
+                let _ = TransferEngine::delete_remote_file(&ep, &remote);
+                let self_id = st.config.read().unwrap().device_id.clone();
+                if let Ok(list) = TransferEngine::list_incoming(&ep, &self_id) {
+                    *st.incoming.write().unwrap() = list;
+                }
+                push_toast("已删除远端文件");
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "save_update_config" => {
+            {
+                let mut cfg = state.config.write().unwrap();
+                if let Some(v) = bool_field(&payload, "autoCheckUpdates") {
+                    cfg.auto_check_updates = v;
+                }
+                if let Some(v) = str_field(&payload, "updateManifestUrl") {
+                    cfg.update_manifest_url = v.trim().to_string();
+                }
+                cfg.save_atomic(&state.config_path)?;
+            }
+            push_toast("更新偏好已保存");
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "check_update_now" => {
+            let st = state.clone();
+            push_toast("正在检查更新…");
+            thread::spawn(move || {
+                let cfg = st.config.read().unwrap().clone();
+                let mut found_for_cache: Option<crate::updater::AvailableUpdate> = None;
+                let mut clear_skip = false;
+                match check_for_update(&cfg, true) {
+                    Ok(Some(upd)) => {
+                        let ver = upd.version.clone();
+                        found_for_cache = Some(upd.clone());
+                        clear_skip = true;
+                        *st.available_update.write().unwrap() = Some(upd);
+                        *st.update_status.write().unwrap() = format!("发现新版本 v{ver}");
+                        push_toast(format!("发现新版本 v{ver}"));
+                    }
+                    Ok(None) => {
+                        *st.available_update.write().unwrap() = None;
+                        *st.update_status.write().unwrap() =
+                            format!("当前 v{} 已是最新版本", current_app_version());
+                        push_toast("当前已是最新版本");
+                    }
+                    Err(e) => {
+                        *st.update_status.write().unwrap() = format!("检查失败：{e}");
+                        push_toast(format!("检查更新失败：{e}"));
+                    }
+                }
+                let mut cfg_w = st.config.write().unwrap();
+                cfg_w.last_update_check_ms = now_ms();
+                if clear_skip {
+                    cfg_w.skipped_update_version.clear();
+                }
+                cfg_w.cached_update = found_for_cache;
+                let _ = cfg_w.save_atomic(&st.config_path);
+                drop(cfg_w);
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "skip_update" => {
+            let ver = state
+                .available_update
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|u| u.version.clone())
+                .unwrap_or_default();
+            if !ver.is_empty() {
+                {
+                    let mut cfg = state.config.write().unwrap();
+                    cfg.skipped_update_version = ver.clone();
+                    cfg.cached_update = None;
+                    let _ = cfg.save_atomic(&state.config_path);
+                }
+                *state.available_update.write().unwrap() = None;
+                *state.update_status.write().unwrap() = format!("已跳过 v{ver}");
+                push_toast(format!("已跳过版本 v{ver}"));
+                push_snapshot(&state);
+            }
+            Ok(json!({}))
+        }
+        "cancel_update_download" => {
+            state.update_cancel.store(true, Ordering::Relaxed);
+            push_toast("正在取消下载…");
+            Ok(json!({}))
+        }
+        "download_and_install_update" => {
+            let Some(upd) = state.available_update.read().unwrap().clone() else {
+                return Err("当前暂无可用更新".to_string());
+            };
+            {
+                let mut dl = state.update_download_progress.write().unwrap();
+                if dl.is_some() {
+                    return Err("更新正在下载中".to_string());
+                }
+                *dl = Some(crate::updater::UpdateDownloadProgress {
+                    version: upd.version.clone(),
+                    downloaded_bytes: 0,
+                    total_bytes: upd.size,
+                    stage: "正在连接下载…".to_string(),
+                });
+            }
+            state.update_cancel.store(false, Ordering::Relaxed);
+            push_snapshot(&state);
+            let mirror = state.config.read().unwrap().model_mirror_prefix.clone();
+            let st = state.clone();
+            thread::spawn(move || {
+                let mut last_push = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now);
+                let mut last_stage = String::new();
+                let res = download_and_verify_installer(&upd, &mirror, &st.update_cancel, |p| {
+                    let stage_changed = p.stage != last_stage;
+                    if stage_changed {
+                        last_stage = p.stage.clone();
+                    }
+                    *st.update_download_progress.write().unwrap() = Some(p);
+                    if stage_changed || last_push.elapsed() >= std::time::Duration::from_millis(200)
+                    {
+                        last_push = std::time::Instant::now();
+                        push_snapshot(&st);
+                    }
+                });
+                *st.update_download_progress.write().unwrap() = None;
+                push_snapshot(&st);
+                match res {
+                    Ok(exe_path) => {
+                        push_toast("校验通过，正在启动安装程序…");
+                        match launch_windows_installer(&exe_path) {
+                            Ok(()) => {
+                                st.log(format!("已启动更新安装程序：{}", exe_path.display()));
+                                webview_window::request_quit_main_loop();
+                            }
+                            Err(e) => {
+                                push_toast(format!("启动安装程序失败：{e}"));
+                                push_snapshot(&st);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        push_toast(format!("更新下载失败：{e}"));
+                        push_snapshot(&st);
+                    }
+                }
+            });
+            Ok(json!({}))
+        }
+        "pull_large_now" => {
+            let st = state.clone();
+            push_toast("正在按需下载远端大文件…");
+            thread::spawn(move || {
+                let ep = st.sc_endpoint();
+                let max_b = st.config.read().unwrap().sc_auto_sync_max_bytes;
+                let cache_dir = st.sc_cache_dir();
+                let skip = std::collections::HashSet::new();
+                match SyncClipboardClient::new(ep, max_b)
+                    .and_then(|c| c.pull(None, true, &cache_dir, &skip, true))
+                {
+                    Ok(PullOutcome::Attachment {
+                        payload,
+                        local_file,
+                        hash,
+                        ..
+                    }) => {
+                        st.mark_pulled_hash(&hash);
+                        let name = local_file
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file.bin")
+                            .to_string();
+                        let size = fs::metadata(&local_file)
+                            .map(|m| m.len())
+                            .unwrap_or(payload.size);
+                        let dl = PathBuf::from(&st.config.read().unwrap().downloads_dir);
+                        let _ = fs::create_dir_all(&dl);
+                        let _ = fs::copy(&local_file, dl.join(&name));
+                        *st.pending_large.write().unwrap() = None;
+                        *st.cached_attachment.write().unwrap() = Some(CachedAttachment {
+                            file_name: name.clone(),
+                            local_path: local_file.to_string_lossy().to_string(),
+                            size,
+                            is_image: payload.is_image(),
+                            hash,
+                            updated_at_ms: now_ms(),
+                        });
+                        push_toast(format!("已下载大文件：{name}"));
+                    }
+                    Ok(_) => push_toast("远端暂无待下载大文件"),
+                    Err(e) => push_toast(format!("下载失败：{e}")),
+                }
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        _ => Err(format!("未知指令：{cmd}")),
+    }
+}

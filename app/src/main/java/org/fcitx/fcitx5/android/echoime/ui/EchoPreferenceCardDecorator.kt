@@ -27,10 +27,11 @@ import splitties.dimensions.dp
 class EchoPreferenceCardDecorator(context: Context) : RecyclerView.ItemDecoration() {
 
     private val sideInset = context.dp(14)
-    private val cornerRadius = context.dp(14f)
-    private val dividerInset = context.dp(16f)
-    private val categoryTopGap = context.dp(10)
-    private val cardBottomGap = context.dp(8)
+    private val cornerRadius = context.dp(16f)
+    private val dividerInsetNoIcon = context.dp(16f)
+    private val dividerInsetWithIcon = context.dp(66f)
+    private val categoryTopGap = context.dp(8)
+    private val cardBottomGap = context.dp(10)
 
     private val surfacePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -67,15 +68,19 @@ class EchoPreferenceCardDecorator(context: Context) : RecyclerView.ItemDecoratio
         outRect.right = sideInset
 
         val isCat = isCategoryPosition(adapter, pos)
-        if (isCat) {
+        val isStandalone = isStandaloneCardPosition(adapter, pos)
+        if (isStandalone) {
+            outRect.top = view.context.dp(6)
+            outRect.bottom = view.context.dp(6)
+        } else if (isCat) {
             outRect.top = if (pos == 0) contextDpTopFirst(view.context) else categoryTopGap
             outRect.bottom = 0
         } else {
-            val isFirst = pos == 0 || isCategoryPosition(adapter, pos - 1)
-            val isLast = pos == itemCount - 1 || isCategoryPosition(adapter, pos + 1)
+            val isFirst = pos == 0 || isNonCardPosition(adapter, pos - 1)
+            val isLast = pos == itemCount - 1 || isNonCardPosition(adapter, pos + 1)
             outRect.top = if (pos == 0) contextDpTopFirst(view.context) else 0
             outRect.bottom = if (isLast) cardBottomGap else 0
-            if (isFirst && pos > 0 && isCategoryPosition(adapter, pos - 1)) {
+            if (isFirst && pos > 0 && isNonCardPosition(adapter, pos - 1)) {
                 outRect.top = 0
             }
         }
@@ -95,7 +100,7 @@ class EchoPreferenceCardDecorator(context: Context) : RecyclerView.ItemDecoratio
         while (i < childCount) {
             val child = parent.getChildAt(i)
             val pos = parent.getChildAdapterPosition(child)
-            if (pos == RecyclerView.NO_POSITION || isCategoryPosition(adapter, pos)) {
+            if (pos == RecyclerView.NO_POSITION || isNonCardPosition(adapter, pos)) {
                 i++
                 continue
             }
@@ -110,7 +115,7 @@ class EchoPreferenceCardDecorator(context: Context) : RecyclerView.ItemDecoratio
             while (endIdx + 1 < childCount) {
                 val nextChild = parent.getChildAt(endIdx + 1)
                 val nextPos = parent.getChildAdapterPosition(nextChild)
-                if (nextPos == endPos + 1 && !isCategoryPosition(adapter, nextPos)) {
+                if (nextPos == endPos + 1 && !isNonCardPosition(adapter, nextPos)) {
                     endIdx++
                     endPos = nextPos
                     bottom = nextChild.bottom.toFloat() + nextChild.translationY
@@ -119,8 +124,8 @@ class EchoPreferenceCardDecorator(context: Context) : RecyclerView.ItemDecoratio
                 }
             }
 
-            val roundTop = startPos == 0 || isCategoryPosition(adapter, startPos - 1)
-            val roundBottom = endPos == itemCount - 1 || isCategoryPosition(adapter, endPos + 1)
+            val roundTop = startPos == 0 || isNonCardPosition(adapter, startPos - 1)
+            val roundBottom = endPos == itemCount - 1 || isNonCardPosition(adapter, endPos + 1)
 
             val topR = if (roundTop) cornerRadius else 0f
             val botR = if (roundBottom) cornerRadius else 0f
@@ -135,14 +140,20 @@ class EchoPreferenceCardDecorator(context: Context) : RecyclerView.ItemDecoratio
             canvas.drawPath(path, surfacePaint)
             canvas.drawPath(path, borderPaint)
 
-            // 卡片内部条目间绘制 16dp 缩进细分隔线
+            // 卡片内部条目间绘制智能缩进细分隔线（有图标时对齐标题左边缘）
             for (k in i until endIdx) {
                 val cur = parent.getChildAt(k)
+                val iconView = cur.findViewById<View>(android.R.id.icon)
+                val leftInset = if (iconView != null && iconView.visibility == View.VISIBLE) {
+                    dividerInsetWithIcon
+                } else {
+                    dividerInsetNoIcon
+                }
                 val lineY = cur.bottom.toFloat() + cur.translationY
                 canvas.drawRect(
-                    left + dividerInset,
+                    left + leftInset,
                     lineY - 1f,
-                    right - dividerInset,
+                    right - dividerInsetNoIcon,
                     lineY,
                     dividerPaint
                 )
@@ -159,5 +170,16 @@ class EchoPreferenceCardDecorator(context: Context) : RecyclerView.ItemDecoratio
         if (adapter !is PreferenceGroupAdapter) return false
         if (position < 0 || position >= adapter.itemCount) return false
         return adapter.getItem(position) is PreferenceCategory
+    }
+
+    @SuppressLint("RestrictedApi")
+    private fun isStandaloneCardPosition(adapter: RecyclerView.Adapter<*>?, position: Int): Boolean {
+        if (adapter !is PreferenceGroupAdapter) return false
+        if (position < 0 || position >= adapter.itemCount) return false
+        return adapter.getItem(position) is EchoHomeHeroPreference
+    }
+
+    private fun isNonCardPosition(adapter: RecyclerView.Adapter<*>?, position: Int): Boolean {
+        return isCategoryPosition(adapter, position) || isStandaloneCardPosition(adapter, position)
     }
 }

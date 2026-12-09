@@ -6,6 +6,9 @@
     <cache-path
         name="transfer"
         path="echoime_transfer/" />
+    <cache-path
+        name="updates"
+        path="echoime_updates/" />
     <external-files-path
         name="saved_pictures"
         path="Pictures/EchoIME/" />

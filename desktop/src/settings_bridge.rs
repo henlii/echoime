@@ -212,6 +212,40 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
     let available_update = state.available_update.read().unwrap().clone();
     let update_status = state.update_status.read().unwrap().clone();
 
+    let configured_models_json: Vec<Value> = cfg
+        .configured_models
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "name": m.name,
+                "kind": m.kind,
+                "providerId": m.provider_id,
+                "providerName": m.provider_name,
+                "baseUrl": m.base_url,
+                "backupUrl": m.backup_url,
+                "hasApiKey": !m.api_key.trim().is_empty(),
+                "apiKeyMask": mask_api_key(&m.api_key),
+                "model": m.model,
+                "language": m.language,
+                "timeoutSec": m.timeout_sec,
+            })
+        })
+        .collect();
+    let provider_templates_json: Vec<Value> = crate::ai_client::builtin_model_providers()
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "baseUrl": p.base_url,
+                "llmModels": p.llm_models,
+                "asrModels": p.asr_models,
+                "supportsAsr": p.supports_asr,
+                "note": p.note,
+            })
+        })
+        .collect();
     let providers_full = merged_model_providers(&cfg);
     let providers_json: Vec<Value> = providers_full
         .iter()
@@ -244,7 +278,13 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         .find(|p| p.id == cfg.active_asr_provider_id)
         .map(|p| p.name.clone())
         .unwrap_or_default();
-    let active_llm_summary = if cfg.llm_primary_url.trim().is_empty() {
+    let active_llm_summary = if let Some(m) = cfg
+        .configured_models
+        .iter()
+        .find(|m| m.id == cfg.selected_llm_model_id && m.kind == crate::ai_client::ModelKind::Llm)
+    {
+        m.name.clone()
+    } else if cfg.llm_primary_url.trim().is_empty() {
         "未配置".to_string()
     } else if !active_llm_provider_name.is_empty() {
         format!(
@@ -342,7 +382,7 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "imeShowFloatingBar": cfg.ime_show_floating_bar,
         "imeShowModePill": cfg.ime_show_mode_pill,
         "onboardingCompleted": cfg.onboarding_completed,
-        "autoCheckUpdates": cfg.auto_check_updates,
+        "autoUpdate": cfg.auto_update,
         "updateManifestUrl": cfg.update_manifest_url,
         "skippedUpdateVersion": cfg.skipped_update_version,
         "lastUpdateCheckMs": cfg.last_update_check_ms,
@@ -351,7 +391,11 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "roundCorner": wcfg.round_corner,
         "borderWidth": wcfg.border_width,
         "pageSize": wcfg.page_size,
+        "switchKey": wcfg.switch_key,
         "shiftMode": wcfg.shift_switch_mode,
+        "pageCommaPeriod": wcfg.page_comma_period,
+        "tradToggleHotkey": wcfg.trad_toggle_hotkey,
+        "punctToggleHotkey": wcfg.punct_toggle_hotkey,
     });
 
     json!({
@@ -392,6 +436,11 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "updateStatus": update_status,
         "updateDownload": update_dl,
         "providers": providers_json,
+        "configuredModels": configured_models_json,
+        "providerTemplates": provider_templates_json,
+        "selectedLlmModelId": cfg.selected_llm_model_id,
+        "selectedAsrModelId": cfg.selected_asr_model_id,
+        "selectedVoicePolishModelId": cfg.selected_voice_polish_model_id,
         "activeLlmProviderId": cfg.active_llm_provider_id,
         "activeAsrProviderId": cfg.active_asr_provider_id,
         "activeLlmSummary": active_llm_summary,
@@ -577,8 +626,20 @@ pub fn handle_command(
             if let Some(v) = u64_field(&payload, "pageSize") {
                 wcfg.page_size = (v as i32).clamp(3, 9);
             }
+            if let Some(v) = str_field(&payload, "switchKey") {
+                wcfg.switch_key = v;
+            }
             if let Some(v) = str_field(&payload, "shiftMode") {
                 wcfg.shift_switch_mode = v;
+            }
+            if let Some(v) = bool_field(&payload, "pageCommaPeriod") {
+                wcfg.page_comma_period = v;
+            }
+            if let Some(v) = str_field(&payload, "tradToggleHotkey") {
+                wcfg.trad_toggle_hotkey = v;
+            }
+            if let Some(v) = str_field(&payload, "punctToggleHotkey") {
+                wcfg.punct_toggle_hotkey = v;
             }
             let theme_id = {
                 let mut cfg = state.config.write().unwrap();
@@ -606,9 +667,17 @@ pub fn handle_command(
                 || wcfg.horizontal != old_wcfg.horizontal
                 || wcfg.font_point != old_wcfg.font_point
                 || wcfg.page_size != old_wcfg.page_size
-                || wcfg.shift_switch_mode != old_wcfg.shift_switch_mode;
+                || wcfg.switch_key != old_wcfg.switch_key
+                || wcfg.shift_switch_mode != old_wcfg.shift_switch_mode
+                || wcfg.page_comma_period != old_wcfg.page_comma_period
+                || wcfg.trad_toggle_hotkey != old_wcfg.trad_toggle_hotkey
+                || wcfg.punct_toggle_hotkey != old_wcfg.punct_toggle_hotkey;
             let need_rime_deploy = wcfg.page_size != old_wcfg.page_size
-                || wcfg.shift_switch_mode != old_wcfg.shift_switch_mode;
+                || wcfg.switch_key != old_wcfg.switch_key
+                || wcfg.shift_switch_mode != old_wcfg.shift_switch_mode
+                || wcfg.page_comma_period != old_wcfg.page_comma_period
+                || wcfg.trad_toggle_hotkey != old_wcfg.trad_toggle_hotkey
+                || wcfg.punct_toggle_hotkey != old_wcfg.punct_toggle_hotkey;
             if wcfg_changed {
                 let _ = save_weasel_config(&rime_dir, &WeaselAppearanceConfig { ..wcfg });
             }
@@ -666,6 +735,9 @@ pub fn handle_command(
                 }
                 if let Some(v) = str_field(&payload, "asrLanguage") {
                     cfg.asr_language = v;
+                }
+                if let Some(v) = str_field(&payload, "offlineAsrModelId") {
+                    cfg.offline_asr_model_id = v.trim().to_string();
                 }
                 if let Some(v) = bool_field(&payload, "llmPostProcessEnabled") {
                     cfg.llm_post_process_enabled = v;
@@ -953,10 +1025,231 @@ pub fn handle_command(
             });
             Ok(json!({}))
         }
+        "save_configured_model" => {
+            let raw_id = str_field(&payload, "id").unwrap_or_default().trim().to_string();
+            let kind_str = str_field(&payload, "kind").unwrap_or_else(|| "llm".into());
+            let kind = if kind_str.eq_ignore_ascii_case("asr") {
+                crate::ai_client::ModelKind::Asr
+            } else {
+                crate::ai_client::ModelKind::Llm
+            };
+            let provider_id = str_field(&payload, "providerId").unwrap_or_default().trim().to_string();
+            let provider_name = str_field(&payload, "providerName").unwrap_or_default().trim().to_string();
+            let base_url = str_field(&payload, "baseUrl").unwrap_or_default().trim().to_string();
+            let backup_url = str_field(&payload, "backupUrl").unwrap_or_default().trim().to_string();
+            let api_key_input = str_field(&payload, "apiKey").unwrap_or_default().trim().to_string();
+            let clear_key = bool_field(&payload, "clearApiKey").unwrap_or(false);
+            let copy_key_from_id = str_field(&payload, "copyKeyFromId").unwrap_or_default().trim().to_string();
+            let model = str_field(&payload, "model").unwrap_or_default().trim().to_string();
+            let language = str_field(&payload, "language")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "zh".to_string());
+            let timeout_sec = u64_field(&payload, "timeoutSec").unwrap_or(20).clamp(5, 120);
+            if base_url.is_empty() {
+                return Err("请填写 API 接口地址".to_string());
+            }
+            if model.is_empty() {
+                return Err("请填写或选择模型 ID".to_string());
+            }
+            let raw_name = str_field(&payload, "name").unwrap_or_default().trim().to_string();
+            let display_name = if !raw_name.is_empty() {
+                raw_name
+            } else if !provider_name.is_empty() {
+                format!("{provider_name} · {model}")
+            } else {
+                model.clone()
+            };
+            let saved_id = {
+                let mut cfg = state.config.write().unwrap();
+                let id = if raw_id.is_empty() {
+                    format!("mdl_{}", now_ms())
+                } else {
+                    raw_id
+                };
+                let existing_key = cfg
+                    .configured_models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(|m| m.api_key.clone())
+                    .unwrap_or_default();
+                let copied_key = if !copy_key_from_id.is_empty() {
+                    cfg.configured_models
+                        .iter()
+                        .find(|m| m.id == copy_key_from_id)
+                        .map(|m| m.api_key.clone())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let final_key = if clear_key {
+                    String::new()
+                } else if !api_key_input.is_empty() {
+                    api_key_input
+                } else if !copied_key.is_empty() {
+                    copied_key
+                } else {
+                    existing_key
+                };
+                let item = crate::ai_client::ConfiguredModel {
+                    id: id.clone(),
+                    name: display_name,
+                    kind,
+                    provider_id,
+                    provider_name,
+                    base_url,
+                    backup_url,
+                    api_key: final_key,
+                    model,
+                    language,
+                    timeout_sec,
+                };
+                if let Some(pos) = cfg.configured_models.iter().position(|m| m.id == id) {
+                    cfg.configured_models[pos] = item;
+                } else {
+                    cfg.configured_models.push(item);
+                }
+                crate::ai_client::sync_flat_fields_from_selection(&mut cfg);
+                cfg.save_atomic(&state.config_path)?;
+                id
+            };
+            push_toast("模型配置已保存");
+            push_snapshot(&state);
+            Ok(json!({ "id": saved_id }))
+        }
+        "delete_configured_model" => {
+            let id = str_field(&payload, "id").unwrap_or_default().trim().to_string();
+            if id.is_empty() {
+                return Err("缺少模型 ID".to_string());
+            }
+            {
+                let mut cfg = state.config.write().unwrap();
+                cfg.configured_models.retain(|m| m.id != id);
+                if cfg.selected_llm_model_id == id {
+                    cfg.selected_llm_model_id.clear();
+                    cfg.llm_primary_url.clear();
+                    cfg.llm_backup_url.clear();
+                    cfg.llm_api_key.clear();
+                    cfg.llm_model.clear();
+                }
+                if cfg.selected_asr_model_id == id {
+                    cfg.selected_asr_model_id.clear();
+                    cfg.asr_primary_url.clear();
+                    cfg.asr_backup_url.clear();
+                    cfg.asr_api_key.clear();
+                    cfg.asr_model.clear();
+                }
+                if cfg.selected_voice_polish_model_id == id {
+                    cfg.selected_voice_polish_model_id.clear();
+                }
+                cfg.save_atomic(&state.config_path)?;
+            }
+            push_toast("已删除模型配置");
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "select_usage_model" => {
+            let usage = str_field(&payload, "usage").unwrap_or_default();
+            let model_id = str_field(&payload, "modelId").unwrap_or_default().trim().to_string();
+            {
+                let mut cfg = state.config.write().unwrap();
+                match usage.as_str() {
+                    "llm" => {
+                        cfg.selected_llm_model_id = model_id;
+                        if cfg.selected_llm_model_id.is_empty() {
+                            cfg.llm_primary_url.clear();
+                            cfg.llm_backup_url.clear();
+                            cfg.llm_api_key.clear();
+                            cfg.llm_model.clear();
+                        }
+                    }
+                    "asr" => {
+                        cfg.selected_asr_model_id = model_id;
+                        if cfg.selected_asr_model_id.is_empty() {
+                            cfg.asr_primary_url.clear();
+                            cfg.asr_backup_url.clear();
+                            cfg.asr_api_key.clear();
+                            cfg.asr_model.clear();
+                        } else {
+                            cfg.asr_mode = "online".to_string();
+                        }
+                    }
+                    "voice_polish" => {
+                        cfg.selected_voice_polish_model_id = model_id;
+                    }
+                    _ => return Err("未知的模型使用场景".to_string()),
+                }
+                crate::ai_client::sync_flat_fields_from_selection(&mut cfg);
+                cfg.save_atomic(&state.config_path)?;
+            }
+            push_toast("已更新使用模型");
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "test_configured_model" => {
+            let id = str_field(&payload, "id").unwrap_or_default().trim().to_string();
+            let copy_key_from_id = str_field(&payload, "copyKeyFromId").unwrap_or_default().trim().to_string();
+            let kind_str = str_field(&payload, "kind").unwrap_or_else(|| "llm".into());
+            let kind = if kind_str.eq_ignore_ascii_case("asr") {
+                crate::ai_client::ModelKind::Asr
+            } else {
+                crate::ai_client::ModelKind::Llm
+            };
+            let base_url = str_field(&payload, "baseUrl").unwrap_or_default().trim().to_string();
+            let backup_url = str_field(&payload, "backupUrl").unwrap_or_default().trim().to_string();
+            let key_input = str_field(&payload, "apiKey").unwrap_or_default().trim().to_string();
+            let clear_key = bool_field(&payload, "clearApiKey").unwrap_or(false);
+            let model = str_field(&payload, "model").unwrap_or_default().trim().to_string();
+            let timeout_sec = u64_field(&payload, "timeoutSec").unwrap_or(20).clamp(5, 120);
+            if base_url.is_empty() {
+                return Err("请先填写 API 接口地址".to_string());
+            }
+            let api_key = {
+                let cfg = state.config.read().unwrap();
+                if clear_key {
+                    String::new()
+                } else if !key_input.is_empty() {
+                    key_input
+                } else if !copy_key_from_id.is_empty() {
+                    cfg.configured_models
+                        .iter()
+                        .find(|m| m.id == copy_key_from_id)
+                        .map(|m| m.api_key.clone())
+                        .unwrap_or_default()
+                } else {
+                    cfg.configured_models
+                        .iter()
+                        .find(|m| m.id == id)
+                        .map(|m| m.api_key.clone())
+                        .unwrap_or_default()
+                }
+            };
+            push_toast(if kind == crate::ai_client::ModelKind::Asr {
+                "正在测试语音模型连通性…"
+            } else {
+                "正在测试大模型连通性…"
+            });
+            thread::spawn(move || {
+                match crate::ai_client::test_configured_model_endpoint(
+                    kind,
+                    &base_url,
+                    &backup_url,
+                    &api_key,
+                    &model,
+                    timeout_sec,
+                ) {
+                    Ok(m) => push_toast(m),
+                    Err(e) => push_toast(format!("连通测试失败：{e}")),
+                }
+            });
+            Ok(json!({}))
+        }
         "fetch_provider_models" => {
             let request_id = str_field(&payload, "requestId").unwrap_or_default();
             let provider_key = str_field(&payload, "providerKey").unwrap_or_default();
             let id = str_field(&payload, "providerId").unwrap_or_default().trim().to_string();
+            let model_id = str_field(&payload, "modelId").unwrap_or_default().trim().to_string();
+            let copy_key_from_id = str_field(&payload, "copyKeyFromId").unwrap_or_default().trim().to_string();
             let base_override = str_field(&payload, "baseUrl").unwrap_or_default().trim().to_string();
             let backup_override = str_field(&payload, "backupUrl").unwrap_or_default().trim().to_string();
             let key_override = str_field(&payload, "apiKey").unwrap_or_default().trim().to_string();
@@ -966,6 +1259,21 @@ pub fn handle_command(
             let cfg = state.config.read().unwrap().clone();
             let merged = merged_model_providers(&cfg);
             let prov = merged.into_iter().find(|p| p.id == id);
+            let saved_model_key = if !copy_key_from_id.is_empty() {
+                cfg.configured_models
+                    .iter()
+                    .find(|m| m.id == copy_key_from_id)
+                    .map(|m| m.api_key.clone())
+                    .unwrap_or_default()
+            } else if !model_id.is_empty() {
+                cfg.configured_models
+                    .iter()
+                    .find(|m| m.id == model_id)
+                    .map(|m| m.api_key.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let base_url = if !base_override.is_empty() {
                 base_override
             } else {
@@ -980,6 +1288,8 @@ pub fn handle_command(
                 String::new()
             } else if !key_override.is_empty() {
                 key_override
+            } else if !saved_model_key.is_empty() {
+                saved_model_key
             } else {
                 prov.as_ref().map(|p| p.api_key.clone()).unwrap_or_default()
             };
@@ -1193,6 +1503,24 @@ pub fn handle_command(
                     if !profile.model_mirror_prefix.trim().is_empty() {
                         cfg.model_mirror_prefix = profile.model_mirror_prefix;
                     }
+                    for incoming in profile.configured_models {
+                        if let Some(pos) = cfg.configured_models.iter().position(|m| {
+                            m.id == incoming.id
+                                || (m.kind == incoming.kind
+                                    && m.base_url.eq_ignore_ascii_case(&incoming.base_url)
+                                    && m.model == incoming.model)
+                        }) {
+                            let existing_key = cfg.configured_models[pos].api_key.clone();
+                            let mut merged = incoming;
+                            if merged.api_key.trim().is_empty() && !existing_key.trim().is_empty() {
+                                merged.api_key = existing_key;
+                            }
+                            cfg.configured_models[pos] = merged;
+                        } else {
+                            cfg.configured_models.push(incoming);
+                        }
+                    }
+                    crate::ai_client::sync_flat_fields_from_selection(&mut cfg);
                     let _ = cfg.save_atomic(&st.config_path);
                     drop(cfg);
                     push_toast("已从云端拉取 AI 模型配置");
@@ -1471,8 +1799,8 @@ pub fn handle_command(
         "save_update_config" => {
             {
                 let mut cfg = state.config.write().unwrap();
-                if let Some(v) = bool_field(&payload, "autoCheckUpdates") {
-                    cfg.auto_check_updates = v;
+                if let Some(v) = bool_field(&payload, "autoUpdate") {
+                    cfg.auto_update = v;
                 }
                 if let Some(v) = str_field(&payload, "updateManifestUrl") {
                     cfg.update_manifest_url = v.trim().to_string();
@@ -1591,7 +1919,9 @@ pub fn handle_command(
                 match res {
                     Ok(exe_path) => {
                         push_toast("校验通过，正在启动安装程序…");
-                        match launch_windows_installer(&exe_path) {
+                        let launch_res = crate::updater::try_trigger_silent_update_task(&upd, &exe_path)
+                            .or_else(|_| launch_windows_installer(&exe_path));
+                        match launch_res {
                             Ok(()) => {
                                 st.log(format!("已启动更新安装程序：{}", exe_path.display()));
                                 webview_window::request_quit_main_loop();

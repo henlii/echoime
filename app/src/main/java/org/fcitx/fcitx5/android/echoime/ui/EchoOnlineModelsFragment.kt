@@ -8,8 +8,8 @@ import android.os.Bundle
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
-import android.view.Gravity
 import android.view.View
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -18,161 +18,120 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
 import androidx.preference.Preference
+import androidx.preference.PreferenceCategory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.echoime.ai.EchoAsrClient
+import org.fcitx.fcitx5.android.echoime.ai.EchoConfiguredModel
+import org.fcitx.fcitx5.android.echoime.ai.EchoConfiguredModelStore
 import org.fcitx.fcitx5.android.echoime.ai.EchoLlmClient
+import org.fcitx.fcitx5.android.echoime.ai.EchoModelKind
 import org.fcitx.fcitx5.android.echoime.ai.EchoModelProvider
 import org.fcitx.fcitx5.android.echoime.ai.EchoModelProviderCatalog
-import org.fcitx.fcitx5.android.echoime.ai.EchoModelProviderStore
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
 import org.fcitx.fcitx5.android.utils.toast
 import splitties.dimensions.dp
 
 /**
- * EchoIME 模型与服务商（Provider）独立配置页：
- * 与桌面端统一对齐，内置 11 家常用 OpenAI 兼容服务商，支持自定义 Provider、
- * 独立保存各自 API Key、一键设为默认 LLM / ASR 与连通性测试。
+ * 纯模型配置页：仅管理已配置的模型列表（每条对应一个供应商的一个模型），不含使用配置。
+ * 具体功能（语音识别、AI 润色、AI 助手、云端预测）在各自使用处直接选择此处配好的模型。
  */
 class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
 
     private val voicePrefs get() = AppPrefs.getInstance().echoVoice
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+        preferenceScreen = preferenceManager.createPreferenceScreen(requireContext())
         rebuildScreen()
     }
 
     override fun onResume() {
         super.onResume()
-        if (isAdded) rebuildScreen()
+        rebuildScreen()
     }
 
     private fun rebuildScreen() {
         val ctx = context ?: return
-        val providers = EchoModelProviderStore.loadAll(voicePrefs)
-        val activeLlmId = voicePrefs.activeLlmProviderId.getValue()
-        val activeAsrId = voicePrefs.activeAsrProviderId.getValue()
+        val screen = preferenceScreen ?: return
+        screen.removeAll()
 
-        preferenceScreen = preferenceManager.createPreferenceScreen(ctx).apply {
-            addHelpCategory(R.string.echo_online_models, EchoHelpCatalog.ONLINE_MODELS) {
-                addPreference(
-                    Preference(ctx).apply {
-                        isIconSpaceReserved = false
-                        isSingleLineTitle = false
-                        title = "默认大模型（LLM）"
-                        summary = EchoModelProviderStore.describeActiveLlm(voicePrefs)
-                        setOnPreferenceClickListener {
-                            showQuickTestOrSwitch(isAsr = false, providers = providers)
-                            true
-                        }
-                    }
-                )
-                addPreference(
-                    Preference(ctx).apply {
-                        isIconSpaceReserved = false
-                        isSingleLineTitle = false
-                        title = "默认语音识别（ASR）"
-                        summary = EchoModelProviderStore.describeActiveAsr(voicePrefs)
-                        setOnPreferenceClickListener {
-                            showQuickTestOrSwitch(isAsr = true, providers = providers)
-                            true
-                        }
-                    }
-                )
-            }
+        val models = EchoConfiguredModelStore.loadAll(voicePrefs)
 
-            addHelpCategory(R.string.echo_voice_asr_category, EchoHelpCatalog.VOICE_LLM) {
-                title = "模型服务商（Providers）"
-                addPreference(
-                    Preference(ctx).apply {
-                        isIconSpaceReserved = false
-                        title = "+ 添加自定义 Provider"
-                        summary = "任意 OpenAI 兼容中转站、OneAPI、vLLM 或私有网关"
-                        setOnPreferenceClickListener {
-                            showProviderEditor(existing = null)
-                            true
-                        }
-                    }
-                )
-
-                for (p in providers) {
-                    val tags = buildList {
-                        if (p.id == activeLlmId) add("默认 LLM")
-                        if (p.id == activeAsrId) add("默认语音")
-                        if (p.apiKey.isNotBlank()) add("已配 Key")
-                        if (p.supportsAsr) add("支持语音")
-                        if (!p.builtIn) add("自定义")
-                    }
-                    val tagLine = if (tags.isNotEmpty()) "${tags.joinToString(" · ")}\n" else ""
-                    addPreference(
-                        Preference(ctx).apply {
-                            isIconSpaceReserved = false
-                            isSingleLineTitle = false
-                            title = p.name
-                            summary = "$tagLine${p.baseUrl}"
-                            setOnPreferenceClickListener {
-                                showProviderEditor(existing = p)
-                                true
-                            }
-                        }
-                    )
+        val actionCat = PreferenceCategory(ctx).apply {
+            isIconSpaceReserved = false
+            title = "模型配置（每条对应一个供应商的一个模型）"
+        }
+        screen.addPreference(actionCat)
+        actionCat.addPreference(
+            Preference(ctx).apply {
+                isIconSpaceReserved = false
+                isSingleLineTitle = false
+                title = "+ 添加模型"
+                summary = "支持内置常用供应商模板快填、在线拉取模型列表或自定义 OpenAI 兼容接口"
+                setOnPreferenceClickListener {
+                    showModelEditor(null)
+                    true
                 }
             }
+        )
+
+        val listCat = PreferenceCategory(ctx).apply {
+            isIconSpaceReserved = false
+            title = "已配置的模型（${models.size}）"
+        }
+        screen.addPreference(listCat)
+
+        if (models.isEmpty()) {
+            listCat.addPreference(
+                Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSelectable = false
+                    title = "暂无已配置模型"
+                    summary = "点击上方「+ 添加模型」新增大模型或在线语音模型，配置完成后可在语音与 AI 设置中直接选用"
+                }
+            )
+            return
+        }
+
+        models.forEach { item ->
+            val kindTag = if (item.kind == EchoModelKind.ASR) "[语音 ASR]" else "[大模型 LLM]"
+            val keyHint = if (item.apiKey.isNotBlank()) {
+                "Key ${EchoModelProviderCatalog.maskApiKey(item.apiKey)}"
+            } else {
+                "无 Key"
+            }
+            val providerPrefix = item.providerName.takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
+            listCat.addPreference(
+                Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "$kindTag ${item.name}"
+                    summary = "$providerPrefix${item.model} · $keyHint"
+                    setOnPreferenceClickListener {
+                        showModelEditor(item)
+                        true
+                    }
+                }
+            )
         }
     }
 
-    private fun showQuickTestOrSwitch(isAsr: Boolean, providers: List<EchoModelProvider>) {
-        val ctx = context ?: return
-        val items = arrayOf(
-            if (isAsr) "测试当前语音接口连通性" else "测试当前大模型接口连通性",
-            "从服务商列表快速切换"
-        )
-        AlertDialog.Builder(ctx)
-            .setTitle(if (isAsr) "当前语音识别（ASR）" else "当前大模型（LLM）")
-            .setItems(items) { _, which ->
-                if (which == 0) {
-                    runConnectivityTest(
-                        baseUrl = if (isAsr) voicePrefs.asrPrimaryUrl.getValue() else voicePrefs.llmPrimaryUrl.getValue(),
-                        backupUrl = if (isAsr) voicePrefs.asrBackupUrl.getValue() else voicePrefs.llmBackupUrl.getValue(),
-                        apiKey = if (isAsr) voicePrefs.asrApiKey.getValue() else voicePrefs.llmApiKey.getValue(),
-                        timeoutSec = if (isAsr) voicePrefs.asrTimeoutSec.getValue() else voicePrefs.llmTimeoutSec.getValue(),
-                        isAsr = isAsr
-                    )
-                } else {
-                    val candidates = if (isAsr) providers.filter { it.supportsAsr } else providers
-                    val labels = candidates.map {
-                        val mark = if (it.apiKey.isNotBlank()) "（已配 Key）" else ""
-                        "${it.name}$mark"
-                    }.toTypedArray()
-                    AlertDialog.Builder(ctx)
-                        .setTitle(if (isAsr) "选择语音服务商" else "选择大模型服务商")
-                        .setItems(labels) { _, idx ->
-                            showProviderEditor(existing = candidates[idx])
-                        }
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .show()
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
-
-    private fun showProviderEditor(existing: EchoModelProvider?) {
-        val ctx = context ?: return
+    private fun showModelEditor(existing: EchoConfiguredModel?) {
+        val ctx = requireContext()
         val isNew = existing == null
-        val activeLlmId = voicePrefs.activeLlmProviderId.getValue()
-        val activeAsrId = voicePrefs.activeAsrProviderId.getValue()
+        val allModels = EchoConfiguredModelStore.loadAll(voicePrefs)
+        val templates = EchoModelProviderCatalog.BUILTIN_PROVIDERS
 
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(ctx.dp(20), ctx.dp(12), ctx.dp(20), ctx.dp(8))
+            setPadding(ctx.dp(20), ctx.dp(12), ctx.dp(20), ctx.dp(6))
         }
 
         fun addLabel(text: String) {
@@ -185,482 +144,385 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
             )
         }
 
+        // 1. 模型类型
+        addLabel("模型类型")
+        val kindSpinner = Spinner(ctx).apply {
+            adapter = ArrayAdapter(
+                ctx,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("大模型（LLM）", "语音识别（ASR）")
+            )
+            setSelection(if (existing?.kind == EchoModelKind.ASR) 1 else 0)
+        }
+        root.addView(kindSpinner)
+
+        // 2. 常用供应商模板快填
+        addLabel("常用供应商模板（可选，点选自动填充地址）")
+        val templateNames = listOf("自定义 / 不使用模板") + templates.map { it.name }
+        val templateSpinner = Spinner(ctx).apply {
+            adapter = ArrayAdapter(ctx, android.R.layout.simple_spinner_dropdown_item, templateNames)
+            val initIdx = existing?.providerId?.let { pid ->
+                templates.indexOfFirst { it.id == pid }.takeIf { it >= 0 }?.plus(1)
+            } ?: 0
+            setSelection(initIdx)
+        }
+        root.addView(templateSpinner)
+
+        addLabel("供应商名称")
+        val providerNameInput = EditText(ctx).apply {
+            hint = "如：硅基流动 / DeepSeek / 自建网关"
+            setText(existing?.providerName.orEmpty())
+        }
+        root.addView(providerNameInput)
+
+        addLabel("配置备注名（可选，留空自动用「供应商 · 模型」）")
         val nameInput = EditText(ctx).apply {
-            hint = "例如：我的 OneAPI / 公司网关"
+            hint = "例如：硅基流动 · Qwen2.5"
             setText(existing?.name.orEmpty())
-            isSingleLine = true
         }
-        if (isNew || !existing!!.builtIn) {
-            addLabel("服务商名称")
-            root.addView(nameInput)
-        }
+        root.addView(nameInput)
 
         addLabel("API 接口地址（Base URL）")
-        val baseUrlInput = EditText(ctx).apply {
+        val urlInput = EditText(ctx).apply {
             hint = "https://api.example.com/v1"
-            setText(existing?.baseUrl.orEmpty())
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            isSingleLine = true
+            setText(existing?.baseUrl.orEmpty())
         }
-        root.addView(baseUrlInput)
+        root.addView(urlInput)
 
-        addLabel("API Key")
-        val hasSavedKey = existing?.apiKey?.isNotBlank() == true
-        val apiKeyInput = EditText(ctx).apply {
-            hint = if (hasSavedKey) {
-                "已保存（${EchoModelProviderCatalog.maskApiKey(existing!!.apiKey)}），留空保持不变"
+        addLabel("备用地址（可选）")
+        val backupUrlInput = EditText(ctx).apply {
+            hint = "主地址不可达时自动切换"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(existing?.backupUrl.orEmpty())
+        }
+        root.addView(backupUrlInput)
+
+        addLabel("API Key（本地 Ollama 可留空）")
+        val keyInput = EditText(ctx).apply {
+            hint = if (!isNew && existing!!.apiKey.isNotBlank()) {
+                "已保存（${EchoModelProviderCatalog.maskApiKey(existing.apiKey)}），留空保持不变"
             } else {
-                "输入 API Key（本地 Ollama 可留空）"
+                "输入 API Key"
             }
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            isSingleLine = true
         }
-        root.addView(apiKeyInput)
+        root.addView(keyInput)
 
-        val clearKeyCheck = CheckBox(ctx).apply {
-            text = "清除已保存的 API Key"
-            visibility = if (hasSavedKey) View.VISIBLE else View.GONE
+        // 同 Base URL 一键复用已有 Key 按钮
+        var reusedKey: String? = null
+        val reuseKeyBtn = Button(ctx).apply {
+            textSize = 12f
+            visibility = View.GONE
         }
-        root.addView(clearKeyCheck)
+        root.addView(reuseKeyBtn)
 
-        val backupUrlInput = EditText(ctx).apply {
-            hint = "留空不启用主备切换"
-            setText(existing?.backupUrl.orEmpty())
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            isSingleLine = true
-        }
-
-        var cachedRemoteModels: List<String>? = null
-        var cachedFetchSig = ""
-
-        fun resolveCurrentEndpoint(): Triple<String, String, String>? {
-            val url = baseUrlInput.text.toString().trim()
-            if (url.isEmpty()) {
-                ctx.toast("请先填写 API 接口地址")
-                return null
+        fun refreshReuseKeyHint() {
+            val u = urlInput.text.toString().trim()
+            val match = if (u.isNotEmpty()) {
+                allModels.firstOrNull {
+                    it.apiKey.isNotBlank() &&
+                        it.baseUrl.equals(u, ignoreCase = true) &&
+                        (isNew || it.id != existing?.id)
+                }
+            } else null
+            if (match != null) {
+                reuseKeyBtn.visibility = View.VISIBLE
+                reuseKeyBtn.text = if (reusedKey != null) {
+                    "已复用「${match.name}」的 API Key"
+                } else {
+                    "复用「${match.name}」的 API Key"
+                }
+                reuseKeyBtn.setOnClickListener {
+                    reusedKey = match.apiKey
+                    keyInput.setText("")
+                    keyInput.hint = "已选用「${match.name}」的 API Key"
+                    reuseKeyBtn.text = "已复用「${match.name}」的 API Key"
+                }
+            } else {
+                reuseKeyBtn.visibility = View.GONE
             }
-            val finalKey = when {
-                clearKeyCheck.isChecked -> ""
-                apiKeyInput.text.toString().trim().isNotEmpty() -> apiKeyInput.text.toString().trim()
-                else -> existing?.apiKey.orEmpty()
+        }
+        refreshReuseKeyHint()
+        urlInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                reusedKey = null
+                refreshReuseKeyHint()
             }
-            return Triple(url, backupUrlInput.text.toString().trim(), finalKey)
+        })
+
+        fun resolveCurrentKey(): String {
+            val typed = keyInput.text.toString().trim()
+            return when {
+                typed.isNotEmpty() -> typed
+                reusedKey != null -> reusedKey!!
+                !isNew -> existing!!.apiKey
+                else -> ""
+            }
         }
 
-        fun openRemoteModelPicker(
-            models: List<String>,
-            isAsr: Boolean,
-            targetInput: EditText,
-            onRefresh: () -> Unit
-        ) {
+        // 模型 ID + 获取模型按钮
+        val modelHeaderRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, ctx.dp(10), 0, ctx.dp(2))
+        }
+        modelHeaderRow.addView(
+            TextView(ctx).apply {
+                text = "模型 ID"
+                textSize = 12.5f
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val fetchBtn = Button(ctx).apply {
+            text = "获取模型"
+            textSize = 12f
+        }
+        modelHeaderRow.addView(fetchBtn)
+        root.addView(modelHeaderRow)
+
+        val modelInput = EditText(ctx).apply {
+            hint = "如 deepseek-chat 或 FunAudioLLM/SenseVoiceSmall"
+            setText(existing?.model.orEmpty())
+        }
+        root.addView(modelInput)
+
+        val chipContainer = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        val chipScroll = HorizontalScrollView(ctx).apply { addView(chipContainer) }
+        root.addView(chipScroll)
+
+        fun refreshTemplateChips(tpl: EchoModelProvider?, isAsr: Boolean) {
+            chipContainer.removeAllViews()
+            val list = if (isAsr) tpl?.asrModels.orEmpty() else tpl?.llmModels.orEmpty()
+            chipScroll.visibility = if (list.isEmpty()) View.GONE else View.VISIBLE
+            list.forEach { m ->
+                chipContainer.addView(
+                    Button(ctx).apply {
+                        text = m
+                        textSize = 11.5f
+                        setOnClickListener { modelInput.setText(m) }
+                    }
+                )
+            }
+        }
+
+        val langLabel = TextView(ctx).apply {
+            text = "语音识别语言（如 zh / en / auto）"
+            textSize = 12.5f
+            setPadding(0, ctx.dp(8), 0, ctx.dp(2))
+        }
+        val langInput = EditText(ctx).apply {
+            setText(existing?.language ?: "zh")
+        }
+        root.addView(langLabel)
+        root.addView(langInput)
+
+        fun updateAsrVisibility() {
+            val isAsr = kindSpinner.selectedItemPosition == 1
+            langLabel.visibility = if (isAsr) View.VISIBLE else View.GONE
+            langInput.visibility = if (isAsr) View.VISIBLE else View.GONE
+            val tplIdx = templateSpinner.selectedItemPosition - 1
+            refreshTemplateChips(templates.getOrNull(tplIdx), isAsr)
+        }
+        updateAsrVisibility()
+
+        kindSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                updateAsrVisibility()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
+        var initialTemplateSkip = true
+        templateSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                if (initialTemplateSkip) {
+                    initialTemplateSkip = false
+                    updateAsrVisibility()
+                    return
+                }
+                val tpl = templates.getOrNull(pos - 1) ?: run {
+                    updateAsrVisibility()
+                    return
+                }
+                providerNameInput.setText(tpl.name)
+                urlInput.setText(tpl.baseUrl)
+                val isAsr = kindSpinner.selectedItemPosition == 1
+                val suggested = if (isAsr) tpl.asrModels.firstOrNull() else tpl.llmModels.firstOrNull()
+                if (!suggested.isNullOrBlank() && (isNew || modelInput.text.isBlank())) {
+                    modelInput.setText(suggested)
+                }
+                refreshTemplateChips(tpl, isAsr)
+                refreshReuseKeyHint()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
+        // 在线拉取 /models 弹窗
+        val fetchedCache = mutableMapOf<String, List<String>>()
+        fun showRemoteModelsPicker(models: List<String>, isAsr: Boolean) {
             val pickerRoot = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(ctx.dp(16), ctx.dp(10), ctx.dp(16), ctx.dp(4))
+                setPadding(ctx.dp(16), ctx.dp(8), ctx.dp(16), ctx.dp(4))
             }
             val searchInput = EditText(ctx).apply {
-                hint = if (isAsr) "搜索语音模型名，如 whisper / sensevoice…" else "搜索模型名，如 qwen / deepseek / gpt…"
-                isSingleLine = true
+                hint = if (isAsr) "搜索语音模型，如 whisper / sensevoice…" else "搜索模型，如 qwen / deepseek / gpt…"
             }
             pickerRoot.addView(searchInput)
-
             val audioCount = models.count { EchoLlmClient.isLikelyAsrModel(it) }
-            val onlyAsrCheck = CheckBox(ctx).apply {
+            val asrOnlyCheck = CheckBox(ctx).apply {
                 text = "仅看语音模型（$audioCount / ${models.size}）"
                 isChecked = isAsr && audioCount > 0
                 visibility = if (isAsr && audioCount > 0) View.VISIBLE else View.GONE
             }
-            pickerRoot.addView(onlyAsrCheck)
-
-            val countLabel = TextView(ctx).apply {
-                textSize = 12f
-                setPadding(0, ctx.dp(4), 0, ctx.dp(4))
-            }
-            pickerRoot.addView(countLabel)
-
-            val displayed = ArrayList<String>()
-            val adapter = ArrayAdapter(ctx, android.R.layout.simple_list_item_1, displayed)
-            val listView = ListView(ctx).apply {
-                this.adapter = adapter
-            }
+            pickerRoot.addView(asrOnlyCheck)
+            val filtered = mutableListOf<String>()
+            val adapter = ArrayAdapter(ctx, android.R.layout.simple_list_item_1, filtered)
+            val listView = ListView(ctx).apply { this.adapter = adapter }
             pickerRoot.addView(
                 listView,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    ctx.dp(320)
-                )
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ctx.dp(300))
             )
-
             fun applyFilter() {
                 val q = searchInput.text.toString().trim().lowercase()
-                val base = if (onlyAsrCheck.visibility == View.VISIBLE && onlyAsrCheck.isChecked) {
+                val base = if (asrOnlyCheck.visibility == View.VISIBLE && asrOnlyCheck.isChecked) {
                     models.filter { EchoLlmClient.isLikelyAsrModel(it) }
-                } else {
-                    models
-                }
-                val filtered = if (q.isEmpty()) base else base.filter { it.lowercase().contains(q) }
-                displayed.clear()
-                displayed.addAll(filtered)
+                } else models
+                filtered.clear()
+                filtered.addAll(if (q.isEmpty()) base else base.filter { it.lowercase().contains(q) })
                 adapter.notifyDataSetChanged()
-                countLabel.text = "共 ${models.size} 个模型，当前匹配 ${filtered.size} 个"
             }
-
             applyFilter()
             searchInput.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = applyFilter()
-                override fun afterTextChanged(s: Editable?) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) = applyFilter()
             })
-            onlyAsrCheck.setOnCheckedChangeListener { _, _ -> applyFilter() }
-
-            lateinit var pickerDialog: AlertDialog
-            listView.setOnItemClickListener { _, _, position, _ ->
-                val chosen = displayed.getOrNull(position) ?: return@setOnItemClickListener
-                targetInput.setText(chosen)
-                pickerDialog.dismiss()
-            }
-
-            pickerDialog = AlertDialog.Builder(ctx)
-                .setTitle(if (isAsr) "选择语音模型（ASR）" else "选择大模型（LLM）")
+            asrOnlyCheck.setOnCheckedChangeListener { _, _ -> applyFilter() }
+            val pickerDialog = AlertDialog.Builder(ctx)
+                .setTitle("选择模型（共 ${models.size} 个）")
                 .setView(pickerRoot)
-                .setNeutralButton("刷新列表") { _, _ -> onRefresh() }
                 .setNegativeButton(android.R.string.cancel, null)
                 .create()
+            listView.setOnItemClickListener { _, _, pos, _ ->
+                filtered.getOrNull(pos)?.let { modelInput.setText(it) }
+                pickerDialog.dismiss()
+            }
             pickerDialog.show()
         }
 
-        fun triggerFetchModels(triggerBtn: Button, isAsr: Boolean, targetInput: EditText, forceRefresh: Boolean = false) {
-            val (url, backup, key) = resolveCurrentEndpoint() ?: return
-            val sig = "$url|$backup|${key.hashCode()}"
-            val cached = cachedRemoteModels
-            if (!forceRefresh && cached != null && cachedFetchSig == sig) {
-                openRemoteModelPicker(cached, isAsr, targetInput) {
-                    triggerFetchModels(triggerBtn, isAsr, targetInput, forceRefresh = true)
-                }
-                return
+        fetchBtn.setOnClickListener {
+            val url = urlInput.text.toString().trim()
+            if (url.isEmpty()) {
+                ctx.toast("请先填写 API 接口地址")
+                return@setOnClickListener
             }
-            val originText = triggerBtn.text
-            triggerBtn.isEnabled = false
-            triggerBtn.text = "拉取中…"
+            val backup = backupUrlInput.text.toString().trim()
+            val key = resolveCurrentKey()
+            val isAsr = kindSpinner.selectedItemPosition == 1
+            val cacheKey = "$url|$backup|${key.hashCode()}"
+            fetchedCache[cacheKey]?.let { cached ->
+                showRemoteModelsPicker(cached, isAsr)
+                return@setOnClickListener
+            }
+            fetchBtn.isEnabled = false
+            fetchBtn.text = "获取中…"
             viewLifecycleOwner.lifecycleScope.launch {
                 val res = withContext(Dispatchers.IO) {
                     EchoLlmClient(
                         primaryUrl = url,
                         backupUrl = backup,
                         apiKey = key,
-                        timeoutSec = existing?.timeoutSec ?: 20
+                        timeoutSec = 20
                     ).fetchModels()
                 }
-                val liveCtx = this@EchoOnlineModelsFragment.context ?: return@launch
-                triggerBtn.isEnabled = true
-                triggerBtn.text = originText
+                fetchBtn.isEnabled = true
+                fetchBtn.text = "获取模型"
                 res.onSuccess { list ->
-                    cachedRemoteModels = list
-                    cachedFetchSig = sig
-                    liveCtx.toast("已获取 ${list.size} 个模型")
-                    openRemoteModelPicker(list, isAsr, targetInput) {
-                        triggerFetchModels(triggerBtn, isAsr, targetInput, forceRefresh = true)
-                    }
+                    fetchedCache[cacheKey] = list
+                    context?.toast("已获取 ${list.size} 个模型")
+                    showRemoteModelsPicker(list, isAsr)
                 }.onFailure { err ->
-                    liveCtx.toast("获取模型列表失败：${err.message ?: "网络异常"}")
+                    context?.toast("获取模型失败：${err.message ?: "网络异常"}")
                 }
             }
         }
 
-        val llmModelInput = EditText(ctx).apply {
-            hint = "输入模型名或点击下方推荐"
-            val initModel = if (existing != null && existing.id == activeLlmId && voicePrefs.llmModel.getValue().isNotBlank()) {
-                voicePrefs.llmModel.getValue()
-            } else {
-                existing?.llmModels?.firstOrNull().orEmpty()
-            }
-            setText(initModel)
-            isSingleLine = true
+        addLabel("超时时间（秒）")
+        val timeoutInput = EditText(ctx).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText((existing?.timeoutSec ?: 20).toString())
         }
-        val llmHeaderRow = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, ctx.dp(8), 0, ctx.dp(2))
-            addView(
-                TextView(ctx).apply {
-                    text = "大模型（LLM）模型名"
-                    textSize = 12.5f
-                },
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            )
-            addView(
-                Button(ctx).apply {
-                    text = "获取模型"
-                    textSize = 11.5f
-                    isAllCaps = false
-                    setOnClickListener { triggerFetchModels(this, isAsr = false, targetInput = llmModelInput) }
-                },
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            )
-        }
-        root.addView(llmHeaderRow)
-        root.addView(llmModelInput)
+        root.addView(timeoutInput)
 
-        if (!existing?.llmModels.isNullOrEmpty()) {
-            root.addView(buildModelChipsRow(existing!!.llmModels) { llmModelInput.setText(it) })
-        }
-
-        val supportsAsrCheck = CheckBox(ctx).apply {
-            text = "此服务商支持在线语音识别（ASR）"
-            isChecked = existing?.supportsAsr ?: false
-        }
-        root.addView(supportsAsrCheck)
-
-        val asrSection = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = if (supportsAsrCheck.isChecked) View.VISIBLE else View.GONE
-        }
-        supportsAsrCheck.setOnCheckedChangeListener { _, checked ->
-            asrSection.visibility = if (checked) View.VISIBLE else View.GONE
-        }
-
-        val asrModelInput = EditText(ctx).apply {
-            hint = "语音模型名（如 whisper-1）"
-            val initAsr = if (existing != null && existing.id == activeAsrId && voicePrefs.asrModel.getValue().isNotBlank()) {
-                voicePrefs.asrModel.getValue()
-            } else {
-                existing?.asrModels?.firstOrNull().orEmpty()
-            }
-            setText(initAsr)
-            isSingleLine = true
-        }
-        val asrHeaderRow = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, ctx.dp(6), 0, ctx.dp(2))
-            addView(
-                TextView(ctx).apply {
-                    text = "语音识别（ASR）模型名"
-                    textSize = 12.5f
-                },
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            )
-            addView(
-                Button(ctx).apply {
-                    text = "获取模型"
-                    textSize = 11.5f
-                    isAllCaps = false
-                    setOnClickListener { triggerFetchModels(this, isAsr = true, targetInput = asrModelInput) }
-                },
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            )
-        }
-        asrSection.addView(asrHeaderRow)
-        asrSection.addView(asrModelInput)
-        if (!existing?.asrModels.isNullOrEmpty()) {
-            asrSection.addView(buildModelChipsRow(existing!!.asrModels) { asrModelInput.setText(it) })
-        }
-        val langInput = EditText(ctx).apply {
-            hint = "语言（默认 zh）"
-            setText(existing?.language?.ifBlank { "zh" } ?: "zh")
-            isSingleLine = true
-        }
-        asrSection.addView(langInput)
-        root.addView(asrSection)
-
-        addLabel("备用 Base URL（可选）")
-        root.addView(backupUrlInput)
-
-        fun collectProvider(): EchoModelProvider? {
-            val url = baseUrlInput.text.toString().trim()
-            if (url.isEmpty()) {
-                ctx.toast("请填写 API 接口地址")
-                return null
-            }
-            val finalKey = when {
-                clearKeyCheck.isChecked -> ""
-                apiKeyInput.text.toString().trim().isNotEmpty() -> apiKeyInput.text.toString().trim()
-                else -> existing?.apiKey.orEmpty()
-            }
-            val llmM = llmModelInput.text.toString().trim()
-            val asrM = asrModelInput.text.toString().trim()
-            val llmList = buildList {
-                if (llmM.isNotEmpty()) add(llmM)
-                existing?.llmModels?.forEach { if (it != llmM) add(it) }
-            }
-            val asrList = buildList {
-                if (asrM.isNotEmpty()) add(asrM)
-                existing?.asrModels?.forEach { if (it != asrM) add(it) }
-            }
-            return EchoModelProvider(
-                id = existing?.id.orEmpty(),
-                name = if (isNew || !existing!!.builtIn) {
-                    nameInput.text.toString().trim().ifEmpty { "自定义服务商" }
-                } else {
-                    existing.name
-                },
-                baseUrl = url,
-                backupUrl = backupUrlInput.text.toString().trim(),
-                apiKey = finalKey,
-                llmModels = llmList,
-                asrModels = asrList,
-                supportsLlm = true,
-                supportsAsr = supportsAsrCheck.isChecked,
-                language = langInput.text.toString().trim().ifEmpty { "zh" },
-                timeoutSec = existing?.timeoutSec ?: 20,
-                builtIn = existing?.builtIn ?: false,
-                note = existing?.note.orEmpty()
-            )
-        }
-
-        // 快捷操作按钮行：设为默认 LLM / 设为默认语音 / 测试连通
-        val actionsRow = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, ctx.dp(10), 0, ctx.dp(4))
-        }
-        lateinit var dialog: AlertDialog
-
-        actionsRow.addView(
-            Button(ctx).apply {
-                text = "设为默认LLM"
-                textSize = 12f
-                setOnClickListener {
-                    val p = collectProvider() ?: return@setOnClickListener
-                    EchoModelProviderStore.activateAsLlm(voicePrefs, p, llmModelInput.text.toString())
-                    ctx.toast("已设为默认大模型：${p.name}")
-                    dialog.dismiss()
-                    rebuildScreen()
+        val testBtn = Button(ctx).apply {
+            text = "测试连通"
+            setOnClickListener {
+                val url = urlInput.text.toString().trim()
+                val mdl = modelInput.text.toString().trim()
+                if (url.isEmpty()) {
+                    ctx.toast("请先填写接口地址")
+                    return@setOnClickListener
                 }
-            },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        actionsRow.addView(
-            Button(ctx).apply {
-                text = "设为默认语音"
-                textSize = 12f
-                setOnClickListener {
-                    val p = collectProvider() ?: return@setOnClickListener
-                    EchoModelProviderStore.activateAsAsr(
-                        voicePrefs,
-                        p,
-                        asrModelInput.text.toString(),
-                        langInput.text.toString()
-                    )
-                    ctx.toast("已设为默认在线语音：${p.name}")
-                    dialog.dismiss()
-                    rebuildScreen()
+                val isAsr = kindSpinner.selectedItemPosition == 1
+                val key = resolveCurrentKey()
+                val backup = backupUrlInput.text.toString().trim()
+                val timeout = timeoutInput.text.toString().toIntOrNull()?.coerceIn(5, 120) ?: 20
+                ctx.toast("正在测试连通性…")
+                viewLifecycleOwner.lifecycleScope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        if (isAsr) {
+                            EchoAsrClient(url, backup, key, timeout).testConnection()
+                        } else {
+                            EchoLlmClient(url, backup, key, timeout).testConnection()
+                        }
+                    }
+                    context?.toast(res.fold(onSuccess = { it }, onFailure = { "连通失败：${it.message}" }))
                 }
-            },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        actionsRow.addView(
-            Button(ctx).apply {
-                text = "测连通"
-                textSize = 12f
-                setOnClickListener {
-                    val p = collectProvider() ?: return@setOnClickListener
-                    runConnectivityTest(
-                        baseUrl = p.baseUrl,
-                        backupUrl = p.backupUrl,
-                        apiKey = p.apiKey,
-                        timeoutSec = p.timeoutSec,
-                        isAsr = false
-                    )
-                }
-            },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f)
-        )
-        root.addView(actionsRow)
+            }
+        }
+        root.addView(testBtn)
 
         val scroll = ScrollView(ctx).apply { addView(root) }
         val builder = AlertDialog.Builder(ctx)
-            .setTitle(existing?.name ?: "添加自定义 Provider")
+            .setTitle(if (isNew) "添加模型" else "编辑模型")
             .setView(scroll)
-            .setPositiveButton("保存", null)
+            .setPositiveButton("保存") { _, _ ->
+                val url = urlInput.text.toString().trim()
+                val mdl = modelInput.text.toString().trim()
+                if (url.isEmpty() || mdl.isEmpty()) {
+                    ctx.toast("请填写接口地址和模型 ID")
+                    return@setPositiveButton
+                }
+                val tplIdx = templateSpinner.selectedItemPosition - 1
+                val tpl = templates.getOrNull(tplIdx)
+                val item = EchoConfiguredModel(
+                    id = existing?.id.orEmpty(),
+                    name = nameInput.text.toString().trim(),
+                    kind = if (kindSpinner.selectedItemPosition == 1) EchoModelKind.ASR else EchoModelKind.LLM,
+                    providerId = tpl?.id ?: (existing?.providerId ?: "custom"),
+                    providerName = providerNameInput.text.toString().trim(),
+                    baseUrl = url,
+                    backupUrl = backupUrlInput.text.toString().trim(),
+                    apiKey = resolveCurrentKey(),
+                    model = mdl,
+                    language = langInput.text.toString().trim().ifEmpty { "zh" },
+                    timeoutSec = timeoutInput.text.toString().toIntOrNull()?.coerceIn(5, 120) ?: 20
+                )
+                EchoConfiguredModelStore.upsert(voicePrefs, item)
+                ctx.toast("模型配置已保存")
+                rebuildScreen()
+            }
             .setNegativeButton(android.R.string.cancel, null)
 
         if (!isNew) {
-            builder.setNeutralButton(if (existing!!.builtIn) "恢复默认" else "删除") { _, _ ->
-                EchoModelProviderStore.deleteOrResetProvider(voicePrefs, existing.id)
-                ctx.toast(if (existing.builtIn) "已恢复默认模板" else "已删除自定义 Provider")
+            builder.setNeutralButton("删除") { _, _ ->
+                EchoConfiguredModelStore.delete(voicePrefs, existing!!.id)
+                ctx.toast("已删除模型配置")
                 rebuildScreen()
             }
         }
-
-        dialog = builder.create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
-                val p = collectProvider() ?: return@setOnClickListener
-                EchoModelProviderStore.upsertProvider(voicePrefs, p)
-                ctx.toast("已保存服务商配置")
-                dialog.dismiss()
-                rebuildScreen()
-            }
-        }
-        dialog.show()
-    }
-
-    private fun buildModelChipsRow(models: List<String>, onPick: (String) -> Unit): View {
-        val ctx = requireContext()
-        val row = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, ctx.dp(4), 0, ctx.dp(4))
-        }
-        for (m in models) {
-            row.addView(
-                Button(ctx).apply {
-                    text = m
-                    textSize = 11.5f
-                    isAllCaps = false
-                    setOnClickListener { onPick(m) }
-                },
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = ctx.dp(6) }
-            )
-        }
-        return HorizontalScrollView(ctx).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(row)
-        }
-    }
-
-    private fun runConnectivityTest(
-        baseUrl: String,
-        backupUrl: String,
-        apiKey: String,
-        timeoutSec: Int,
-        isAsr: Boolean
-    ) {
-        val appCtx = context ?: return
-        appCtx.toast(if (isAsr) "正在测试语音接口…" else "正在测试大模型接口…")
-        viewLifecycleOwner.lifecycleScope.launch {
-            val result: String = withContext(Dispatchers.IO) {
-                val r: Result<String> = runCatching {
-                    if (isAsr) {
-                        EchoAsrClient(
-                            primaryUrl = baseUrl,
-                            backupUrl = backupUrl,
-                            apiKey = apiKey,
-                            timeoutSec = timeoutSec
-                        ).testConnection()
-                    } else {
-                        EchoLlmClient(
-                            primaryUrl = baseUrl,
-                            backupUrl = backupUrl,
-                            apiKey = apiKey,
-                            timeoutSec = timeoutSec
-                        ).testConnection()
-                    }
-                }.fold(
-                    onSuccess = { it },
-                    onFailure = { Result.failure(it) }
-                )
-                r.getOrElse { "测试失败：${it.message ?: "网络异常"}" }
-            }
-            val ctx = this@EchoOnlineModelsFragment.context ?: return@launch
-            ctx.toast(result)
-        }
+        builder.show()
     }
 }

@@ -858,6 +858,8 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         Timber.d("onStartInputView: restarting=$restarting")
+        org.fcitx.fcitx5.android.echoime.update.EchoUpdateManager.ensureInitialized(applicationContext)
+        org.fcitx.fcitx5.android.echoime.update.EchoUpdateManager.checkInBackgroundIfDue(force = false)
         postFcitxJob {
             focus(true)
         }

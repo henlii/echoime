@@ -84,9 +84,9 @@ class AboutFragment : PaddingPreferenceFragment() {
                         setTitle(R.string.echo_update_auto)
                         setSummary(R.string.echo_update_auto_summary)
                         isIconSpaceReserved = false
-                        isChecked = AppPrefs.getInstance().internal.autoCheckUpdates.getValue()
+                        isChecked = AppPrefs.getInstance().internal.autoUpdate.getValue()
                         setOnPreferenceChangeListener { _, newVal ->
-                            AppPrefs.getInstance().internal.autoCheckUpdates.setValue(newVal as Boolean)
+                            AppPrefs.getInstance().internal.autoUpdate.setValue(newVal as Boolean)
                             true
                         }
                     }

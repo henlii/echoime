@@ -33,7 +33,10 @@ import org.fcitx.fcitx5.android.echoime.ai.EchoAiActionCatalog
 import org.fcitx.fcitx5.android.echoime.ai.EchoAiActionMode
 import org.fcitx.fcitx5.android.echoime.ai.EchoAiActionSpec
 import org.fcitx.fcitx5.android.echoime.ai.EchoAiActionStore
+import org.fcitx.fcitx5.android.echoime.ai.EchoConfiguredModelStore
 import org.fcitx.fcitx5.android.echoime.ai.EchoLlmClient
+import org.fcitx.fcitx5.android.echoime.ai.EchoModelKind
+import org.fcitx.fcitx5.android.echoime.ai.EchoModelUsage
 import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelManager
 import org.fcitx.fcitx5.android.echoime.ai.EchoOnlineEndpointKind
 import org.fcitx.fcitx5.android.echoime.ai.EchoOnlinePresetStore
@@ -64,6 +67,9 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
     private var offlineModelsEntryPref: Preference? = null
     private var customAiActionsPref: Preference? = null
     private var styleProfilePref: Preference? = null
+    private var activeLlmModelPref: Preference? = null
+    private var voicePolishModelPref: Preference? = null
+    private var cloudPredModelPref: Preference? = null
     private var llmStatusPref: Preference? = null
     private var predHistoryClearPref: Preference? = null
 
@@ -116,7 +122,12 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                         if (voicePrefs.asrEngineMode.getValue() == "offline") {
                             showOfflineAsrModelPicker()
                         } else {
-                            findNavController().navigate(SettingsRoute.EchoOnlineModels)
+                            showConfiguredModelPicker(
+                                title = "选择在线语音模型",
+                                kind = EchoModelKind.ASR,
+                                usage = EchoModelUsage.ASR,
+                                allowFollowDefault = false
+                            )
                         }
                         true
                     }
@@ -158,6 +169,48 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     summary = R.string.echo_voice_llm_enabled_summary,
                     pref = voicePrefs.llmPostProcessEnabled
                 )
+                activeLlmModelPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "AI 助手大模型"
+                    setOnPreferenceClickListener {
+                        showConfiguredModelPicker(
+                            title = "选择 AI 助手大模型",
+                            kind = EchoModelKind.LLM,
+                            usage = EchoModelUsage.LLM,
+                            allowFollowDefault = false
+                        )
+                        true
+                    }
+                }.also { addPreference(it) }
+                voicePolishModelPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "语音润色模型"
+                    setOnPreferenceClickListener {
+                        showConfiguredModelPicker(
+                            title = "选择语音润色模型",
+                            kind = EchoModelKind.LLM,
+                            usage = EchoModelUsage.VOICE_POLISH,
+                            allowFollowDefault = true
+                        )
+                        true
+                    }
+                }.also { addPreference(it) }
+                cloudPredModelPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "云端预测模型"
+                    setOnPreferenceClickListener {
+                        showConfiguredModelPicker(
+                            title = "选择云端预测模型",
+                            kind = EchoModelKind.LLM,
+                            usage = EchoModelUsage.CLOUD_PRED,
+                            allowFollowDefault = true
+                        )
+                        true
+                    }
+                }.also { addPreference(it) }
                 addTextPref(
                     title = R.string.echo_voice_llm_prompt,
                     pref = voicePrefs.llmSystemPrompt,
@@ -293,13 +346,13 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
             else -> getString(R.string.echo_ai_style_profile_summary_auto)
         }
 
-        val asrDesc = EchoOnlinePresetStore.describeActiveEndpoint(voicePrefs, EchoOnlineEndpointKind.ASR)
-        val llmDesc = EchoOnlinePresetStore.describeActiveEndpoint(voicePrefs, EchoOnlineEndpointKind.LLM)
-        onlineModelsEntryPref?.summary = getString(
-            R.string.echo_online_models_entry_summary,
-            asrDesc,
-            llmDesc
-        )
+        val asrDesc = EchoConfiguredModelStore.describeSelection(voicePrefs, EchoModelUsage.ASR)
+        val llmDesc = EchoConfiguredModelStore.describeSelection(voicePrefs, EchoModelUsage.LLM)
+        val allCount = EchoConfiguredModelStore.loadAll(voicePrefs).size
+        onlineModelsEntryPref?.summary = "已配置 $allCount 个模型（点此新增或管理）"
+        activeLlmModelPref?.summary = llmDesc
+        voicePolishModelPref?.summary = EchoConfiguredModelStore.describeSelection(voicePrefs, EchoModelUsage.VOICE_POLISH)
+        cloudPredModelPref?.summary = EchoConfiguredModelStore.describeSelection(voicePrefs, EchoModelUsage.CLOUD_PRED)
         if (!isOfflineMode) {
             activeAsrTargetPref?.setTitle(R.string.echo_voice_active_online_asr_title)
             activeAsrTargetPref?.summary = asrDesc
@@ -336,6 +389,56 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                 )
             }
         }
+    }
+
+    private fun showConfiguredModelPicker(
+        title: String,
+        kind: EchoModelKind,
+        usage: EchoModelUsage,
+        allowFollowDefault: Boolean
+    ) {
+        val ctx = requireContext()
+        val candidates = EchoConfiguredModelStore.loadAll(voicePrefs).filter { it.kind == kind }
+        if (candidates.isEmpty() && !allowFollowDefault) {
+            AlertDialog.Builder(ctx)
+                .setTitle(title)
+                .setMessage("尚未在「在线模型管理」中配置该类型的模型，是否前往添加？")
+                .setPositiveButton("去添加") { _, _ ->
+                    findNavController().navigate(SettingsRoute.EchoOnlineModels)
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+            return
+        }
+        val labels = mutableListOf<String>()
+        val ids = mutableListOf<String>()
+        if (allowFollowDefault) {
+            labels.add("跟随 AI 助手大模型")
+            ids.add("")
+        }
+        candidates.forEach { m ->
+            labels.add("${m.name} (${m.model})")
+            ids.add(m.id)
+        }
+        val currentId = when (usage) {
+            EchoModelUsage.LLM -> voicePrefs.selectedLlmModelId.getValue()
+            EchoModelUsage.ASR -> voicePrefs.selectedAsrModelId.getValue()
+            EchoModelUsage.VOICE_POLISH -> voicePrefs.selectedVoicePolishModelId.getValue()
+            EchoModelUsage.CLOUD_PRED -> voicePrefs.selectedCloudPredModelId.getValue()
+        }
+        val checkedIdx = ids.indexOf(currentId).coerceAtLeast(0)
+        AlertDialog.Builder(ctx)
+            .setTitle(title)
+            .setSingleChoiceItems(labels.toTypedArray(), checkedIdx) { dialog, which ->
+                EchoConfiguredModelStore.selectForUsage(voicePrefs, usage, ids[which])
+                refreshStatuses()
+                dialog.dismiss()
+            }
+            .setNeutralButton("管理模型") { _, _ ->
+                findNavController().navigate(SettingsRoute.EchoOnlineModels)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun showAsrModePicker() {

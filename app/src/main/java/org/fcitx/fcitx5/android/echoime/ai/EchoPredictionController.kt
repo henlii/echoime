@@ -299,9 +299,10 @@ class EchoPredictionController :
         libimeCands: List<String>
     ) {
         if (isPrivateMode || !predPrefs.cloudPredictionEnabled.getValue()) return
-        val primaryUrl = voicePrefs.llmPrimaryUrl.getValue().trim()
-        val effectiveModel = predPrefs.cloudPredictionModel.getValue().trim()
-            .ifEmpty { voicePrefs.llmModel.getValue().trim() }
+        val resolved = EchoConfiguredModelStore.resolveForUsage(voicePrefs, EchoModelUsage.CLOUD_PRED)
+        val primaryUrl = resolved?.baseUrl?.trim()?.ifEmpty { null } ?: voicePrefs.llmPrimaryUrl.getValue().trim()
+        val effectiveModel = resolved?.model?.trim()?.ifEmpty { null }
+            ?: predPrefs.cloudPredictionModel.getValue().trim().ifEmpty { voicePrefs.llmModel.getValue().trim() }
         if (primaryUrl.isEmpty() || effectiveModel.isEmpty()) return
 
         val includeClipboard = predPrefs.cloudPredictionUseClipboard.getValue()

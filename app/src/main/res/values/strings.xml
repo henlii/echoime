@@ -672,8 +672,8 @@
     <string name="echo_onboarding_sum_pending">Complete the 4-step guide to enable keyboard, theme, voice &amp; sync</string>
     <string name="echo_onboarding_sum_done">Revisit keyboard setup, appearance, voice AI &amp; sync anytime</string>
     <string name="echo_update_check">Check for Updates</string>
-    <string name="echo_update_auto">Auto Check Updates</string>
-    <string name="echo_update_auto_summary">Silently check once every 24 hours</string>
+    <string name="echo_update_auto">Auto Update</string>
+    <string name="echo_update_auto_summary">Checks every 10 minutes automatically; pre-downloads APK over Wi-Fi for instant install</string>
     <string name="echo_update_custom_url">Custom Update Manifest URL</string>
     <string name="echo_update_banner_title">EchoIME v%1$s ready</string>
     <string name="echo_update_one_tap">Install</string>

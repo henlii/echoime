@@ -4,6 +4,33 @@
 export type WindowMode = "settings" | "wizard";
 export type TabId = "appearance" | "models" | "voice" | "ai" | "sync" | "about";
 
+export type ModelKind = "llm" | "asr";
+
+export interface ConfiguredModelItem {
+  id: string;
+  name: string;
+  kind: ModelKind;
+  providerId: string;
+  providerName: string;
+  baseUrl: string;
+  backupUrl: string;
+  hasApiKey: boolean;
+  apiKeyMask: string;
+  model: string;
+  language: string;
+  timeoutSec: number;
+}
+
+export interface ProviderTemplate {
+  id: string;
+  name: string;
+  baseUrl: string;
+  llmModels: string[];
+  asrModels: string[];
+  supportsAsr: boolean;
+  note: string;
+}
+
 export interface ModelProvider {
   id: string;
   name: string;
@@ -105,17 +132,21 @@ export interface DesktopConfig {
   imeShowFloatingBar: boolean;
   imeShowModePill: boolean;
   onboardingCompleted: boolean;
-  autoCheckUpdates: boolean;
+  autoUpdate: boolean;
   updateManifestUrl: string;
   skippedUpdateVersion: string;
   lastUpdateCheckMs?: number;
-  // Rime 外观细节
+  // Rime 外观与打字快捷键
   fontFace: string;
   cornerRadius: number;
   roundCorner: number;
   borderWidth: number;
   pageSize: number;
+  switchKey: string;
   shiftMode: string;
+  pageCommaPeriod: boolean;
+  tradToggleHotkey: string;
+  punctToggleHotkey: string;
 }
 
 export interface AppSnapshot {
@@ -153,6 +184,11 @@ export interface AppSnapshot {
   updateStatus: string;
   updateDownload: DownloadProgress | null;
   providers: ModelProvider[];
+  configuredModels: ConfiguredModelItem[];
+  providerTemplates: ProviderTemplate[];
+  selectedLlmModelId: string;
+  selectedAsrModelId: string;
+  selectedVoicePolishModelId: string;
   activeLlmProviderId: string;
   activeAsrProviderId: string;
   activeLlmSummary: string;

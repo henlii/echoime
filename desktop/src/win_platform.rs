@@ -45,8 +45,8 @@ extern "system" {
 }
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
-    KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_A, VK_C,
-    VK_CONTROL, VK_F10, VK_F8, VK_F9, VK_H, VK_LWIN, VK_MENU, VK_Q, VK_RWIN, VK_SHIFT, VK_V,
+    KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_C,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::Shell::{
     DragQueryFileW, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
@@ -323,18 +323,75 @@ pub fn request_tray_quit() {
 }
 
 fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
-    match spec.trim().to_ascii_lowercase().as_str() {
-        "alt+v" => Some((MOD_ALT | MOD_NOREPEAT, VK_V as u32)),
-        "ctrl+shift+v" => Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_V as u32)),
-        "f9" => Some((MOD_NOREPEAT, VK_F9 as u32)),
-        "alt+q" => Some((MOD_ALT | MOD_NOREPEAT, VK_Q as u32)),
-        "ctrl+shift+a" => Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_A as u32)),
-        "f10" => Some((MOD_NOREPEAT, VK_F10 as u32)),
-        "alt+c" => Some((MOD_ALT | MOD_NOREPEAT, VK_C as u32)),
-        "ctrl+shift+h" => Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_H as u32)),
-        "f8" => Some((MOD_NOREPEAT, VK_F8 as u32)),
-        _ => None,
+    let trimmed = spec.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "off" || trimmed == "none" {
+        return None;
     }
+    let mut mods: u32 = MOD_NOREPEAT;
+    let mut key_token: Option<&str> = None;
+    for raw in trimmed.split('+') {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part {
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "alt" => mods |= MOD_ALT,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "super" | "meta" => mods |= MOD_WIN,
+            other => {
+                if key_token.is_some() {
+                    return None;
+                }
+                key_token = Some(other);
+            }
+        }
+    }
+    let key = key_token?;
+    let (vk, is_fn_key) = if key.len() == 1 {
+        let b = key.as_bytes()[0];
+        if b.is_ascii_lowercase() {
+            ((b - b'a' + 0x41) as u32, false)
+        } else if b.is_ascii_digit() {
+            (b as u32, false)
+        } else {
+            return None;
+        }
+    } else {
+        match key {
+            "f1" => (0x70, true),
+            "f2" => (0x71, true),
+            "f3" => (0x72, true),
+            "f4" => (0x73, true),
+            "f5" => (0x74, true),
+            "f6" => (0x75, true),
+            "f7" => (0x76, true),
+            "f8" => (0x77, true),
+            "f9" => (0x78, true),
+            "f10" => (0x79, true),
+            "f11" => (0x7A, true),
+            "f12" => (0x7B, true),
+            "space" => (0x20, false),
+            "tab" => (0x09, false),
+            "enter" | "return" => (0x0D, false),
+            "grave" | "backquote" => (0xC0, false),
+            "minus" => (0xBD, false),
+            "equal" => (0xBB, false),
+            "comma" => (0xBC, false),
+            "period" => (0xBE, false),
+            "slash" => (0xBF, false),
+            "semicolon" => (0xBA, false),
+            "bracketleft" => (0xDB, false),
+            "bracketright" => (0xDD, false),
+            "backslash" => (0xDC, false),
+            "quote" => (0xDE, false),
+            _ => return None,
+        }
+    };
+    if mods == MOD_NOREPEAT && !is_fn_key {
+        return None;
+    }
+    Some((mods, vk))
 }
 
 unsafe fn apply_hotkeys_on_window(

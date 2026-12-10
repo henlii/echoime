@@ -445,8 +445,13 @@ class EchoVoiceController :
 
         var finalText = rawText
         if (voicePrefs.llmPostProcessEnabled.getValue()) {
-            val llmUrl = voicePrefs.llmPrimaryUrl.getValue().trim()
-            val llmModel = voicePrefs.llmModel.getValue().trim()
+            val resolved = org.fcitx.fcitx5.android.echoime.ai.EchoConfiguredModelStore
+                .resolveForUsage(voicePrefs, org.fcitx.fcitx5.android.echoime.ai.EchoModelUsage.VOICE_POLISH)
+            val llmUrl = resolved?.baseUrl?.trim()?.ifEmpty { null } ?: voicePrefs.llmPrimaryUrl.getValue().trim()
+            val llmBackup = resolved?.backupUrl?.trim() ?: voicePrefs.llmBackupUrl.getValue().trim()
+            val llmKey = resolved?.apiKey ?: voicePrefs.llmApiKey.getValue()
+            val llmModel = resolved?.model?.trim()?.ifEmpty { null } ?: voicePrefs.llmModel.getValue().trim()
+            val llmTimeout = resolved?.timeoutSec ?: voicePrefs.llmTimeoutSec.getValue()
             if (llmUrl.isNotEmpty() && llmModel.isNotEmpty()) {
                 // 先在输入框预上屏原始转写，降低等待润色时的空窗体感延迟
                 updateComposingPreview(rawText)
@@ -455,9 +460,9 @@ class EchoVoiceController :
                 val polished = withContext(Dispatchers.IO) {
                     EchoLlmClient(
                         primaryUrl = llmUrl,
-                        backupUrl = voicePrefs.llmBackupUrl.getValue().trim(),
-                        apiKey = voicePrefs.llmApiKey.getValue(),
-                        timeoutSec = voicePrefs.llmTimeoutSec.getValue()
+                        backupUrl = llmBackup,
+                        apiKey = llmKey,
+                        timeoutSec = llmTimeout
                     ).polishVoiceText(
                         rawText = rawText,
                         model = llmModel,

@@ -13,7 +13,16 @@ use std::time::Duration;
 
 pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
     "https://github.com/henlii/echoime/releases/latest/download/update-manifest.json";
-pub const UPDATE_CHECK_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+pub const UPDATE_CHECK_INTERVAL_MS: u64 = 10 * 60 * 1000;
+pub const AUTO_UPDATE_TASK_NAME: &str = "EchoIME_AutoUpdate";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedUpdate {
+    pub version: String,
+    pub sha256: String,
+    pub file_name: String,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -384,6 +393,155 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+pub fn staged_update_path() -> PathBuf {
+    updates_dir().join("staged_update.json")
+}
+
+pub fn validate_installer_filename(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || !trimmed.starts_with("EchoIME-Windows-Setup-")
+        || !trimmed.ends_with(".exe")
+    {
+        return Err(format!("非法安装包文件名：{trimmed}"));
+    }
+    Ok(())
+}
+
+pub fn write_staged_update(
+    update: &AvailableUpdate,
+    installer_path: &Path,
+) -> Result<PathBuf, String> {
+    let file_name = installer_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "无法解析安装包文件名".to_string())?;
+    validate_installer_filename(file_name)?;
+    let staged = StagedUpdate {
+        version: update.version.clone(),
+        sha256: update.sha256.trim().to_ascii_lowercase(),
+        file_name: file_name.to_string(),
+    };
+    let dir = updates_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败：{e}"))?;
+    let path = staged_update_path();
+    let tmp = dir.join("staged_update.json.tmp");
+    let raw = serde_json::to_string_pretty(&staged).map_err(|e| e.to_string())?;
+    fs::write(&tmp, raw.as_bytes()).map_err(|e| format!("写入更新元数据失败：{e}"))?;
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("保存更新元数据失败：{e}"))?;
+    Ok(path)
+}
+
+/// 通过安装时注册的高权限按需计划任务触发免 UAC 静默安装。
+pub fn try_trigger_silent_update_task(
+    update: &AvailableUpdate,
+    installer_path: &Path,
+) -> Result<(), String> {
+    write_staged_update(update, installer_path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = Command::new("schtasks.exe")
+            .args(["/Run", "/TN", AUTO_UPDATE_TASK_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("调用计划任务失败：{e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!("计划任务未就绪（退出码 {:?}）", out.status.code()))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("当前平台不支持 Windows 计划任务静默更新".to_string())
+    }
+}
+
+/// 由高权限计划任务以 `--apply-staged-update` 唤醒执行：
+/// 1. 仅信任硬编码官方 HTTPS 更新清单（忽略用户可写 config.json 中的自定义地址与镜像，防止本地提权）；
+/// 2. 先将安装包复制到程序安装目录（仅管理员可写）下的受保护子目录再计算 SHA-256 并启动，消除 TOCTOU 竞态。
+pub fn run_apply_staged_update_mode(_config_path: &Path) {
+    let staged_path = staged_update_path();
+    let Ok(raw) = fs::read_to_string(&staged_path) else {
+        return;
+    };
+    let _ = fs::remove_file(&staged_path);
+    let Ok(staged) = serde_json::from_str::<StagedUpdate>(&raw) else {
+        return;
+    };
+    if validate_installer_filename(&staged.file_name).is_err() {
+        return;
+    }
+    if !is_newer_version(&staged.version, current_app_version()) {
+        return;
+    }
+    let src_installer = updates_dir().join(&staged.file_name);
+    if !src_installer.is_file() {
+        return;
+    }
+    // 强制仅走硬编码官方 HTTPS 清单，绝不读取用户可写 config 中的 update_manifest_url / model_mirror_prefix
+    let official_cfg = AppConfig::default();
+    let Ok(Some(live)) = check_for_update(&official_cfg, true) else {
+        return;
+    };
+    let expected_sha = live.sha256.trim().to_ascii_lowercase();
+    if live.version.trim() != staged.version.trim()
+        || expected_sha.len() != 64
+        || expected_sha != staged.sha256.trim().to_ascii_lowercase()
+    {
+        return;
+    }
+    // 复制到管理员专属目录（当前可执行文件所在目录的子目录）后再校验与执行，消除 TOCTOU
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(app_dir) = cur_exe.parent() else {
+        return;
+    };
+    let protected_dir = app_dir.join("updates_staged");
+    if fs::create_dir_all(&protected_dir).is_err() {
+        return;
+    }
+    let protected_installer = protected_dir.join(&staged.file_name);
+    if fs::copy(&src_installer, &protected_installer).is_err() {
+        let _ = fs::remove_file(&protected_installer);
+        return;
+    }
+    let Ok(actual_sha) = sha256_file(&protected_installer) else {
+        let _ = fs::remove_file(&protected_installer);
+        return;
+    };
+    if actual_sha != expected_sha {
+        let _ = fs::remove_file(&protected_installer);
+        let _ = fs::remove_file(&src_installer);
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new(&protected_installer)
+            .args([
+                "/VERYSILENT",
+                "/NORESTART",
+                "/CLOSEAPPLICATIONS",
+                "/SUPPRESSMSGBOXES",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
 pub fn launch_windows_installer(installer_path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -494,5 +652,14 @@ mod tests {
         assert!(validate_http_url("https://example.com/a.exe").is_ok());
         assert!(validate_http_url("http://127.0.0.1:8080/m.json").is_ok());
         assert!(validate_http_url("file:///C:/evil.exe").is_err());
+    }
+
+    #[test]
+    fn update_interval_is_ten_minutes_and_filename_validated() {
+        assert_eq!(UPDATE_CHECK_INTERVAL_MS, 10 * 60 * 1000);
+        assert!(validate_installer_filename("EchoIME-Windows-Setup-0.4.4.exe").is_ok());
+        assert!(validate_installer_filename("../EchoIME-Windows-Setup-0.4.4.exe").is_err());
+        assert!(validate_installer_filename("evil.exe").is_err());
+        assert!(validate_installer_filename("dir/EchoIME-Windows-Setup-0.4.4.exe").is_err());
     }
 }

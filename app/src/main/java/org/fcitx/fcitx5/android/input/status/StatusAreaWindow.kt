@@ -365,7 +365,12 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
 
     private fun refreshUpdateBanner(upd: EchoUpdateManager.AvailableUpdate?) {
         if (upd != null && !editMode) {
-            updateBannerTitle.text = context.getString(R.string.echo_update_banner_title, upd.versionName)
+            val ready = EchoUpdateManager.downloadedReadyVersionCode.value == upd.versionCode
+            updateBannerTitle.text = if (ready) {
+                "新版本 v${upd.versionName} 已下载就绪"
+            } else {
+                context.getString(R.string.echo_update_banner_title, upd.versionName)
+            }
             updateBanner.visibility = View.VISIBLE
         } else {
             updateBanner.visibility = View.GONE
@@ -553,8 +558,15 @@ class StatusAreaWindow : InputWindow.ExtendedInputWindow<StatusAreaWindow>(),
         refreshAllLists()
         updateCollectJob?.cancel()
         updateCollectJob = service.lifecycleScope.launch {
-            EchoUpdateManager.availableUpdate.collect { upd ->
-                refreshUpdateBanner(upd)
+            launch {
+                EchoUpdateManager.availableUpdate.collect { upd ->
+                    refreshUpdateBanner(upd)
+                }
+            }
+            launch {
+                EchoUpdateManager.downloadedReadyVersionCode.collect {
+                    refreshUpdateBanner(EchoUpdateManager.availableUpdate.value)
+                }
             }
         }
         fcitx.launchOnReady {

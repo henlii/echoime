@@ -55,6 +55,36 @@ fn default_preset_timeout() -> u64 {
     25
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelKind {
+    Llm,
+    Asr,
+}
+
+/// 单条已配置模型（每一条对应一个供应商的一个模型；同一供应商的多个模型算多条配置）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfiguredModel {
+    pub id: String,
+    pub name: String,
+    pub kind: ModelKind,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub provider_name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub backup_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    pub model: String,
+    #[serde(default = "default_provider_lang")]
+    pub language: String,
+    #[serde(default = "default_preset_timeout")]
+    pub timeout_sec: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelProviderConfig {
@@ -442,6 +472,282 @@ pub fn fetch_provider_models(
         )
         .map_err(|e| e.to_string())?;
     Ok(attempt.value)
+}
+
+/// 一次性无损迁移：将旧版 `model_providers` 或扁平 `llm_*` / `asr_*` 迁移为单模型条目列表。
+pub fn migrate_configured_models(cfg: &mut AppConfig) -> bool {
+    if !cfg.configured_models.is_empty() {
+        sync_flat_fields_from_selection(cfg);
+        return false;
+    }
+    let mut list: Vec<ConfiguredModel> = Vec::new();
+    let mut seq: u64 = 1;
+    let mut push_unique = |kind: ModelKind,
+                           provider_id: &str,
+                           provider_name: &str,
+                           base_url: &str,
+                           backup_url: &str,
+                           api_key: &str,
+                           model: &str,
+                           language: &str,
+                           timeout_sec: u64|
+     -> Option<String> {
+        let url = base_url.trim();
+        let mdl = model.trim();
+        if url.is_empty() || mdl.is_empty() {
+            return None;
+        }
+        if let Some(existing) = list.iter().find(|m| {
+            m.kind == kind
+                && m.base_url.trim().eq_ignore_ascii_case(url)
+                && m.model.trim() == mdl
+        }) {
+            return Some(existing.id.clone());
+        }
+        let pname = if provider_name.trim().is_empty() {
+            extract_host(url)
+        } else {
+            provider_name.trim().to_string()
+        };
+        let id = format!("mdl_mig_{seq}");
+        seq += 1;
+        let display_name = if pname.is_empty() {
+            mdl.to_string()
+        } else {
+            format!("{pname} · {mdl}")
+        };
+        list.push(ConfiguredModel {
+            id: id.clone(),
+            name: display_name,
+            kind,
+            provider_id: provider_id.trim().to_string(),
+            provider_name: pname,
+            base_url: url.to_string(),
+            backup_url: backup_url.trim().to_string(),
+            api_key: api_key.trim().to_string(),
+            model: mdl.to_string(),
+            language: if language.trim().is_empty() {
+                "zh".to_string()
+            } else {
+                language.trim().to_string()
+            },
+            timeout_sec: timeout_sec.clamp(5, 120),
+        });
+        Some(id)
+    };
+
+    let builtins = builtin_model_providers();
+    for p in &cfg.model_providers {
+        let base_tpl = builtins.iter().find(|b| b.id == p.id);
+        let pname = if p.name.trim().is_empty() {
+            base_tpl.map(|b| b.name.as_str()).unwrap_or(&p.id)
+        } else {
+            p.name.as_str()
+        };
+        let is_active_llm = !cfg.active_llm_provider_id.is_empty() && cfg.active_llm_provider_id == p.id;
+        let is_active_asr = !cfg.active_asr_provider_id.is_empty() && cfg.active_asr_provider_id == p.id;
+        let has_user_data = !p.api_key.trim().is_empty() || !p.built_in || is_active_llm || is_active_asr;
+        if !has_user_data {
+            continue;
+        }
+        if is_active_llm {
+            let mdl = if !cfg.llm_model.trim().is_empty() {
+                cfg.llm_model.as_str()
+            } else {
+                p.llm_models.first().map(|s| s.as_str()).unwrap_or("")
+            };
+            if let Some(id) = push_unique(
+                ModelKind::Llm,
+                &p.id,
+                pname,
+                &p.base_url,
+                &p.backup_url,
+                &p.api_key,
+                mdl,
+                &p.language,
+                p.timeout_sec,
+            ) {
+                cfg.selected_llm_model_id = id;
+            }
+        } else if let Some(first_llm) = p.llm_models.first() {
+            push_unique(
+                ModelKind::Llm,
+                &p.id,
+                pname,
+                &p.base_url,
+                &p.backup_url,
+                &p.api_key,
+                first_llm,
+                &p.language,
+                p.timeout_sec,
+            );
+        }
+        if is_active_asr {
+            let mdl = if !cfg.asr_model.trim().is_empty() {
+                cfg.asr_model.as_str()
+            } else {
+                p.asr_models.first().map(|s| s.as_str()).unwrap_or("")
+            };
+            if let Some(id) = push_unique(
+                ModelKind::Asr,
+                &p.id,
+                pname,
+                &p.base_url,
+                &p.backup_url,
+                &p.api_key,
+                mdl,
+                &p.language,
+                p.timeout_sec,
+            ) {
+                cfg.selected_asr_model_id = id;
+            }
+        } else if p.supports_asr {
+            if let Some(first_asr) = p.asr_models.first() {
+                push_unique(
+                    ModelKind::Asr,
+                    &p.id,
+                    pname,
+                    &p.base_url,
+                    &p.backup_url,
+                    &p.api_key,
+                    first_asr,
+                    &p.language,
+                    p.timeout_sec,
+                );
+            }
+        }
+    }
+
+    if !cfg.llm_primary_url.trim().is_empty() && !cfg.llm_model.trim().is_empty() {
+        let host = extract_host(&cfg.llm_primary_url);
+        let tpl = builtins.iter().find(|b| extract_host(&b.base_url) == host);
+        if let Some(id) = push_unique(
+            ModelKind::Llm,
+            tpl.map(|b| b.id.as_str()).unwrap_or("custom"),
+            tpl.map(|b| b.name.as_str()).unwrap_or(&host),
+            &cfg.llm_primary_url,
+            &cfg.llm_backup_url,
+            &cfg.llm_api_key,
+            &cfg.llm_model,
+            "zh",
+            cfg.llm_timeout_sec,
+        ) {
+            if cfg.selected_llm_model_id.is_empty() {
+                cfg.selected_llm_model_id = id;
+            }
+        }
+    }
+    if !cfg.asr_primary_url.trim().is_empty() && !cfg.asr_model.trim().is_empty() {
+        let host = extract_host(&cfg.asr_primary_url);
+        let tpl = builtins.iter().find(|b| extract_host(&b.base_url) == host);
+        if let Some(id) = push_unique(
+            ModelKind::Asr,
+            tpl.map(|b| b.id.as_str()).unwrap_or("custom"),
+            tpl.map(|b| b.name.as_str()).unwrap_or(&host),
+            &cfg.asr_primary_url,
+            &cfg.asr_backup_url,
+            &cfg.asr_api_key,
+            &cfg.asr_model,
+            &cfg.asr_language,
+            cfg.asr_timeout_sec,
+        ) {
+            if cfg.selected_asr_model_id.is_empty() {
+                cfg.selected_asr_model_id = id;
+            }
+        }
+    }
+
+    if list.is_empty() {
+        return false;
+    }
+    cfg.configured_models = list;
+    sync_flat_fields_from_selection(cfg);
+    true
+}
+
+/// 将 `selected_llm_model_id` / `selected_asr_model_id` 同步回扁平 `llm_*` / `asr_*` 字段。
+pub fn sync_flat_fields_from_selection(cfg: &mut AppConfig) {
+    if !cfg.selected_llm_model_id.trim().is_empty() {
+        if let Some(m) = cfg
+            .configured_models
+            .iter()
+            .find(|m| m.id == cfg.selected_llm_model_id && m.kind == ModelKind::Llm)
+            .cloned()
+        {
+            cfg.llm_primary_url = m.base_url;
+            cfg.llm_backup_url = m.backup_url;
+            cfg.llm_api_key = m.api_key;
+            cfg.llm_model = m.model;
+            cfg.llm_timeout_sec = m.timeout_sec.clamp(5, 120);
+        }
+    }
+    if !cfg.selected_asr_model_id.trim().is_empty() {
+        if let Some(m) = cfg
+            .configured_models
+            .iter()
+            .find(|m| m.id == cfg.selected_asr_model_id && m.kind == ModelKind::Asr)
+            .cloned()
+        {
+            cfg.asr_primary_url = m.base_url;
+            cfg.asr_backup_url = m.backup_url;
+            cfg.asr_api_key = m.api_key;
+            cfg.asr_model = m.model;
+            cfg.asr_language = if m.language.trim().is_empty() {
+                "zh".to_string()
+            } else {
+                m.language
+            };
+            cfg.asr_timeout_sec = m.timeout_sec.clamp(5, 120);
+        }
+    }
+}
+
+/// 解析语音后处理润色实际使用的模型配置（优先 `selected_voice_polish_model_id`，否则跟随默认 LLM）。
+pub fn resolve_voice_polish_config(cfg: &AppConfig) -> AppConfig {
+    let mut eff = cfg.clone();
+    if !cfg.selected_voice_polish_model_id.trim().is_empty() {
+        if let Some(m) = cfg
+            .configured_models
+            .iter()
+            .find(|m| m.id == cfg.selected_voice_polish_model_id && m.kind == ModelKind::Llm)
+        {
+            eff.llm_primary_url = m.base_url.clone();
+            eff.llm_backup_url = m.backup_url.clone();
+            eff.llm_api_key = m.api_key.clone();
+            eff.llm_model = m.model.clone();
+            eff.llm_timeout_sec = m.timeout_sec.clamp(5, 120);
+        }
+    }
+    eff
+}
+
+pub fn test_configured_model_endpoint(
+    kind: ModelKind,
+    base_url: &str,
+    backup_url: &str,
+    api_key: &str,
+    model: &str,
+    timeout_sec: u64,
+) -> Result<String, String> {
+    let mut tmp = AppConfig::default();
+    match kind {
+        ModelKind::Asr => {
+            tmp.asr_primary_url = base_url.trim().to_string();
+            tmp.asr_backup_url = backup_url.trim().to_string();
+            tmp.asr_api_key = api_key.trim().to_string();
+            tmp.asr_model = model.trim().to_string();
+            tmp.asr_timeout_sec = timeout_sec.clamp(5, 120);
+            test_asr_endpoint(&tmp)
+        }
+        ModelKind::Llm => {
+            tmp.llm_primary_url = base_url.trim().to_string();
+            tmp.llm_backup_url = backup_url.trim().to_string();
+            tmp.llm_api_key = api_key.trim().to_string();
+            tmp.llm_model = model.trim().to_string();
+            tmp.llm_timeout_sec = timeout_sec.clamp(5, 120);
+            test_llm_endpoint(&tmp)
+        }
+    }
 }
 
 pub fn test_provider_endpoint(
@@ -1189,13 +1495,14 @@ where
 }
 
 pub fn polish_voice_transcript(cfg: &AppConfig, raw_text: &str) -> Result<String, String> {
-    if !cfg.llm_post_process_enabled || cfg.llm_primary_url.trim().is_empty() {
+    let eff = resolve_voice_polish_config(cfg);
+    if !eff.llm_post_process_enabled || eff.llm_primary_url.trim().is_empty() {
         return Ok(raw_text.to_string());
     }
     let cancel = AtomicBool::new(false);
     let polished = stream_chat_completion(
-        cfg,
-        &cfg.llm_system_prompt,
+        &eff,
+        &eff.llm_system_prompt,
         raw_text,
         &cancel,
         |_| {},
@@ -1369,6 +1676,8 @@ pub struct CloudAiProfile {
     #[serde(default)]
     pub online_presets: Vec<OnlineEndpointPreset>,
     #[serde(default)]
+    pub configured_models: Vec<ConfiguredModel>,
+    #[serde(default)]
     pub custom_ai_actions_json: String,
     #[serde(default)]
     pub style_profile_work: String,
@@ -1382,15 +1691,20 @@ pub struct CloudAiProfile {
 
 pub fn build_cloud_ai_profile(cfg: &AppConfig, include_keys: bool) -> CloudAiProfile {
     let mut presets = parse_custom_presets(&cfg.online_presets_json);
+    let mut configured_models = cfg.configured_models.clone();
     if !include_keys {
         for p in &mut presets {
             p.api_key.clear();
         }
+        for m in &mut configured_models {
+            m.api_key.clear();
+        }
     }
     CloudAiProfile {
-        schema_version: 1,
+        schema_version: 2,
         updated_at_ms: now_ms(),
         online_presets: presets,
+        configured_models,
         custom_ai_actions_json: cfg.custom_ai_actions_json.clone(),
         style_profile_work: cfg.style_profile_work.clone(),
         style_profile_casual: cfg.style_profile_casual.clone(),

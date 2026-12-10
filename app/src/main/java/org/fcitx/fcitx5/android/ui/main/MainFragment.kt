@@ -283,9 +283,8 @@ class MainFragment : PaddingPreferenceFragment() {
         val polishLabel = if (voicePrefs.llmPostProcessEnabled.getValue()) "AI 润色已开" else "AI 润色未开"
         voiceAiPref?.summary = "$modeLabel · $polishLabel"
 
-        val asrDesc = EchoOnlinePresetStore.describeActiveEndpoint(voicePrefs, EchoOnlineEndpointKind.ASR)
-        val llmDesc = EchoOnlinePresetStore.describeActiveEndpoint(voicePrefs, EchoOnlineEndpointKind.LLM)
-        onlineModelsPref?.summary = "语音：$asrDesc · 大模型：$llmDesc"
+        val modelCount = org.fcitx.fcitx5.android.echoime.ai.EchoConfiguredModelStore.loadAll(voicePrefs).size
+        onlineModelsPref?.summary = "已配置 $modelCount 个在线模型"
 
         val grammarId = voicePrefs.offlineRimeGrammarId.getValue()
         val offlineAsrId = voicePrefs.offlineAsrModelId.getValue()

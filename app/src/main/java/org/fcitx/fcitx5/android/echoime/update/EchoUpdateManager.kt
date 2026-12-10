@@ -6,6 +6,8 @@ package org.fcitx.fcitx5.android.echoime.update
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -41,7 +43,7 @@ object EchoUpdateManager {
 
     const val DEFAULT_MANIFEST_URL =
         "https://github.com/henlii/echoime/releases/latest/download/update-manifest.json"
-    private const val CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
+    private const val CHECK_INTERVAL_MS = 10L * 60L * 1000L
 
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -85,20 +87,54 @@ object EchoUpdateManager {
     private val _availableUpdate = MutableStateFlow<AvailableUpdate?>(null)
     val availableUpdate: StateFlow<AvailableUpdate?> = _availableUpdate.asStateFlow()
 
+    private val _downloadedReadyVersionCode = MutableStateFlow(0)
+    val downloadedReadyVersionCode: StateFlow<Int> = _downloadedReadyVersionCode.asStateFlow()
+
+    @Volatile
+    private var appContext: Context? = null
+
     @Volatile
     private var initialized = false
     private val checkInFlight = AtomicBoolean(false)
     private val downloadInFlight = AtomicBoolean(false)
 
     fun ensureInitialized(context: Context? = null) {
+        if (context != null && appContext == null) {
+            appContext = context.applicationContext
+        }
         if (initialized) return
         synchronized(this) {
             if (initialized) return
             initialized = true
             restoreCachedUpdate()
-            context?.let { cleanupObsoleteCache(it) }
+            (context ?: appContext)?.let { ctx ->
+                cleanupObsoleteCache(ctx)
+                _availableUpdate.value?.let { upd ->
+                    scope.launch { refreshReadyState(ctx, upd) }
+                }
+            }
         }
     }
+
+    private fun cachedApkFile(context: Context, versionCode: Int): File {
+        val dir = File(context.cacheDir, "echoime_updates")
+        return File(dir, "echoime-update-$versionCode.apk")
+    }
+
+    private fun refreshReadyState(context: Context, upd: AvailableUpdate) {
+        val expectedSha = upd.sha256.trim().lowercase()
+        val f = cachedApkFile(context, upd.versionCode)
+        val ready = expectedSha.length == 64 && f.isFile && runCatching { sha256File(f) == expectedSha }.getOrDefault(false)
+        _downloadedReadyVersionCode.value = if (ready) upd.versionCode else 0
+    }
+
+    private fun isUnmeteredNetwork(context: Context): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return@runCatching false
+        val net = cm.activeNetwork ?: return@runCatching false
+        val caps = cm.getNetworkCapabilities(net) ?: return@runCatching false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }.getOrDefault(false)
 
     private fun restoreCachedUpdate() {
         val prefs = AppPrefs.getInstance().internal
@@ -159,7 +195,6 @@ object EchoUpdateManager {
     fun checkInBackgroundIfDue(force: Boolean = false) {
         ensureInitialized()
         val internal = AppPrefs.getInstance().internal
-        if (!force && !internal.autoCheckUpdates.getValue()) return
         val last = internal.lastUpdateCheckMs.getValue().toLongOrNull() ?: 0L
         val now = System.currentTimeMillis()
         if (!force && last > 0L && now - last < CHECK_INTERVAL_MS) return
@@ -268,6 +303,20 @@ object EchoUpdateManager {
             )
             internal.cachedUpdateJson.setValue(json.encodeToString(upd))
             _availableUpdate.value = upd
+            val ctx = appContext
+            if (ctx != null) {
+                refreshReadyState(ctx, upd)
+                if (!force && internal.autoUpdate.getValue() &&
+                    _downloadedReadyVersionCode.value != upd.versionCode &&
+                    isUnmeteredNetwork(ctx)
+                ) {
+                    scope.launch {
+                        downloadAndVerifyApk(ctx, upd) { _, _, _ -> }.onSuccess {
+                            _downloadedReadyVersionCode.value = upd.versionCode
+                        }
+                    }
+                }
+            }
             Result.success(upd)
         } catch (e: CancellationException) {
             throw e
@@ -306,6 +355,7 @@ object EchoUpdateManager {
             }
 
             if (finalFile.isFile && sha256File(finalFile) == expectedSha) {
+                _downloadedReadyVersionCode.value = update.versionCode
                 onProgress(finalFile.length(), finalFile.length(), "校验通过，准备安装")
                 return@withContext Result.success(finalFile)
             }

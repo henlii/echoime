@@ -279,3 +279,169 @@ export function CollapsibleSection({
     </section>
   );
 }
+
+const KEY_CODE_MAP: Record<string, string> = {
+  Space: "space",
+  Tab: "tab",
+  Enter: "enter",
+  Backquote: "grave",
+  Minus: "minus",
+  Equal: "equal",
+  Comma: "comma",
+  Period: "period",
+  Slash: "slash",
+  Semicolon: "semicolon",
+  BracketLeft: "bracketleft",
+  BracketRight: "bracketright",
+  Backslash: "backslash",
+  Quote: "quote",
+};
+
+function formatHotkeyLabel(spec: string): string {
+  const s = spec.trim().toLowerCase();
+  if (!s || s === "off" || s === "none") return "已关闭";
+  return s
+    .split("+")
+    .map((p) => {
+      if (p === "ctrl" || p === "control") return "Ctrl";
+      if (p === "alt") return "Alt";
+      if (p === "shift") return "Shift";
+      if (p === "win" || p === "super" || p === "meta") return "Win";
+      if (p === "grave") return "`";
+      if (p === "minus") return "-";
+      if (p === "equal") return "=";
+      if (p === "comma") return ",";
+      if (p === "period") return ".";
+      if (p === "slash") return "/";
+      if (p === "semicolon") return ";";
+      if (p === "bracketleft") return "[";
+      if (p === "bracketright") return "]";
+      if (p === "backslash") return "\\";
+      if (p === "quote") return "'";
+      return p.toUpperCase();
+    })
+    .join(" + ");
+}
+
+function eventToHotkeySpec(e: React.KeyboardEvent): { spec?: string; error?: string } {
+  const code = e.code;
+  if (
+    code === "ControlLeft" ||
+    code === "ControlRight" ||
+    code === "AltLeft" ||
+    code === "AltRight" ||
+    code === "ShiftLeft" ||
+    code === "ShiftRight" ||
+    code === "MetaLeft" ||
+    code === "MetaRight"
+  ) {
+    return {};
+  }
+  let keyToken = "";
+  let isFn = false;
+  if (/^Key[A-Z]$/.test(code)) {
+    keyToken = code.slice(3).toLowerCase();
+  } else if (/^Digit[0-9]$/.test(code)) {
+    keyToken = code.slice(5);
+  } else if (/^F([1-9]|1[0-2])$/.test(code)) {
+    keyToken = code.toLowerCase();
+    isFn = true;
+  } else if (KEY_CODE_MAP[code]) {
+    keyToken = KEY_CODE_MAP[code];
+  } else {
+    return { error: "不支持此按键" };
+  }
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push("ctrl");
+  if (e.altKey) mods.push("alt");
+  if (e.shiftKey) mods.push("shift");
+  if (e.metaKey) mods.push("win");
+  if (mods.length === 0 && !isFn) {
+    return { error: "请搭配 Ctrl / Alt / Shift 或使用 F1-F12" };
+  }
+  return { spec: [...mods, keyToken].join("+") };
+}
+
+export function HotkeyRecorder({
+  value,
+  onChange,
+  defaultValue,
+}: {
+  value: string;
+  onChange: (spec: string) => void;
+  defaultValue?: string;
+}) {
+  const [recording, setRecording] = useState(false);
+  const [hint, setHint] = useState("");
+  const isOff = !value || value === "off" || value === "none";
+
+  return (
+    <div className="flex items-center gap-2 shrink-0">
+      {hint && <span className="text-[11.5px] text-[#DC2626] dark:text-[#F87171]">{hint}</span>}
+      <button
+        type="button"
+        onClick={() => {
+          setHint("");
+          setRecording(true);
+        }}
+        onBlur={() => {
+          setRecording(false);
+          setHint("");
+        }}
+        onKeyDown={(e) => {
+          if (!recording) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.code === "Escape") {
+            setRecording(false);
+            setHint("");
+            return;
+          }
+          if (e.code === "Backspace" || e.code === "Delete") {
+            setRecording(false);
+            setHint("");
+            onChange("off");
+            return;
+          }
+          const res = eventToHotkeySpec(e);
+          if (res.error) {
+            setHint(res.error);
+            return;
+          }
+          if (res.spec) {
+            setRecording(false);
+            setHint("");
+            onChange(res.spec);
+          }
+        }}
+        className={`shrink-0 whitespace-nowrap min-w-[116px] h-8 px-3 rounded-lg text-[12.5px] font-medium border transition-colors cursor-pointer ${
+          recording
+            ? "bg-[#EFF6FF] dark:bg-[#1E293B] border-[#2563EB] text-[#2563EB] dark:text-[#60A5FA]"
+            : isOff
+            ? "bg-[#F5F6F8] dark:bg-[#242832] border-[#E5E7EB] dark:border-[#343946] text-[#9CA3AF]"
+            : "bg-white dark:bg-[#1E2128] border-[#D1D5DB] dark:border-[#3A4050] text-[#111827] dark:text-[#F3F4F6] hover:border-[#2563EB]"
+        }`}
+      >
+        {recording ? "请按下快捷键…" : formatHotkeyLabel(value)}
+      </button>
+      {!isOff && (
+        <button
+          type="button"
+          onClick={() => onChange("off")}
+          className="shrink-0 whitespace-nowrap text-[12px] text-[#6B7280] hover:text-[#DC2626] dark:hover:text-[#F87171] cursor-pointer"
+        >
+          关闭
+        </button>
+      )}
+      {defaultValue && value !== defaultValue && (
+        <button
+          type="button"
+          onClick={() => onChange(defaultValue)}
+          className="shrink-0 whitespace-nowrap text-[12px] text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer"
+        >
+          恢复默认
+        </button>
+      )}
+    </div>
+  );
+}

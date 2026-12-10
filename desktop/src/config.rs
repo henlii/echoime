@@ -129,6 +129,14 @@ pub struct AppConfig {
     pub active_llm_provider_id: String,
     #[serde(default)]
     pub active_asr_provider_id: String,
+    #[serde(default)]
+    pub configured_models: Vec<crate::ai_client::ConfiguredModel>,
+    #[serde(default)]
+    pub selected_llm_model_id: String,
+    #[serde(default)]
+    pub selected_asr_model_id: String,
+    #[serde(default)]
+    pub selected_voice_polish_model_id: String,
 
     #[serde(default)]
     pub model_mirror_prefix: String,
@@ -153,9 +161,9 @@ pub struct AppConfig {
     #[serde(default)]
     pub onboarding_completed: bool,
 
-    // 自动更新设置
+    // 自动更新设置（每 10 分钟固定检查，开关仅控制是否自动更新）
     #[serde(default = "default_true")]
-    pub auto_check_updates: bool,
+    pub auto_update: bool,
     #[serde(default)]
     pub update_manifest_url: String,
     #[serde(default)]
@@ -272,6 +280,10 @@ impl Default for AppConfig {
             model_providers: Vec::new(),
             active_llm_provider_id: String::new(),
             active_asr_provider_id: String::new(),
+            configured_models: Vec::new(),
+            selected_llm_model_id: String::new(),
+            selected_asr_model_id: String::new(),
+            selected_voice_polish_model_id: String::new(),
             model_mirror_prefix: String::new(),
             active_grammar_id: String::new(),
             ime_theme_id: default_ime_theme_id(),
@@ -282,7 +294,7 @@ impl Default for AppConfig {
             ime_floating_bar_x: -1,
             ime_floating_bar_y: -1,
             onboarding_completed: false,
-            auto_check_updates: true,
+            auto_update: true,
             update_manifest_url: String::new(),
             skipped_update_version: String::new(),
             last_update_check_ms: 0,
@@ -373,6 +385,7 @@ impl AppConfig {
 
     pub fn resolve_defaults(&mut self) {
         self.migrate_legacy_endpoints();
+        crate::ai_client::migrate_configured_models(self);
         if self.sc_poll_interval_sec < 2 {
             self.sc_poll_interval_sec = 2;
         } else if self.sc_poll_interval_sec > 300 {
@@ -622,7 +635,7 @@ sync_dir: "C:/Users/demo/AppData/Roaming/Rime/sync"
         assert_eq!(cfg.ime_floating_bar_y, -1);
         assert_eq!(cfg.clipboard_hotkey, "alt+c");
         assert!(!cfg.onboarding_completed);
-        assert!(cfg.auto_check_updates);
+        assert!(cfg.auto_update);
         assert!(cfg.update_manifest_url.is_empty());
     }
 }

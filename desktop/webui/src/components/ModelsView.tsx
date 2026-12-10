@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
 import { useEffect, useRef, useState } from "react";
-import { Check, Download, Plus, RefreshCw, Trash2, Zap } from "lucide-react";
-import { AppSnapshot, DesktopConfig, ModelProvider, invoke, onHostEvent } from "../bridge";
+import { Download, KeyRound, Plus, RefreshCw, Trash2, Zap } from "lucide-react";
+import {
+  AppSnapshot,
+  ConfiguredModelItem,
+  DesktopConfig,
+  ModelKind,
+  ProviderTemplate,
+  invoke,
+  onHostEvent,
+} from "../bridge";
 import {
   CollapsibleSection,
   PillButton,
@@ -11,7 +19,6 @@ import {
   SettingRow,
   StatusBadge,
   TextInput,
-  ToggleSwitch,
 } from "./SettingUi";
 
 const ASR_MODEL_RE =
@@ -38,43 +45,65 @@ export function ModelsView({
   includeCloudKeys: boolean;
   setIncludeCloudKeys: (v: boolean) => void;
 }) {
-  const [subTab, setSubTab] = useState<"providers" | "offline">("providers");
-  const providers = snap.providers ?? [];
-  const [selectedId, setSelectedId] = useState<string>(
-    () => snap.activeLlmProviderId || providers[0]?.id || "siliconflow"
-  );
-  const [creatingNew, setCreatingNew] = useState(false);
+  const [subTab, setSubTab] = useState<"online" | "offline">("online");
+  const models = snap.configuredModels ?? [];
+  const templates = snap.providerTemplates ?? [];
 
-  // 右侧表单编辑态
-  const [name, setName] = useState("");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [backupUrl, setBackupUrl] = useState("");
-  const [apiKeyInput, setApiKeyInput] = useState("");
-  const [clearApiKey, setClearApiKey] = useState(false);
-  const [llmModelInput, setLlmModelInput] = useState("");
-  const [asrModelInput, setAsrModelInput] = useState("");
-  const [supportsAsr, setSupportsAsr] = useState(false);
-  const [language, setLanguage] = useState("zh");
-  const [timeoutSec, setTimeoutSec] = useState(20);
+  const [kindFilter, setKindFilter] = useState<"all" | ModelKind>("all");
+  const [selectedId, setSelectedId] = useState<string>(() => models[0]?.id || "");
+  const [creatingNew, setCreatingNew] = useState<boolean>(() => models.length === 0);
+
+  // 右侧单条模型表单态（每一条对应一个供应商的一个模型）
+  const [kind, setKind] = useState<ModelKind>("llm");
+  const [providerId, setProviderId] = useState<string>("custom");
+  const [providerName, setProviderName] = useState<string>("");
+  const [name, setName] = useState<string>("");
+  const [baseUrl, setBaseUrl] = useState<string>("");
+  const [backupUrl, setBackupUrl] = useState<string>("");
+  const [apiKeyInput, setApiKeyInput] = useState<string>("");
+  const [clearApiKey, setClearApiKey] = useState<boolean>(false);
+  const [copyKeyFromId, setCopyKeyFromId] = useState<string>("");
+  const [modelInput, setModelInput] = useState<string>("");
+  const [language, setLanguage] = useState<string>("zh");
+  const [timeoutSec, setTimeoutSec] = useState<number>(20);
+
   const [fetchedByKey, setFetchedByKey] = useState<Record<string, string[]>>({});
   const [fetchingKey, setFetchingKey] = useState<string | null>(null);
-  const [llmSearch, setLlmSearch] = useState("");
-  const [asrSearch, setAsrSearch] = useState("");
-  const [asrOnlyAudio, setAsrOnlyAudio] = useState(true);
+  const [modelSearch, setModelSearch] = useState<string>("");
+  const [asrOnlyAudio, setAsrOnlyAudio] = useState<boolean>(true);
   const fetchReqIdRef = useRef(0);
 
-  const selected: ModelProvider | undefined = creatingNew
+  const selected: ConfiguredModelItem | undefined = creatingNew
     ? undefined
-    : providers.find((p) => p.id === selectedId) ?? providers[0];
-  const currentProviderKey = creatingNew ? "__new__" : selected?.id || "__none__";
-  const remoteModels = fetchedByKey[currentProviderKey] ?? [];
-  const isFetchingCurrent = fetchingKey === currentProviderKey;
+    : models.find((m) => m.id === selectedId) ?? models[0];
+
+  const currentFormKey = creatingNew ? `__new__:${baseUrl.trim()}` : selected?.id || "__none__";
+  const remoteModels = fetchedByKey[currentFormKey] ?? [];
+  const isFetchingCurrent = fetchingKey === currentFormKey;
+
+  const filteredList =
+    kindFilter === "all" ? models : models.filter((m) => m.kind === kindFilter);
+
+  // 检测同 Base URL 下已保存 Key 的其他模型，支持一键复用 Key（不暴露明文）
+  const reusableKeySource = (() => {
+    const u = baseUrl.trim().toLowerCase();
+    if (!u) return undefined;
+    return models.find(
+      (m) =>
+        m.hasApiKey &&
+        m.baseUrl.trim().toLowerCase() === u &&
+        (creatingNew || m.id !== selected?.id)
+    );
+  })();
+
+  const activeTemplate: ProviderTemplate | undefined = templates.find(
+    (t) => t.id === providerId
+  );
 
   useEffect(() => {
     const off = onHostEvent((ev) => {
       if (ev.type !== "provider_models") return;
       const p = ev.payload as {
-        requestId?: string;
         providerKey?: string;
         ok?: boolean;
         models?: string[];
@@ -84,122 +113,122 @@ export function ModelsView({
       if (p?.ok && Array.isArray(p.models) && key) {
         const list = p.models;
         setFetchedByKey((prev) => ({ ...prev, [key]: list }));
-        if (key === currentProviderKey) {
-          setLlmSearch("");
-          setAsrSearch("");
+        if (key === currentFormKey) {
+          setModelSearch("");
           setAsrOnlyAudio(list.some(isLikelyAsrModel));
         }
       }
     });
     return off;
-  }, [currentProviderKey]);
+  }, [currentFormKey]);
 
   useEffect(() => {
     if (creatingNew) return;
-    if (!selected) return;
+    if (!selected) {
+      if (models.length === 0) {
+        setCreatingNew(true);
+      }
+      return;
+    }
     if (selected.id !== selectedId) {
       setSelectedId(selected.id);
     }
+    setKind(selected.kind);
+    setProviderId(selected.providerId || "custom");
+    setProviderName(selected.providerName || "");
     setName(selected.name);
     setBaseUrl(selected.baseUrl);
     setBackupUrl(selected.backupUrl || "");
     setApiKeyInput("");
     setClearApiKey(false);
-    setLlmModelInput(
-      selected.id === snap.activeLlmProviderId && cfg.llmModel
-        ? cfg.llmModel
-        : selected.llmModels[0] || ""
-    );
-    setAsrModelInput(
-      selected.id === snap.activeAsrProviderId && cfg.asrModel
-        ? cfg.asrModel
-        : selected.asrModels[0] || ""
-    );
-    setSupportsAsr(selected.supportsAsr);
+    setCopyKeyFromId("");
+    setModelInput(selected.model);
     setLanguage(selected.language || "zh");
     setTimeoutSec(selected.timeoutSec || 20);
-  }, [selectedId, creatingNew, snap.activeLlmProviderId, snap.activeAsrProviderId]);
+  }, [selectedId, creatingNew, models.length]);
 
-  const startNewProvider = () => {
+  const startNewModel = (defaultKind?: ModelKind) => {
     setCreatingNew(true);
+    setKind(defaultKind ?? (kindFilter === "all" ? "llm" : kindFilter));
+    setProviderId("custom");
+    setProviderName("");
     setName("");
     setBaseUrl("");
     setBackupUrl("");
     setApiKeyInput("");
     setClearApiKey(false);
-    setLlmModelInput("");
-    setAsrModelInput("");
-    setSupportsAsr(false);
+    setCopyKeyFromId("");
+    setModelInput("");
     setLanguage("zh");
     setTimeoutSec(20);
+    setModelSearch("");
   };
 
-  const buildPayload = () => {
-    const llmModels = selected?.llmModels ? [...selected.llmModels] : [];
-    const trimmedLlm = llmModelInput.trim();
-    if (trimmedLlm && !llmModels.includes(trimmedLlm)) {
-      llmModels.unshift(trimmedLlm);
+  const applyTemplate = (tpl: ProviderTemplate) => {
+    setProviderId(tpl.id);
+    setProviderName(tpl.name);
+    setBaseUrl(tpl.baseUrl);
+    const suggested = kind === "asr" ? tpl.asrModels[0] : tpl.llmModels[0];
+    if (suggested && (!modelInput.trim() || creatingNew)) {
+      setModelInput(suggested);
     }
-    const asrModels = selected?.asrModels ? [...selected.asrModels] : [];
-    const trimmedAsr = asrModelInput.trim();
-    if (trimmedAsr && !asrModels.includes(trimmedAsr)) {
-      asrModels.unshift(trimmedAsr);
-    }
-    return {
+    setCopyKeyFromId("");
+  };
+
+  const handleSave = async () => {
+    const res = await invoke<{ id?: string }>("save_configured_model", {
       id: creatingNew ? "" : selected?.id || "",
-      name: name.trim() || (creatingNew ? "自定义服务商" : selected?.name || ""),
+      name: name.trim(),
+      kind,
+      providerId,
+      providerName: providerName.trim(),
       baseUrl: baseUrl.trim(),
       backupUrl: backupUrl.trim(),
       apiKey: apiKeyInput.trim(),
       clearApiKey,
-      llmModels,
-      asrModels,
-      supportsAsr,
+      copyKeyFromId,
+      model: modelInput.trim(),
       language: language.trim() || "zh",
       timeoutSec,
-    };
-  };
-
-  const handleSave = async () => {
-    const res = await invoke<{ id?: string }>("save_provider", buildPayload());
+    });
     setApiKeyInput("");
     setClearApiKey(false);
+    setCopyKeyFromId("");
     if (creatingNew && res?.id) {
       setCreatingNew(false);
       setSelectedId(res.id);
     }
   };
 
-  const handleSetActive = async (role: "llm" | "asr") => {
-    let targetId = selected?.id || "";
+  const handleDelete = async () => {
     if (creatingNew) {
-      const saved = await invoke<{ id?: string }>("save_provider", buildPayload());
-      if (!saved?.id) return;
-      targetId = saved.id;
-      setCreatingNew(false);
-      setSelectedId(saved.id);
+      if (models.length > 0) {
+        setCreatingNew(false);
+        setSelectedId(models[0].id);
+      }
+      return;
     }
-    await invoke("set_active_provider", {
-      role,
-      providerId: targetId,
-      model: role === "asr" ? asrModelInput.trim() : llmModelInput.trim(),
-      language: language.trim() || "zh",
+    if (!selected) return;
+    await invoke("delete_configured_model", { id: selected.id });
+    const remaining = models.filter((m) => m.id !== selected.id);
+    if (remaining.length > 0) {
+      setSelectedId(remaining[0].id);
+    } else {
+      startNewModel();
+    }
+  };
+
+  const handleTest = async () => {
+    await invoke("test_configured_model", {
+      id: creatingNew ? "" : selected?.id || "",
+      copyKeyFromId,
+      kind,
       baseUrl: baseUrl.trim(),
       backupUrl: backupUrl.trim(),
       apiKey: apiKeyInput.trim(),
       clearApiKey,
-    });
-    setApiKeyInput("");
-    setClearApiKey(false);
-  };
-
-  const handleTest = async (role: "llm" | "asr") => {
-    await invoke("test_provider", {
-      role,
-      providerId: creatingNew ? "" : selected?.id || "",
-      baseUrl: baseUrl.trim(),
-      backupUrl: backupUrl.trim(),
-      apiKey: apiKeyInput.trim(),
+      model: modelInput.trim(),
+      timeoutSec,
     });
   };
 
@@ -207,12 +236,13 @@ export function ModelsView({
     const trimmedUrl = baseUrl.trim();
     if (!trimmedUrl) return;
     const reqId = String(++fetchReqIdRef.current);
-    setFetchingKey(currentProviderKey);
+    setFetchingKey(currentFormKey);
     try {
       await invoke("fetch_provider_models", {
         requestId: reqId,
-        providerKey: currentProviderKey,
-        providerId: creatingNew ? "" : selected?.id || "",
+        providerKey: currentFormKey,
+        modelId: creatingNew ? "" : selected?.id || "",
+        copyKeyFromId,
         baseUrl: trimmedUrl,
         backupUrl: backupUrl.trim(),
         apiKey: apiKeyInput.trim(),
@@ -220,35 +250,26 @@ export function ModelsView({
         timeoutSec,
       });
     } catch {
-      setFetchingKey((cur) => (cur === currentProviderKey ? null : cur));
+      setFetchingKey((cur) => (cur === currentFormKey ? null : cur));
     }
   };
 
-  const llmFiltered = (() => {
-    const q = llmSearch.trim().toLowerCase();
-    if (!q) return remoteModels;
-    return remoteModels.filter((m) => m.toLowerCase().includes(q));
-  })();
-
   const asrAudioCount = remoteModels.filter(isLikelyAsrModel).length;
-  const asrFiltered = (() => {
-    const base = asrOnlyAudio && asrAudioCount > 0 ? remoteModels.filter(isLikelyAsrModel) : remoteModels;
-    const q = asrSearch.trim().toLowerCase();
+  const visibleRemoteModels = (() => {
+    const base =
+      kind === "asr" && asrOnlyAudio && asrAudioCount > 0
+        ? remoteModels.filter(isLikelyAsrModel)
+        : remoteModels;
+    const q = modelSearch.trim().toLowerCase();
     if (!q) return base;
     return base.filter((m) => m.toLowerCase().includes(q));
   })();
 
-  const handleDeleteOrReset = async () => {
-    if (creatingNew) {
-      setCreatingNew(false);
-      return;
-    }
-    if (!selected) return;
-    await invoke("delete_provider", { id: selected.id });
-    if (!selected.builtIn) {
-      setSelectedId(providers[0]?.id || "siliconflow");
-    }
-  };
+  const templateSuggestions = activeTemplate
+    ? kind === "asr"
+      ? activeTemplate.asrModels
+      : activeTemplate.llmModels
+    : [];
 
   return (
     <>
@@ -257,62 +278,70 @@ export function ModelsView({
           value={subTab}
           onChange={setSubTab}
           options={[
-            { value: "providers", label: "在线服务商（Provider）" },
+            { value: "online", label: "在线模型" },
             { value: "offline", label: "离线与语法模型" },
           ]}
         />
         <span className="text-[12px] text-[#6B7280] dark:text-[#9CA3AF]">
-          所有 OpenAI 兼容接口均支持自由配置与主备切换
+          每条记录对应一个供应商的一个模型，配置好后在语音与 AI 页面直接选用
         </span>
       </div>
 
-      {subTab === "providers" ? (
-        <>
-          {/* 当前生效模型总览条 */}
-          <SettingCard title="当前生效模型">
-            <SettingRow
-              label="默认大模型（LLM）"
-              desc={snap.activeLlmSummary || "未配置"}
-            >
-              <PillButton onClick={() => invoke("test_llm")}>
-                <Zap className="w-3.5 h-3.5" /> 测大模型
-              </PillButton>
-            </SettingRow>
-            <SettingRow
-              label="默认语音识别（ASR）"
-              desc={snap.activeAsrSummary || "未配置"}
-            >
-              <PillButton onClick={() => invoke("test_asr")}>
-                <Zap className="w-3.5 h-3.5" /> 测语音
-              </PillButton>
-            </SettingRow>
-          </SettingCard>
+      {subTab === "online" ? (
+        <div className="grid grid-cols-[248px_minmax(0,1fr)] gap-4 items-start">
+          {/* 左侧：已配置的模型列表 */}
+          <div className="rounded-xl bg-white dark:bg-[#1E2128] border border-[#ECEEF2] dark:border-[#2B2F3A] overflow-hidden">
+            <div className="p-2.5 border-b border-[#F1F3F6] dark:border-[#262A34] space-y-2">
+              <button
+                type="button"
+                onClick={() => startNewModel()}
+                className="w-full flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-lg text-[12.5px] font-medium whitespace-nowrap text-[#2563EB] dark:text-[#60A5FA] bg-[#EFF6FF] dark:bg-[#1E293B] hover:bg-[#DBEAFE] dark:hover:bg-[#263552] transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" /> 添加模型
+              </button>
+              {models.length > 0 && (
+                <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#F5F6F8] dark:bg-[#242832] text-[11.5px]">
+                  {(
+                    [
+                      ["all", `全部 (${models.length})`],
+                      ["llm", "大模型"],
+                      ["asr", "语音"],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setKindFilter(val)}
+                      className={`py-1 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        kindFilter === val
+                          ? "bg-white dark:bg-[#1E2128] text-[#2563EB] dark:text-[#60A5FA] shadow-xs"
+                          : "text-[#6B7280] dark:text-[#9CA3AF]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
 
-          {/* Agent 风格双栏 Provider 配置 */}
-          <div className="grid grid-cols-[232px_minmax(0,1fr)] gap-4 items-start">
-            {/* 左侧 Provider 列表 */}
-            <div className="rounded-xl bg-white dark:bg-[#1E2128] border border-[#ECEEF2] dark:border-[#2B2F3A] overflow-hidden">
-              <div className="p-2.5 border-b border-[#F1F3F6] dark:border-[#262A34]">
-                <button
-                  type="button"
-                  onClick={startNewProvider}
-                  className="w-full flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-lg text-[12.5px] font-medium whitespace-nowrap text-[#2563EB] dark:text-[#60A5FA] bg-[#EFF6FF] dark:bg-[#1E293B] hover:bg-[#DBEAFE] dark:hover:bg-[#263552] transition-colors cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" /> 新增自定义 Provider
-                </button>
-              </div>
-              <div className="max-h-[460px] overflow-y-auto p-1.5 space-y-0.5">
-                {providers.map((p) => {
-                  const isSel = !creatingNew && selected?.id === p.id;
-                  const isLlm = snap.activeLlmProviderId === p.id;
-                  const isAsr = snap.activeAsrProviderId === p.id;
+            <div className="max-h-[500px] overflow-y-auto p-1.5 space-y-0.5">
+              {filteredList.length === 0 ? (
+                <div className="px-3 py-8 text-center text-[12px] text-[#9CA3AF] leading-relaxed">
+                  {models.length === 0
+                    ? "暂无已配置模型，请在右侧新增"
+                    : "当前分类下暂无模型"}
+                </div>
+              ) : (
+                filteredList.map((m) => {
+                  const isSel = !creatingNew && selected?.id === m.id;
                   return (
                     <button
-                      key={p.id}
+                      key={m.id}
                       type="button"
                       onClick={() => {
                         setCreatingNew(false);
-                        setSelectedId(p.id);
+                        setSelectedId(m.id);
                       }}
                       className={`w-full text-left px-2.5 py-2 rounded-lg transition-colors cursor-pointer ${
                         isSel
@@ -322,104 +351,162 @@ export function ModelsView({
                     >
                       <div className="flex items-center justify-between gap-1.5">
                         <span className="text-[13px] font-medium truncate">
-                          {p.name}
+                          {m.name}
                         </span>
-                        {p.hasApiKey && (
+                        {m.hasApiKey && (
                           <span
                             className="w-1.5 h-1.5 rounded-full bg-[#10B981] shrink-0"
                             title="已配置 API Key"
                           />
                         )}
                       </div>
-                      <div className="flex items-center gap-1 mt-1 flex-wrap">
-                        <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-[#F3F4F6] dark:bg-[#2B303C] text-[#6B7280] dark:text-[#9CA3AF]">
-                          LLM
+                      <div className="flex items-center gap-1.5 mt-1">
+                        <span
+                          className={`shrink-0 text-[10px] px-1.5 py-0.2 rounded font-medium ${
+                            m.kind === "asr"
+                              ? "bg-[#D1FAE5] dark:bg-[#065F46]/50 text-[#047857] dark:text-[#6EE7B7]"
+                              : "bg-[#DBEAFE] dark:bg-[#1D4ED8]/40 text-[#1D4ED8] dark:text-[#93C5FD]"
+                          }`}
+                        >
+                          {m.kind === "asr" ? "语音" : "LLM"}
                         </span>
-                        {p.supportsAsr && (
-                          <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-[#F3F4F6] dark:bg-[#2B303C] text-[#6B7280] dark:text-[#9CA3AF]">
-                            ASR
-                          </span>
-                        )}
-                        {isLlm && (
-                          <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-[#DBEAFE] dark:bg-[#1D4ED8]/40 text-[#1D4ED8] dark:text-[#93C5FD] font-medium">
-                            默认 LLM
-                          </span>
-                        )}
-                        {isAsr && (
-                          <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-[#D1FAE5] dark:bg-[#065F46]/50 text-[#047857] dark:text-[#6EE7B7] font-medium">
-                            默认语音
-                          </span>
-                        )}
+                        <span className="text-[11px] text-[#6B7280] dark:text-[#9CA3AF] truncate">
+                          {m.providerName ? `${m.providerName} · ` : ""}
+                          {m.model}
+                        </span>
                       </div>
                     </button>
                   );
-                })}
-              </div>
+                })
+              )}
             </div>
+          </div>
 
-            {/* 右侧选中 Provider 配置卡 */}
-            <SettingCard
-              title={
-                creatingNew
-                  ? "新增自定义服务商（OpenAI 兼容）"
-                  : selected?.name || "服务商配置"
-              }
-              subtitle={
-                creatingNew
-                  ? "填写自建网关 / OneAPI / 中转站地址与密钥"
-                  : selected?.note || "内置常用端点，可直接填入 API Key 启用或改为自定义反代地址"
-              }
-              action={
-                <div className="flex items-center gap-2">
-                  <PillButton variant="ghost" onClick={handleDeleteOrReset}>
-                    {creatingNew
-                      ? "取消"
-                      : selected?.builtIn
-                      ? "恢复默认"
-                      : "删除"}
+          {/* 右侧：新增或编辑单条模型 */}
+          <SettingCard
+            title={creatingNew ? "添加模型" : selected?.name || "编辑模型"}
+            subtitle="每一条对应一个供应商的一个模型，同一供应商可添加多条"
+            action={
+              <div className="flex items-center gap-2">
+                <PillButton onClick={handleTest} disabled={!baseUrl.trim()}>
+                  <Zap className="w-3.5 h-3.5" /> 测试连通
+                </PillButton>
+                {(!creatingNew || models.length > 0) && (
+                  <PillButton
+                    variant={creatingNew ? "ghost" : "danger"}
+                    onClick={handleDelete}
+                  >
+                    {creatingNew ? "取消" : "删除"}
                   </PillButton>
-                  <PillButton variant="primary" onClick={handleSave}>
-                    保存配置
-                  </PillButton>
-                </div>
-              }
-            >
-              <div className="p-5 space-y-4">
-                {(creatingNew || !selected?.builtIn) && (
-                  <div className="space-y-1.5">
-                    <label className="text-[12.5px] font-medium text-[#374151] dark:text-[#D1D5DB]">
-                      服务商名称
-                    </label>
-                    <TextInput
-                      value={name}
-                      onChange={setName}
-                      placeholder="例如：我的 OneAPI / 公司内网网关"
-                    />
-                  </div>
                 )}
+                <PillButton variant="primary" onClick={handleSave}>
+                  保存
+                </PillButton>
+              </div>
+            }
+          >
+            <div className="p-5 space-y-4">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <label className="text-[12.5px] font-medium text-[#374151] dark:text-[#D1D5DB]">
+                  模型类型
+                </label>
+                <SegmentedControl
+                  value={kind}
+                  onChange={setKind}
+                  options={[
+                    { value: "llm", label: "大模型（LLM）" },
+                    { value: "asr", label: "语音识别（ASR）" },
+                  ]}
+                />
+              </div>
 
+              {/* 常用供应商快填模板 */}
+              <div className="space-y-1.5">
+                <label className="text-[12.5px] font-medium text-[#374151] dark:text-[#D1D5DB]">
+                  常用供应商模板（点击快填地址，也可直接自定义）
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {templates
+                    .filter((t) => kind === "llm" || t.supportsAsr)
+                    .map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => applyTemplate(tpl)}
+                        className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
+                          providerId === tpl.id
+                            ? "bg-[#EFF6FF] dark:bg-[#1E293B] border-[#2563EB] text-[#2563EB] dark:text-[#60A5FA] font-medium"
+                            : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB] hover:border-[#93C5FD]"
+                        }`}
+                      >
+                        {tpl.name}
+                      </button>
+                    ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
                   <label className="text-[12.5px] font-medium text-[#374151] dark:text-[#D1D5DB]">
-                    API 接口地址（Base URL）
+                    供应商名称
                   </label>
                   <TextInput
-                    value={baseUrl}
-                    onChange={setBaseUrl}
-                    placeholder="https://api.example.com/v1"
+                    value={providerName}
+                    onChange={setProviderName}
+                    placeholder="例如：硅基流动 / DeepSeek / 自建网关"
                   />
                 </div>
-
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <label className="text-[12.5px] font-medium text-[#374151] dark:text-[#D1D5DB]">
-                      API Key
-                    </label>
+                  <label className="text-[12.5px] font-medium text-[#374151] dark:text-[#D1D5DB]">
+                    配置备注名（可选）
+                  </label>
+                  <TextInput
+                    value={name}
+                    onChange={setName}
+                    placeholder="留空自动用「供应商 · 模型」"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[12.5px] font-medium text-[#374151] dark:text-[#D1D5DB]">
+                  API 接口地址（Base URL）
+                </label>
+                <TextInput
+                  value={baseUrl}
+                  onChange={setBaseUrl}
+                  placeholder="https://api.example.com/v1"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-[12.5px] font-medium text-[#374151] dark:text-[#D1D5DB]">
+                    API Key
+                  </label>
+                  <div className="flex items-center gap-3">
+                    {reusableKeySource && !apiKeyInput && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCopyKeyFromId(reusableKeySource.id);
+                          setClearApiKey(false);
+                        }}
+                        className="inline-flex items-center gap-1 text-[11.5px] text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer"
+                      >
+                        <KeyRound className="w-3 h-3" />
+                        {copyKeyFromId === reusableKeySource.id
+                          ? `已选用「${reusableKeySource.name}」的 Key`
+                          : `复用「${reusableKeySource.name}」的 Key`}
+                      </button>
+                    )}
                     {!creatingNew && selected?.hasApiKey && !clearApiKey && (
                       <button
                         type="button"
                         onClick={() => {
                           setClearApiKey(true);
                           setApiKeyInput("");
+                          setCopyKeyFromId("");
                         }}
                         className="text-[11.5px] text-[#DC2626] dark:text-[#F87171] hover:underline cursor-pointer"
                       >
@@ -427,58 +514,68 @@ export function ModelsView({
                       </button>
                     )}
                   </div>
-                  <TextInput
-                    type="password"
-                    value={apiKeyInput}
-                    onChange={(v) => {
-                      setApiKeyInput(v);
-                      if (v) setClearApiKey(false);
-                    }}
-                    placeholder={
-                      !creatingNew && selected?.hasApiKey && !clearApiKey
-                        ? `已保存（${selected.apiKeyMask}），留空保持不变`
-                        : "输入该服务商的 API Key（本地 Ollama 可留空）"
+                </div>
+                <TextInput
+                  type="password"
+                  value={apiKeyInput}
+                  onChange={(v) => {
+                    setApiKeyInput(v);
+                    if (v) {
+                      setClearApiKey(false);
+                      setCopyKeyFromId("");
                     }
-                  />
+                  }}
+                  placeholder={
+                    copyKeyFromId && reusableKeySource
+                      ? `保存时将复用「${reusableKeySource.name}」的 API Key`
+                      : !creatingNew && selected?.hasApiKey && !clearApiKey
+                      ? `已保存（${selected.apiKeyMask}），留空保持不变`
+                      : "输入 API Key（本地 Ollama 可留空）"
+                  }
+                />
+              </div>
+
+              {/* 单模型 ID 与在线获取 */}
+              <div className="rounded-xl p-3.5 bg-[#F8FAFC] dark:bg-[#242832] border border-[#ECEEF2] dark:border-[#2E3340] space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[13px] font-semibold whitespace-nowrap">
+                    模型 ID
+                  </span>
+                  <PillButton
+                    disabled={isFetchingCurrent || !baseUrl.trim()}
+                    onClick={handleFetchModels}
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isFetchingCurrent ? "animate-spin" : ""}`}
+                    />
+                    {isFetchingCurrent ? "获取中…" : "获取模型"}
+                  </PillButton>
                 </div>
 
-                {/* 大模型 LLM 选择区 */}
-                <div className="rounded-xl p-3.5 bg-[#F8FAFC] dark:bg-[#242832] border border-[#ECEEF2] dark:border-[#2E3340] space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="text-[13px] font-semibold whitespace-nowrap">大模型（LLM）</span>
-                    <div className="shrink-0 flex items-center gap-2">
-                      <PillButton
-                        disabled={isFetchingCurrent || !baseUrl.trim()}
-                        onClick={handleFetchModels}
-                      >
-                        <RefreshCw
-                          className={`w-3.5 h-3.5 ${isFetchingCurrent ? "animate-spin" : ""}`}
-                        />
-                        {isFetchingCurrent ? "获取中…" : "获取模型"}
-                      </PillButton>
-                      <PillButton onClick={() => handleTest("llm")}>
-                        测试连通
-                      </PillButton>
-                      <PillButton
-                        variant="primary"
-                        onClick={() => handleSetActive("llm")}
-                      >
-                        <Check className="w-3.5 h-3.5" /> 设为默认大模型
-                      </PillButton>
-                    </div>
-                  </div>
-                  {remoteModels.length > 0 ? (
-                    <div className="space-y-2 rounded-lg p-2.5 bg-white/80 dark:bg-[#1A1D24] border border-[#E5E7EB] dark:border-[#303543]">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF]">
-                          远端模型（共 {remoteModels.length} 个{llmSearch.trim() ? `，匹配 ${llmFiltered.length} 个` : ""}）
-                        </span>
+                {remoteModels.length > 0 ? (
+                  <div className="space-y-2 rounded-lg p-2.5 bg-white/80 dark:bg-[#1A1D24] border border-[#E5E7EB] dark:border-[#303543]">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF]">
+                        远端模型（共 {remoteModels.length} 个，当前显示 {visibleRemoteModels.length} 个）
+                      </span>
+                      <div className="flex items-center gap-3">
+                        {kind === "asr" && asrAudioCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setAsrOnlyAudio((v) => !v)}
+                            className="text-[11.5px] text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer"
+                          >
+                            {asrOnlyAudio
+                              ? `显示全部（${remoteModels.length}）`
+                              : `仅看语音（${asrAudioCount}）`}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
                             setFetchedByKey((prev) => {
                               const next = { ...prev };
-                              delete next[currentProviderKey];
+                              delete next[currentFormKey];
                               return next;
                             })
                           }
@@ -487,213 +584,104 @@ export function ModelsView({
                           收起列表
                         </button>
                       </div>
-                      <TextInput
-                        value={llmSearch}
-                        onChange={setLlmSearch}
-                        placeholder="搜索模型名，例如 qwen / deepseek / gpt…"
-                      />
-                      <div className="max-h-44 overflow-y-auto flex flex-wrap gap-1.5 pt-0.5">
-                        {llmFiltered.slice(0, MAX_RENDERED_REMOTE_MODELS).map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => setLlmModelInput(m)}
-                            className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
-                              llmModelInput === m
-                                ? "bg-[#EFF6FF] dark:bg-[#1E293B] border-[#2563EB] text-[#2563EB] dark:text-[#60A5FA] font-medium"
-                                : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB] hover:border-[#93C5FD]"
-                            }`}
-                          >
-                            {m}
-                          </button>
-                        ))}
-                        {llmFiltered.length === 0 && (
-                          <span className="text-[12px] text-[#9CA3AF] py-1">
-                            无匹配模型，可清空搜索词或直接手动输入
-                          </span>
-                        )}
-                      </div>
-                      {llmFiltered.length > MAX_RENDERED_REMOTE_MODELS && (
-                        <div className="text-[11px] text-[#9CA3AF]">
-                          仅展示前 {MAX_RENDERED_REMOTE_MODELS} 项，输入关键词可进一步筛选
-                        </div>
-                      )}
                     </div>
-                  ) : (
-                    !creatingNew &&
-                    selected &&
-                    selected.llmModels.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {selected.llmModels.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => setLlmModelInput(m)}
-                            className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
-                              llmModelInput === m
-                                ? "bg-[#EFF6FF] dark:bg-[#1E293B] border-[#2563EB] text-[#2563EB] dark:text-[#60A5FA] font-medium"
-                                : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB] hover:border-[#93C5FD]"
-                            }`}
-                          >
-                            {m}
-                          </button>
-                        ))}
-                      </div>
-                    )
-                  )}
-                  <TextInput
-                    value={llmModelInput}
-                    onChange={setLlmModelInput}
-                    placeholder="选择上方模型或手动输入模型名"
-                  />
-                </div>
-
-                {/* 在线语音 ASR 选择区 */}
-                <div className="rounded-xl p-3.5 bg-[#F8FAFC] dark:bg-[#242832] border border-[#ECEEF2] dark:border-[#2E3340] space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-2.5">
-                      <span className="text-[13px] font-semibold whitespace-nowrap">
-                        在线语音识别（ASR）
-                      </span>
-                      <ToggleSwitch
-                        checked={supportsAsr}
-                        onChange={setSupportsAsr}
-                      />
-                    </div>
-                    {supportsAsr && (
-                      <div className="shrink-0 flex items-center gap-2">
-                        <PillButton
-                          disabled={isFetchingCurrent || !baseUrl.trim()}
-                          onClick={handleFetchModels}
-                        >
-                          <RefreshCw
-                            className={`w-3.5 h-3.5 ${isFetchingCurrent ? "animate-spin" : ""}`}
-                          />
-                          {isFetchingCurrent ? "获取中…" : "获取模型"}
-                        </PillButton>
-                        <PillButton onClick={() => handleTest("asr")}>
-                          测试语音
-                        </PillButton>
-                        <PillButton
-                          variant="primary"
-                          onClick={() => handleSetActive("asr")}
-                        >
-                          <Check className="w-3.5 h-3.5" /> 设为默认在线语音
-                        </PillButton>
-                      </div>
-                    )}
-                  </div>
-                  {supportsAsr && (
-                    <>
-                      {remoteModels.length > 0 ? (
-                        <div className="space-y-2 rounded-lg p-2.5 bg-white/80 dark:bg-[#1A1D24] border border-[#E5E7EB] dark:border-[#303543]">
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <span className="text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF]">
-                              远端模型（共 {remoteModels.length} 个，当前显示 {asrFiltered.length} 个）
-                            </span>
-                            {asrAudioCount > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => setAsrOnlyAudio((v) => !v)}
-                                className="text-[11.5px] text-[#2563EB] dark:text-[#60A5FA] hover:underline cursor-pointer"
-                              >
-                                {asrOnlyAudio
-                                  ? `显示全部（${remoteModels.length}）`
-                                  : `仅看语音（${asrAudioCount}）`}
-                              </button>
-                            )}
-                          </div>
-                          <TextInput
-                            value={asrSearch}
-                            onChange={setAsrSearch}
-                            placeholder="搜索语音模型名，例如 whisper / sensevoice…"
-                          />
-                          <div className="max-h-36 overflow-y-auto flex flex-wrap gap-1.5 pt-0.5">
-                            {asrFiltered.slice(0, MAX_RENDERED_REMOTE_MODELS).map((m) => (
-                              <button
-                                key={m}
-                                type="button"
-                                onClick={() => setAsrModelInput(m)}
-                                className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
-                                  asrModelInput === m
-                                    ? "bg-[#ECFDF5] dark:bg-[#122D24] border-[#10B981] text-[#059669] dark:text-[#34D399] font-medium"
-                                    : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB]"
-                                }`}
-                              >
-                                {m}
-                              </button>
-                            ))}
-                            {asrFiltered.length === 0 && (
-                              <span className="text-[12px] text-[#9CA3AF] py-1">
-                                无匹配模型，可切换「显示全部」或手动输入
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      ) : (
-                        !creatingNew &&
-                        selected &&
-                        selected.asrModels.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5">
-                            {selected.asrModels.map((m) => (
-                              <button
-                                key={m}
-                                type="button"
-                                onClick={() => setAsrModelInput(m)}
-                                className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
-                                  asrModelInput === m
-                                    ? "bg-[#ECFDF5] dark:bg-[#122D24] border-[#10B981] text-[#059669] dark:text-[#34D399] font-medium"
-                                    : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB]"
-                                }`}
-                              >
-                                {m}
-                              </button>
-                            ))}
-                          </div>
-                        )
-                      )}
-                      <div className="grid grid-cols-[1fr_96px] gap-2">
-                        <TextInput
-                          value={asrModelInput}
-                          onChange={setAsrModelInput}
-                          placeholder="语音模型名（如 whisper-1）"
-                        />
-                        <TextInput
-                          value={language}
-                          onChange={setLanguage}
-                          placeholder="语言 zh"
-                        />
-                      </div>
-                    </>
-                  )}
-                </div>
-
-                <CollapsibleSection
-                  title="备用地址与超时（可选）"
-                  subtitle="主地址不可达时自动故障转移到备用地址"
-                >
-                  <SettingRow label="备用 Base URL">
                     <TextInput
-                      className="w-64"
-                      value={backupUrl}
-                      onChange={setBackupUrl}
-                      placeholder="留空不启用备用地址"
-                    />
-                  </SettingRow>
-                  <SettingRow label="请求超时（秒）">
-                    <TextInput
-                      className="w-24"
-                      value={String(timeoutSec)}
-                      onChange={(v) =>
-                        setTimeoutSec(Math.max(5, Math.min(120, Number(v) || 20)))
+                      value={modelSearch}
+                      onChange={setModelSearch}
+                      placeholder={
+                        kind === "asr"
+                          ? "搜索语音模型名，例如 whisper / sensevoice…"
+                          : "搜索模型名，例如 qwen / deepseek / gpt…"
                       }
                     />
-                  </SettingRow>
-                </CollapsibleSection>
+                    <div className="max-h-44 overflow-y-auto flex flex-wrap gap-1.5 pt-0.5">
+                      {visibleRemoteModels.slice(0, MAX_RENDERED_REMOTE_MODELS).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setModelInput(m)}
+                          className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
+                            modelInput === m
+                              ? "bg-[#EFF6FF] dark:bg-[#1E293B] border-[#2563EB] text-[#2563EB] dark:text-[#60A5FA] font-medium"
+                              : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB] hover:border-[#93C5FD]"
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                      {visibleRemoteModels.length === 0 && (
+                        <span className="text-[12px] text-[#9CA3AF] py-1">
+                          无匹配模型，可清空搜索词或直接手动输入
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  templateSuggestions.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {templateSuggestions.map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setModelInput(m)}
+                          className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
+                            modelInput === m
+                              ? "bg-[#EFF6FF] dark:bg-[#1E293B] border-[#2563EB] text-[#2563EB] dark:text-[#60A5FA] font-medium"
+                              : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB] hover:border-[#93C5FD]"
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                  )
+                )}
+
+                <div className={kind === "asr" ? "grid grid-cols-[1fr_96px] gap-2" : ""}>
+                  <TextInput
+                    value={modelInput}
+                    onChange={setModelInput}
+                    placeholder={
+                      kind === "asr"
+                        ? "选择上方模型或手动输入（如 whisper-1）"
+                        : "选择上方模型或手动输入（如 deepseek-chat）"
+                    }
+                  />
+                  {kind === "asr" && (
+                    <TextInput
+                      value={language}
+                      onChange={setLanguage}
+                      placeholder="语言 zh"
+                    />
+                  )}
+                </div>
               </div>
-            </SettingCard>
-          </div>
-        </>
+
+              <CollapsibleSection
+                title="备用地址与超时（可选）"
+                subtitle="主地址不可达时自动切换到备用地址"
+              >
+                <SettingRow label="备用 Base URL">
+                  <TextInput
+                    className="w-64"
+                    value={backupUrl}
+                    onChange={setBackupUrl}
+                    placeholder="留空不启用备用地址"
+                  />
+                </SettingRow>
+                <SettingRow label="请求超时（秒）">
+                  <TextInput
+                    className="w-24"
+                    value={String(timeoutSec)}
+                    onChange={(v) =>
+                      setTimeoutSec(Math.max(5, Math.min(120, Number(v) || 20)))
+                    }
+                  />
+                </SettingRow>
+              </CollapsibleSection>
+            </div>
+          </SettingCard>
+        </div>
       ) : (
         <>
           <SettingCard title="万象语法与离线语音模型" subtitle={snap.modelEnvSummary}>
@@ -732,7 +720,9 @@ export function ModelsView({
                   >
                     <div>
                       <div className="flex items-center justify-between gap-2">
-                        <span className="min-w-0 truncate text-[13.5px] font-semibold">{m.name}</span>
+                        <span className="min-w-0 truncate text-[13.5px] font-semibold">
+                          {m.name}
+                        </span>
                         <span className="shrink-0 whitespace-nowrap text-[11px] px-2 py-0.5 rounded-full bg-white dark:bg-[#1E2128] text-[#6B7280] border border-[#E5E7EB] dark:border-[#343946]">
                           {m.sizeLabel}
                         </span>
@@ -791,7 +781,7 @@ export function ModelsView({
                 </PillButton>
               </div>
             </SettingRow>
-            <SettingRow label="云端同步 AI 模型配置" desc="在多台设备间复用在线模型端点">
+            <SettingRow label="云端同步 AI 模型配置" desc="在多台设备间复用在线模型配置">
               <div className="flex items-center gap-2">
                 <label className="shrink-0 whitespace-nowrap flex items-center gap-1.5 text-[12px] text-[#6B7280] cursor-pointer">
                   <input
@@ -799,17 +789,17 @@ export function ModelsView({
                     checked={includeCloudKeys}
                     onChange={(e) => setIncludeCloudKeys(e.target.checked)}
                   />
-                  含 API Key
+                  包含 Key
                 </label>
                 <PillButton
                   onClick={() =>
                     invoke("push_ai_profile", { includeKeys: includeCloudKeys })
                   }
                 >
-                  推送到云端
+                  上传
                 </PillButton>
                 <PillButton onClick={() => invoke("pull_ai_profile")}>
-                  从云端拉取
+                  拉取
                 </PillButton>
               </div>
             </SettingRow>

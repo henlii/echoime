@@ -672,8 +672,8 @@
     <string name="echo_onboarding_sum_pending">完成 4 步引导：启用输入法、外观、语音 AI 与云同步</string>
     <string name="echo_onboarding_sum_done">随时重新检查输入法启用、外观、语音 AI 与云同步</string>
     <string name="echo_update_check">检查更新</string>
-    <string name="echo_update_auto">自动检查更新</string>
-    <string name="echo_update_auto_summary">后台每 24 小时静默检查一次，发现新版本时在 Logo 右上角显示小圆点</string>
+    <string name="echo_update_auto">自动更新</string>
+    <string name="echo_update_auto_summary">每 10 分钟后台自动检查；开启后在 Wi-Fi 下自动预下载并校验安装包，点一键升级即可直接安装</string>
     <string name="echo_update_custom_url">自定义更新清单地址</string>
     <string name="echo_update_banner_title">EchoIME v%1$s 可用</string>
     <string name="echo_update_one_tap">去安装</string>

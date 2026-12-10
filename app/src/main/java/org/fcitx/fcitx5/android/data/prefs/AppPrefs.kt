@@ -76,6 +76,10 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             "echo_auto_check_updates",
             true
         )
+        val autoUpdate = bool(
+            "echo_auto_update",
+            true
+        )
         val updateManifestUrl = string(
             "echo_update_manifest_url",
             ""
@@ -473,6 +477,11 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val modelProvidersJson = string("echo_model_providers_json", "")
         val activeLlmProviderId = string("echo_active_llm_provider_id", "")
         val activeAsrProviderId = string("echo_active_asr_provider_id", "")
+        val configuredModelsJson = string("echo_configured_models_json", "")
+        val selectedLlmModelId = string("echo_selected_llm_model_id", "")
+        val selectedAsrModelId = string("echo_selected_asr_model_id", "")
+        val selectedVoicePolishModelId = string("echo_selected_voice_polish_model_id", "")
+        val selectedCloudPredModelId = string("echo_selected_cloud_pred_model_id", "")
         val customAiActionsJson = string("echo_custom_ai_actions_json", "")
         val styleProfileWork = string("echo_ai_style_profile_work", "")
         val styleProfileCasual = string("echo_ai_style_profile_casual", "")

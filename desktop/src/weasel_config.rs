@@ -105,7 +105,27 @@ pub struct WeaselAppearanceConfig {
     pub round_corner: i32,
     pub border_width: i32,
     pub page_size: i32,
+    #[serde(default = "default_switch_key")]
+    pub switch_key: String,
     pub shift_switch_mode: String,
+    #[serde(default)]
+    pub page_comma_period: bool,
+    #[serde(default = "default_trad_hotkey")]
+    pub trad_toggle_hotkey: String,
+    #[serde(default = "default_punct_hotkey")]
+    pub punct_toggle_hotkey: String,
+}
+
+fn default_switch_key() -> String {
+    "shift_l".to_string()
+}
+
+fn default_trad_hotkey() -> String {
+    "ctrl+shift+f".to_string()
+}
+
+fn default_punct_hotkey() -> String {
+    "ctrl+period".to_string()
 }
 
 impl Default for WeaselAppearanceConfig {
@@ -119,7 +139,11 @@ impl Default for WeaselAppearanceConfig {
             round_corner: 6,
             border_width: 1,
             page_size: 5,
+            switch_key: default_switch_key(),
             shift_switch_mode: "commit_code".to_string(),
+            page_comma_period: false,
+            trad_toggle_hotkey: default_trad_hotkey(),
+            punct_toggle_hotkey: default_punct_hotkey(),
         }
     }
 }
@@ -132,9 +156,25 @@ impl WeaselAppearanceConfig {
         } else {
             self.font_face.trim().to_string()
         };
+        let switch_key = match self.switch_key.as_str() {
+            "shift_l" | "shift_r" | "shift_both" | "control_l" | "control_r" | "none" => {
+                self.switch_key.clone()
+            }
+            _ => default_switch_key(),
+        };
         let shift = match self.shift_switch_mode.as_str() {
-            "commit_code" | "inline_ascii" | "noop" => self.shift_switch_mode.clone(),
+            "commit_code" | "commit_text" | "inline_ascii" | "noop" => {
+                self.shift_switch_mode.clone()
+            }
             _ => "commit_code".to_string(),
+        };
+        let trad_toggle_hotkey = match self.trad_toggle_hotkey.as_str() {
+            "ctrl+shift+f" | "ctrl+shift+j" | "off" => self.trad_toggle_hotkey.clone(),
+            _ => default_trad_hotkey(),
+        };
+        let punct_toggle_hotkey = match self.punct_toggle_hotkey.as_str() {
+            "ctrl+period" | "off" => self.punct_toggle_hotkey.clone(),
+            _ => default_punct_hotkey(),
         };
         Self {
             color_scheme: scheme,
@@ -145,7 +185,11 @@ impl WeaselAppearanceConfig {
             round_corner: self.round_corner.clamp(0, 12),
             border_width: self.border_width.clamp(0, 3),
             page_size: self.page_size.clamp(3, 9),
+            switch_key,
             shift_switch_mode: shift,
+            page_comma_period: self.page_comma_period,
+            trad_toggle_hotkey,
+            punct_toggle_hotkey,
         }
     }
 }
@@ -248,8 +292,66 @@ pub fn load_weasel_config(rime_dir: &Path) -> WeaselAppearanceConfig {
     if let Some(n) = map_get_i32(&d_patch, "menu/page_size") {
         cfg.page_size = n;
     }
-    if let Some(s) = map_get_str(&d_patch, "ascii_composer/switch_key/Shift_L") {
-        cfg.shift_switch_mode = s;
+    let sl = map_get_str(&d_patch, "ascii_composer/switch_key/Shift_L");
+    let sr = map_get_str(&d_patch, "ascii_composer/switch_key/Shift_R");
+    let cl = map_get_str(&d_patch, "ascii_composer/switch_key/Control_L");
+    let cr = map_get_str(&d_patch, "ascii_composer/switch_key/Control_R");
+    fn active_mode(v: &Option<String>) -> Option<&str> {
+        v.as_deref().filter(|s| !s.is_empty() && *s != "noop")
+    }
+    match (active_mode(&sl), active_mode(&sr), active_mode(&cl), active_mode(&cr)) {
+        (Some(m), Some(_), _, _) => {
+            cfg.switch_key = "shift_both".into();
+            cfg.shift_switch_mode = m.into();
+        }
+        (Some(m), None, _, _) => {
+            cfg.switch_key = "shift_l".into();
+            cfg.shift_switch_mode = m.into();
+        }
+        (None, Some(m), _, _) => {
+            cfg.switch_key = "shift_r".into();
+            cfg.shift_switch_mode = m.into();
+        }
+        (None, None, Some(m), _) => {
+            cfg.switch_key = "control_l".into();
+            cfg.shift_switch_mode = m.into();
+        }
+        (None, None, None, Some(m)) => {
+            cfg.switch_key = "control_r".into();
+            cfg.shift_switch_mode = m.into();
+        }
+        (None, None, None, None) => {
+            if sl.is_some() || sr.is_some() || cl.is_some() || cr.is_some() {
+                cfg.switch_key = "none".into();
+            }
+        }
+    }
+    if let Some(Value::Sequence(bindings)) = d_patch.get(Value::String("key_binder/bindings/+".into())) {
+        let mut has_comma = false;
+        let mut trad = "off".to_string();
+        let mut punct = "off".to_string();
+        for item in bindings {
+            let Some(m) = item.as_mapping() else {
+                continue;
+            };
+            let accept = map_get_str(m, "accept").unwrap_or_default();
+            let toggle = map_get_str(m, "toggle").unwrap_or_default();
+            let send = map_get_str(m, "send").unwrap_or_default();
+            if accept == "comma" && send == "Page_Up" {
+                has_comma = true;
+            } else if toggle == "traditionalization" {
+                if accept.eq_ignore_ascii_case("Control+Shift+F") {
+                    trad = "ctrl+shift+f".into();
+                } else if accept.eq_ignore_ascii_case("Control+Shift+J") {
+                    trad = "ctrl+shift+j".into();
+                }
+            } else if toggle == "ascii_punct" && accept == "Control+period" {
+                punct = "ctrl+period".into();
+            }
+        }
+        cfg.page_comma_period = has_comma;
+        cfg.trad_toggle_hotkey = trad;
+        cfg.punct_toggle_hotkey = punct;
     }
     cfg.clamped()
 }
@@ -382,10 +484,70 @@ pub fn save_weasel_config(rime_dir: &Path, cfg: &WeaselAppearanceConfig) -> Resu
         Value::String("menu/page_size".into()),
         Value::Number(c.page_size.into()),
     );
+    let effective_mode = if c.switch_key == "none" {
+        "noop"
+    } else {
+        c.shift_switch_mode.as_str()
+    };
+    let (sl, sr, cl, cr) = match c.switch_key.as_str() {
+        "shift_l" => (effective_mode, "noop", "noop", "noop"),
+        "shift_r" => ("noop", effective_mode, "noop", "noop"),
+        "shift_both" => (effective_mode, effective_mode, "noop", "noop"),
+        "control_l" => ("noop", "noop", effective_mode, "noop"),
+        "control_r" => ("noop", "noop", "noop", effective_mode),
+        _ => ("noop", "noop", "noop", "noop"),
+    };
     d_patch.insert(
         Value::String("ascii_composer/switch_key/Shift_L".into()),
-        Value::String(c.shift_switch_mode.clone()),
+        Value::String(sl.into()),
     );
+    d_patch.insert(
+        Value::String("ascii_composer/switch_key/Shift_R".into()),
+        Value::String(sr.into()),
+    );
+    d_patch.insert(
+        Value::String("ascii_composer/switch_key/Control_L".into()),
+        Value::String(cl.into()),
+    );
+    d_patch.insert(
+        Value::String("ascii_composer/switch_key/Control_R".into()),
+        Value::String(cr.into()),
+    );
+
+    let mut bindings: Vec<Value> = Vec::new();
+    let mk_bind = |when: &str, accept: &str, key: &str, val: &str| -> Value {
+        let mut m = Mapping::new();
+        m.insert(Value::String("when".into()), Value::String(when.into()));
+        m.insert(Value::String("accept".into()), Value::String(accept.into()));
+        m.insert(Value::String(key.into()), Value::String(val.into()));
+        Value::Mapping(m)
+    };
+    if c.page_comma_period {
+        bindings.push(mk_bind("has_menu", "comma", "send", "Page_Up"));
+        bindings.push(mk_bind("has_menu", "period", "send", "Page_Down"));
+    }
+    match c.trad_toggle_hotkey.as_str() {
+        "ctrl+shift+f" => {
+            bindings.push(mk_bind("always", "Control+Shift+F", "toggle", "traditionalization"));
+            bindings.push(mk_bind("always", "Control+Shift+f", "toggle", "traditionalization"));
+        }
+        "ctrl+shift+j" => {
+            bindings.push(mk_bind("always", "Control+Shift+J", "toggle", "traditionalization"));
+            bindings.push(mk_bind("always", "Control+Shift+j", "toggle", "traditionalization"));
+        }
+        _ => {}
+    }
+    if c.punct_toggle_hotkey == "ctrl+period" {
+        bindings.push(mk_bind("always", "Control+period", "toggle", "ascii_punct"));
+    }
+    if bindings.is_empty() {
+        d_patch.remove(Value::String("key_binder/bindings/+".into()));
+    } else {
+        d_patch.insert(
+            Value::String("key_binder/bindings/+".into()),
+            Value::Sequence(bindings),
+        );
+    }
     write_patch_yaml_atomic(&default_path, d_patch)?;
     Ok(())
 }
@@ -445,7 +607,11 @@ mod tests {
             round_corner: 8,
             border_width: 2,
             page_size: 7,
+            switch_key: "control_l".into(),
             shift_switch_mode: "inline_ascii".into(),
+            page_comma_period: true,
+            trad_toggle_hotkey: "ctrl+shift+f".into(),
+            punct_toggle_hotkey: "ctrl+period".into(),
         };
         save_weasel_config(&dir, &cfg).unwrap();
 
@@ -455,7 +621,11 @@ mod tests {
         assert!(!loaded.horizontal);
         assert_eq!(loaded.font_point, 17);
         assert_eq!(loaded.page_size, 7);
+        assert_eq!(loaded.switch_key, "control_l");
         assert_eq!(loaded.shift_switch_mode, "inline_ascii");
+        assert!(loaded.page_comma_period);
+        assert_eq!(loaded.trad_toggle_hotkey, "ctrl+shift+f");
+        assert_eq!(loaded.punct_toggle_hotkey, "ctrl+period");
 
         let raw_def = fs::read_to_string(&def_path).unwrap();
         assert!(raw_def.contains("rime_ice"), "existing schema_list must be preserved");

@@ -3,7 +3,7 @@
 
 #define MyAppName "EchoIME 输入法"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.3"
+  #define MyAppVersion "0.4.4"
 #endif
 #ifndef TsfSrcSha
   #define TsfSrcSha ""
@@ -70,6 +70,7 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--after-update"; Flags: nowait s
 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "KillEchoIme"
+Filename: "schtasks.exe"; Parameters: "/Delete /TN ""EchoIME_AutoUpdate"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DelAutoUpdateTask"
 Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\echoime-tsf-x64.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregTsf64"
 Filename: "{syswow64}\regsvr32.exe"; Parameters: "/u /s ""{app}\echoime-tsf-x86.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregTsf32"
 
@@ -114,6 +115,65 @@ begin
   Result := Tsf64NeedsCopy or Tsf86NeedsCopy or (not FileExists(ExpandConstant('{app}\tsf.sha256')));
 end;
 
+function XmlEscape(const S: String): String;
+begin
+  Result := S;
+  StringChangeEx(Result, '&', '&amp;', True);
+  StringChangeEx(Result, '<', '&lt;', True);
+  StringChangeEx(Result, '>', '&gt;', True);
+  StringChangeEx(Result, '"', '&quot;', True);
+  StringChangeEx(Result, '''', '&apos;', True);
+end;
+
+procedure RegisterAutoUpdateTask;
+var
+  XmlPath, Domain, UserId, ExePath, Xml: String;
+  ResultCode: Integer;
+begin
+  Domain := GetEnv('USERDOMAIN');
+  if Domain <> '' then
+    UserId := Domain + '\' + GetUserNameString
+  else
+    UserId := GetUserNameString;
+  ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+  Xml :=
+    '<?xml version="1.0" encoding="UTF-8"?>' + #13#10 +
+    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">' + #13#10 +
+    '  <RegistrationInfo><Description>EchoIME On-Demand Silent Updater</Description></RegistrationInfo>' + #13#10 +
+    '  <Triggers />' + #13#10 +
+    '  <Principals>' + #13#10 +
+    '    <Principal id="Author">' + #13#10 +
+    '      <UserId>' + XmlEscape(UserId) + '</UserId>' + #13#10 +
+    '      <LogonType>InteractiveToken</LogonType>' + #13#10 +
+    '      <RunLevel>HighestAvailable</RunLevel>' + #13#10 +
+    '    </Principal>' + #13#10 +
+    '  </Principals>' + #13#10 +
+    '  <Settings>' + #13#10 +
+    '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>' + #13#10 +
+    '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>' + #13#10 +
+    '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>' + #13#10 +
+    '    <AllowHardTerminate>true</AllowHardTerminate>' + #13#10 +
+    '    <StartWhenAvailable>false</StartWhenAvailable>' + #13#10 +
+    '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>' + #13#10 +
+    '    <Enabled>true</Enabled>' + #13#10 +
+    '    <Hidden>true</Hidden>' + #13#10 +
+    '    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>' + #13#10 +
+    '  </Settings>' + #13#10 +
+    '  <Actions Context="Author">' + #13#10 +
+    '    <Exec>' + #13#10 +
+    '      <Command>' + XmlEscape(ExePath) + '</Command>' + #13#10 +
+    '      <Arguments>--apply-staged-update</Arguments>' + #13#10 +
+    '    </Exec>' + #13#10 +
+    '  </Actions>' + #13#10 +
+    '</Task>' + #13#10;
+  XmlPath := ExpandConstant('{tmp}\echoime-autoupdate-task.xml');
+  if SaveStringToFile(XmlPath, Xml, False) then
+  begin
+    Exec('schtasks.exe', '/Create /F /TN "EchoIME_AutoUpdate" /XML "' + XmlPath + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    DeleteFile(XmlPath);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
@@ -123,5 +183,9 @@ begin
     ComputeTsfUpdateFlags;
     Exec('taskkill.exe', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(600);
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    RegisterAutoUpdateTask;
   end;
 end;

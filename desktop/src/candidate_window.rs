@@ -118,9 +118,11 @@ mod win_impl {
 
     const TIMER_PILL_FADE: usize = 1;
     const TIMER_BAR_TOOLTIP: usize = 2;
+    const TIMER_BAR_AUTOHIDE: usize = 3;
     const PILL_HOLD_MS: u128 = 650;
     const PILL_FADE_MS: u128 = 220;
     const BAR_TOOLTIP_DELAY_MS: u32 = 320;
+    const BAR_AUTOHIDE_DEBOUNCE_MS: u32 = 250;
 
     const SHADOW_PAD: f32 = 12.0;
     const PILL_SHADOW_PAD: f32 = 10.0;
@@ -192,6 +194,8 @@ mod win_impl {
 
         prefs: ImeUiPreferences,
         system_dark: bool,
+        ime_active: bool,
+        pending_hide_bar: bool,
         last_event: Option<UiRenderEvent>,
         last_status: ImeStatus,
 
@@ -1060,7 +1064,7 @@ mod win_impl {
         }
 
         fn render_floating_bar(&mut self) {
-            if !self.prefs.show_floating_bar {
+            if !self.prefs.show_floating_bar || !self.ime_active {
                 self.hide_bar_tooltip();
                 unsafe {
                     let _ = ShowWindow(self.bar_hwnd, SW_HIDE);
@@ -1397,22 +1401,55 @@ mod win_impl {
                 });
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == TIMER_BAR_AUTOHIDE => {
+                let _ = KillTimer(Some(hwnd), TIMER_BAR_AUTOHIDE);
+                UI_STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        if st.pending_hide_bar && !st.bar_dragging {
+                            st.pending_hide_bar = false;
+                            st.ime_active = false;
+                            st.render_floating_bar();
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
             WM_ECHO_RENDER => {
                 let ev = latest_event().lock().ok().and_then(|mut g| g.take());
                 if let Some(ev) = ev {
                     UI_STATE.with(|cell| {
                         if let Some(ref mut st) = *cell.borrow_mut() {
-                            let status_changed = st.last_status.is_ascii_mode
-                                != ev.status.is_ascii_mode
-                                || st.last_status.is_simplified != ev.status.is_simplified;
-                            st.last_status = ev.status.clone();
+                            let mut status_changed = false;
+                            if ev.ime_active {
+                                status_changed = st.last_status.is_ascii_mode
+                                    != ev.status.is_ascii_mode
+                                    || st.last_status.is_simplified != ev.status.is_simplified;
+                                st.last_status = ev.status.clone();
+                            }
                             let badge = ev.mode_badge.clone();
                             let caret = ev.caret;
                             let visible = ev.visible;
+                            let active = ev.ime_active;
                             st.last_event = Some(ev);
                             st.render_candidate();
-                            if status_changed {
-                                st.render_floating_bar();
+                            if active {
+                                if st.pending_hide_bar {
+                                    let _ = KillTimer(Some(hwnd), TIMER_BAR_AUTOHIDE);
+                                    st.pending_hide_bar = false;
+                                }
+                                let became_active = !st.ime_active;
+                                st.ime_active = true;
+                                if status_changed || became_active {
+                                    st.render_floating_bar();
+                                }
+                            } else if st.ime_active && !st.pending_hide_bar {
+                                st.pending_hide_bar = true;
+                                let _ = SetTimer(
+                                    Some(hwnd),
+                                    TIMER_BAR_AUTOHIDE,
+                                    BAR_AUTOHIDE_DEBOUNCE_MS,
+                                    None,
+                                );
                             }
                             if let Some(b) = badge {
                                 if !visible {
@@ -1779,6 +1816,14 @@ mod win_impl {
                                     st.bar_x + ((FLOAT_BAR_W + SHADOW_PAD - 14.0) * st.bar_scale).round() as i32,
                                     st.bar_y + (SHADOW_PAD * st.bar_scale).round() as i32,
                                 );
+                                if st.pending_hide_bar {
+                                    let _ = SetTimer(
+                                        Some(st.cand_hwnd),
+                                        TIMER_BAR_AUTOHIDE,
+                                        BAR_AUTOHIDE_DEBOUNCE_MS,
+                                        None,
+                                    );
+                                }
                                 return Some((moved, pos, hit, menu_pt));
                             }
                         }
@@ -1818,6 +1863,14 @@ mod win_impl {
                                 let pos = (st.bar_x, st.bar_y);
                                 st.bar_dragging = false;
                                 st.bar_drag_moved = false;
+                                if st.pending_hide_bar {
+                                    let _ = SetTimer(
+                                        Some(st.cand_hwnd),
+                                        TIMER_BAR_AUTOHIDE,
+                                        BAR_AUTOHIDE_DEBOUNCE_MS,
+                                        None,
+                                    );
+                                }
                                 if moved {
                                     return Some(pos);
                                 }
@@ -1978,6 +2031,8 @@ mod win_impl {
                 tip_surface: LayeredSurface::new(),
                 prefs: initial_prefs,
                 system_dark: is_system_dark_mode(),
+                ime_active: false,
+                pending_hide_bar: false,
                 last_event: None,
                 last_status: ImeStatus {
                     is_simplified: true,

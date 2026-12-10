@@ -40,6 +40,7 @@ pub trait ImeBackend {
 pub struct UiRenderEvent {
     pub session_id: u64,
     pub visible: bool,
+    pub ime_active: bool,
     pub caret: CaretRect,
     pub context: ImeContext,
     pub status: ImeStatus,
@@ -137,6 +138,7 @@ impl<B: ImeBackend> IpcRouter<B> {
         UiRenderEvent {
             session_id: 0,
             visible: false,
+            ime_active: self.focused_session.is_some(),
             caret: CaretRect::default(),
             context: ImeContext::default(),
             status: ImeStatus {
@@ -169,9 +171,14 @@ impl<B: ImeBackend> IpcRouter<B> {
                     Some(UiRenderEvent {
                         session_id,
                         visible: false,
+                        ime_active: false,
                         caret: CaretRect::default(),
                         context: ImeContext::default(),
-                        status: ImeStatus::default(),
+                        status: ImeStatus {
+                            is_ascii_mode: self.fallback_ascii_mode,
+                            is_simplified: self.fallback_simplified,
+                            ..Default::default()
+                        },
                         mode_badge: None,
                     })
                 } else {
@@ -194,6 +201,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 let ev = UiRenderEvent {
                     session_id,
                     visible,
+                    ime_active: self.focused_session.is_some(),
                     caret,
                     context: out.context.clone(),
                     status: out.status.clone(),
@@ -215,6 +223,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 let ev = UiRenderEvent {
                     session_id,
                     visible: false,
+                    ime_active: self.focused_session.is_some(),
                     caret,
                     context: out.context.clone(),
                     status: out.status.clone(),
@@ -236,6 +245,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 let ev = UiRenderEvent {
                     session_id,
                     visible: false,
+                    ime_active: self.focused_session.is_some(),
                     caret,
                     context: out.context.clone(),
                     status: out.status.clone(),
@@ -258,6 +268,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 let ev = UiRenderEvent {
                     session_id,
                     visible,
+                    ime_active: self.focused_session.is_some(),
                     caret,
                     context: out.context.clone(),
                     status: out.status.clone(),
@@ -280,6 +291,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 let ev = UiRenderEvent {
                     session_id,
                     visible,
+                    ime_active: self.focused_session.is_some(),
                     caret,
                     context: out.context.clone(),
                     status: out.status.clone(),
@@ -305,6 +317,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 let ev = UiRenderEvent {
                     session_id,
                     visible,
+                    ime_active: self.focused_session.is_some(),
                     caret,
                     context: out.context.clone(),
                     status: out.status.clone(),
@@ -330,6 +343,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 let ev = UiRenderEvent {
                     session_id,
                     visible: false,
+                    ime_active: true,
                     caret,
                     context: context.clone(),
                     status: status.clone(),
@@ -343,9 +357,14 @@ impl<B: ImeBackend> IpcRouter<B> {
                     Some(UiRenderEvent {
                         session_id,
                         visible: false,
+                        ime_active: false,
                         caret: CaretRect::default(),
                         context: ImeContext::default(),
-                        status: ImeStatus::default(),
+                        status: ImeStatus {
+                            is_ascii_mode: self.fallback_ascii_mode,
+                            is_simplified: self.fallback_simplified,
+                            ..Default::default()
+                        },
                         mode_badge: None,
                     })
                 } else {
@@ -375,6 +394,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                         Some(UiRenderEvent {
                             session_id,
                             visible: true,
+                            ime_active: true,
                             caret: rect,
                             context,
                             status,
@@ -401,6 +421,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 let ev = UiRenderEvent {
                     session_id,
                     visible,
+                    ime_active: self.focused_session.is_some(),
                     caret,
                     context: context.clone(),
                     status: status.clone(),
@@ -663,6 +684,15 @@ impl EchoRimeEngine {
             out.is_full_shape = st.is_full_shape == RIME_TRUE;
             out.is_simplified = st.is_simplified == RIME_TRUE;
             out.is_ascii_punct = st.is_ascii_punct == RIME_TRUE;
+            // 雾凇拼音及其双拼衍生方案使用 traditionalization（false=简, true=繁）而非 simplification
+            if out.schema_id == "rime_ice" || out.schema_id.starts_with("double_pinyin") {
+                if let (Some(get_opt), Ok(opt_c)) =
+                    (api.get_option, CString::new("traditionalization"))
+                {
+                    let is_trad = unsafe { get_opt(sid, opt_c.as_ptr()) == RIME_TRUE };
+                    out.is_simplified = !is_trad;
+                }
+            }
         }
         if let Some(free_st) = api.free_status {
             unsafe {
@@ -851,6 +881,20 @@ impl ImeBackend for EchoRimeEngine {
         if let (Some(set_opt), Ok(opt_c)) = (self.lib.api().set_option, CString::new(option)) {
             unsafe {
                 set_opt(sid, opt_c.as_ptr(), if value { RIME_TRUE } else { RIME_FALSE });
+            }
+            if option == "simplification" {
+                let st = self.read_status(sid);
+                if st.schema_id == "rime_ice" || st.schema_id.starts_with("double_pinyin") {
+                    if let Ok(trad_c) = CString::new("traditionalization") {
+                        unsafe {
+                            set_opt(
+                                sid,
+                                trad_c.as_ptr(),
+                                if value { RIME_FALSE } else { RIME_TRUE },
+                            );
+                        }
+                    }
+                }
             }
         }
         (self.read_context(sid), self.read_status(sid))

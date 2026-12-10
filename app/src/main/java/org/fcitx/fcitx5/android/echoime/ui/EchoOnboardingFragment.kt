@@ -349,8 +349,10 @@ class EchoOnboardingFragment : Fragment() {
         val ctx = requireContext()
         val voicePrefs = AppPrefs.getInstance().echoVoice
         val isOffline = voicePrefs.asrEngineMode.getValue() == "offline"
-        val asrDesc = EchoOnlinePresetStore.describeActiveEndpoint(voicePrefs, EchoOnlineEndpointKind.ASR)
-        val llmDesc = EchoOnlinePresetStore.describeActiveEndpoint(voicePrefs, EchoOnlineEndpointKind.LLM)
+        val asrDesc = org.fcitx.fcitx5.android.echoime.ai.EchoConfiguredModelStore
+            .describeSelection(voicePrefs, org.fcitx.fcitx5.android.echoime.ai.EchoModelUsage.ASR)
+        val llmDesc = org.fcitx.fcitx5.android.echoime.ai.EchoConfiguredModelStore
+            .describeSelection(voicePrefs, org.fcitx.fcitx5.android.echoime.ai.EchoModelUsage.LLM)
         val grammarOn = voicePrefs.offlineRimeGrammarId.getValue().isNotBlank()
         val offlineAsrOn = voicePrefs.offlineAsrModelId.getValue().isNotBlank()
 

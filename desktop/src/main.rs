@@ -57,11 +57,15 @@ fn main() {
     let mut sync_rime_once = false;
     let mut open_ui_on_start = false;
     let mut after_update = false;
+    let mut apply_staged_update = false;
     let mut send_files: Vec<String> = Vec::new();
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--apply-staged-update" => {
+                apply_staged_update = true;
+            }
             "--config" if i + 1 < args.len() => {
                 config_path = PathBuf::from(&args[i + 1]);
                 i += 2;
@@ -90,6 +94,11 @@ fn main() {
     }
 
     let cfg = AppConfig::load_or_default(&config_path);
+
+    if apply_staged_update {
+        updater::run_apply_staged_update_mode(&config_path);
+        return;
+    }
 
     if sync_rime_once {
         let ep = cfg.effective_webdav_endpoint();
@@ -250,22 +259,23 @@ fn main() {
 
 fn auto_update_loop(state: Arc<AppState>) {
     updater::cleanup_obsolete_installers();
-    for _ in 0..30 {
+    for _ in 0..15 {
         if state.shutdown.load(Ordering::Relaxed) {
             return;
         }
         thread::sleep(Duration::from_secs(1));
     }
+    let mut last_auto_attempt_ver = String::new();
+    let mut last_auto_attempt_ms: u64 = 0;
+
     loop {
         if state.shutdown.load(Ordering::Relaxed) {
             return;
         }
         let cfg = state.config.read().unwrap().clone();
         let now = now_ms();
-        let due = cfg.auto_check_updates
-            && (cfg.last_update_check_ms == 0
-                || now.saturating_sub(cfg.last_update_check_ms)
-                    >= updater::UPDATE_CHECK_INTERVAL_MS);
+        let due = cfg.last_update_check_ms == 0
+            || now.saturating_sub(cfg.last_update_check_ms) >= updater::UPDATE_CHECK_INTERVAL_MS;
         if due {
             if let Ok(found) = updater::check_for_update(&cfg, false) {
                 let mut cfg_w = state.config.write().unwrap();
@@ -278,11 +288,97 @@ fn auto_update_loop(state: Arc<AppState>) {
                     }
                     cfg_w.cached_update = Some(upd.clone());
                     let _ = cfg_w.save_atomic(&state.config_path);
+                    let auto_update = cfg_w.auto_update;
+                    let mirror = cfg_w.model_mirror_prefix.clone();
                     drop(cfg_w);
+
                     *state.available_update.write().unwrap() = Some(upd.clone());
                     *state.update_status.write().unwrap() = format!("发现新版本 v{ver}");
                     settings_bridge::push_snapshot(&state);
-                    if should_notify {
+
+                    let attempt_backoff_ok = last_auto_attempt_ver != ver
+                        || now_ms().saturating_sub(last_auto_attempt_ms) >= 30 * 60 * 1000;
+                    if auto_update && attempt_backoff_ok {
+                        let can_start = {
+                            let mut dl = state.update_download_progress.write().unwrap();
+                            if dl.is_none() {
+                                *dl = Some(updater::UpdateDownloadProgress {
+                                    version: ver.clone(),
+                                    downloaded_bytes: 0,
+                                    total_bytes: upd.size,
+                                    stage: "后台自动下载中…".to_string(),
+                                });
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if can_start {
+                            last_auto_attempt_ver = ver.clone();
+                            last_auto_attempt_ms = now_ms();
+                            state.update_cancel.store(false, Ordering::Relaxed);
+                            let dl_res = updater::download_and_verify_installer(
+                                upd,
+                                &mirror,
+                                &state.update_cancel,
+                                |p| {
+                                    *state.update_download_progress.write().unwrap() = Some(p);
+                                },
+                            );
+                            *state.update_download_progress.write().unwrap() = None;
+                            match dl_res {
+                                Ok(exe_path) => {
+                                    // 等待用户空闲（10 秒内无打字且不在组词），避免中断输入
+                                    loop {
+                                        if state.shutdown.load(Ordering::Relaxed)
+                                            || !state.config.read().unwrap().auto_update
+                                        {
+                                            break;
+                                        }
+                                        let busy = state
+                                            .builtin_ime
+                                            .read()
+                                            .unwrap()
+                                            .as_ref()
+                                            .map(|h| h.is_user_actively_typing(10_000))
+                                            .unwrap_or(false);
+                                        if !busy {
+                                            break;
+                                        }
+                                        thread::sleep(Duration::from_secs(2));
+                                    }
+                                    if !state.shutdown.load(Ordering::Relaxed)
+                                        && state.config.read().unwrap().auto_update
+                                    {
+                                        match updater::try_trigger_silent_update_task(
+                                            upd, &exe_path,
+                                        ) {
+                                            Ok(()) => {
+                                                state.log(format!(
+                                                    "已触发后台免弹窗静默升级 v{ver}"
+                                                ));
+                                            }
+                                            Err(_) => {
+                                                *state.update_status.write().unwrap() = format!(
+                                                    "v{ver} 已下载就绪，点击立即安装"
+                                                );
+                                                settings_bridge::push_snapshot(&state);
+                                                if should_notify {
+                                                    platform::show_balloon(
+                                                        &format!("EchoIME v{ver} 已下载就绪"),
+                                                        "打开设置中心「关于与更新」点击即可安装，升级后后续将免弹窗自动更新",
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    state.log(format!("后台自动下载更新失败：{e}"));
+                                }
+                            }
+                        }
+                    } else if should_notify {
                         platform::show_balloon(
                             &format!("EchoIME 发现新版本 v{ver}"),
                             "打开设置中心「关于与更新」即可一键升级",
@@ -297,7 +393,7 @@ fn auto_update_loop(state: Arc<AppState>) {
                 }
             }
         }
-        for _ in 0..3600 {
+        for _ in 0..60 {
             if state.shutdown.load(Ordering::Relaxed) {
                 return;
             }
@@ -641,8 +737,6 @@ fn show_unified_context_menu(state: &AppState, x: i32, y: i32) {
     items.push(ModernMenuItem::item("pull_sc", "立即拉取剪贴板", ""));
     items.push(ModernMenuItem::item("downloads", "打开接收目录", ""));
     items.push(ModernMenuItem::checkable("toggle_pause", "暂停自动同步", paused));
-    items.push(ModernMenuItem::separator());
-    items.push(ModernMenuItem::danger("exit", "退出 EchoIME"));
 
     overlay_popups::show_modern_menu(ModernMenuSnapshot {
         anchor_x: x,

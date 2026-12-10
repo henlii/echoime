@@ -593,42 +593,38 @@ class EchoAiAssistantWindow : InputWindow.ExtendedInputWindow<EchoAiAssistantWin
 
     private fun showLlmPresetMenu(anchor: View) {
         presetPopup?.dismiss()
-        val customs = EchoOnlinePresetStore.loadCustom(voicePrefs)
-        val presets = EchoOnlinePresetStore.allPresetsFor(EchoOnlineEndpointKind.LLM, customs)
+        val llmModels = org.fcitx.fcitx5.android.echoime.ai.EchoConfiguredModelStore
+            .loadAll(voicePrefs)
+            .filter { it.kind == org.fcitx.fcitx5.android.echoime.ai.EchoModelKind.LLM }
+        val activeId = voicePrefs.selectedLlmModelId.getValue()
         val popup = PopupMenu(context, anchor)
-        presets.forEachIndexed { index, preset ->
-            val tag = if (preset.builtIn) "模板" else "自定义"
-            val label = "[$tag] ${preset.name}"
-            popup.menu.add(0, index, index, label)
+        llmModels.forEachIndexed { index, m ->
+            val mark = if (m.id == activeId) "✓ " else ""
+            popup.menu.add(0, index, index, "$mark${m.name}")
         }
-        val openSettingsId = presets.size + 100
+        val openSettingsId = llmModels.size + 100
         popup.menu.add(1, openSettingsId, openSettingsId, context.getString(R.string.echo_ai_panel_open_online_models))
         popup.setOnMenuItemClickListener { item ->
             if (item.itemId == openSettingsId) {
                 AppUtil.launchMainToEchoOnlineModels(context)
                 return@setOnMenuItemClickListener true
             }
-            val chosen = presets.getOrNull(item.itemId) ?: return@setOnMenuItemClickListener false
-            val needKey = EchoOnlinePresetStore.applyLlmPreset(voicePrefs, chosen)
+            val chosen = llmModels.getOrNull(item.itemId) ?: return@setOnMenuItemClickListener false
+            org.fcitx.fcitx5.android.echoime.ai.EchoConfiguredModelStore.selectForUsage(
+                voicePrefs,
+                org.fcitx.fcitx5.android.echoime.ai.EchoModelUsage.LLM,
+                chosen.id
+            )
             refreshPresetButtonLabel()
-            if (needKey) {
-                Toast.makeText(
-                    service,
-                    context.getString(R.string.echo_online_preset_applied_need_key, chosen.name),
-                    Toast.LENGTH_SHORT
-                ).show()
-                AppUtil.launchMainToEchoOnlineModels(context)
+            Toast.makeText(
+                service,
+                context.getString(R.string.echo_online_preset_applied, chosen.name),
+                Toast.LENGTH_SHORT
+            ).show()
+            if (activeAction != null) {
+                runAction(activeAction!!)
             } else {
-                Toast.makeText(
-                    service,
-                    context.getString(R.string.echo_online_preset_applied, chosen.name),
-                    Toast.LENGTH_SHORT
-                ).show()
-                if (activeAction != null) {
-                    runAction(activeAction!!)
-                } else {
-                    showSourcePreview()
-                }
+                showSourcePreview()
             }
             true
         }

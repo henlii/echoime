@@ -33,6 +33,7 @@ import {
 } from "./bridge";
 import {
   CollapsibleSection,
+  HotkeyRecorder,
   PillButton,
   SegmentedControl,
   SelectInput,
@@ -242,7 +243,11 @@ export default function App() {
       roundCorner: merged.roundCorner,
       borderWidth: merged.borderWidth,
       pageSize: merged.pageSize,
+      switchKey: merged.switchKey,
       shiftMode: merged.shiftMode,
+      pageCommaPeriod: merged.pageCommaPeriod,
+      tradToggleHotkey: merged.tradToggleHotkey,
+      punctToggleHotkey: merged.punctToggleHotkey,
     });
   };
 
@@ -260,6 +265,7 @@ export default function App() {
       asrApiKey: merged.asrApiKey,
       asrModel: merged.asrModel,
       asrLanguage: merged.asrLanguage,
+      offlineAsrModelId: merged.offlineAsrModelId,
       offlineAsrCliPath: merged.offlineAsrCliPath,
       llmPostProcessEnabled: merged.llmPostProcessEnabled,
       llmPrimaryUrl: merged.llmPrimaryUrl,
@@ -300,7 +306,7 @@ export default function App() {
     const merged = { ...cfg, ...(override ?? {}) };
     setCfg(merged);
     await invoke("save_update_config", {
-      autoCheckUpdates: merged.autoCheckUpdates,
+      autoUpdate: merged.autoUpdate,
       updateManifestUrl: merged.updateManifestUrl,
     });
   };
@@ -570,7 +576,7 @@ export default function App() {
     badge?: boolean;
   }[] = [
     { id: "appearance", label: "常用与外观", icon: Palette },
-    { id: "models", label: "模型与服务商", icon: Cpu },
+    { id: "models", label: "模型配置", icon: Cpu },
     { id: "voice", label: "语音与快捷键", icon: Mic },
     { id: "ai", label: "AI 助手", icon: Wand2 },
     { id: "sync", label: "同步与互传", icon: Cloud },
@@ -878,42 +884,101 @@ export default function App() {
           {/* Tab 3: 语音与快捷键 */}
           {tab === "voice" && (
             <>
-              <SettingCard title="全局快捷键">
+              <SettingCard
+                title="全局快捷键"
+                subtitle="点击按钮后直接按下想要的组合键；按 Esc 取消，按 Backspace 关闭"
+              >
                 <SettingRow label="语音输入">
-                  <SelectInput
+                  <HotkeyRecorder
                     value={cfg.voiceHotkey}
+                    defaultValue="alt+v"
                     onChange={(v) => saveModelConfig({ voiceHotkey: v })}
-                    options={[
-                      { value: "alt+v", label: "Alt + V" },
-                      { value: "ctrl+shift+v", label: "Ctrl + Shift + V" },
-                      { value: "f9", label: "F9" },
-                      { value: "off", label: "关闭" },
-                    ]}
                   />
                 </SettingRow>
                 <SettingRow label="AI 快捷助手">
-                  <SelectInput
+                  <HotkeyRecorder
                     value={cfg.aiHotkey}
+                    defaultValue="alt+q"
                     onChange={(v) => saveModelConfig({ aiHotkey: v })}
+                  />
+                </SettingRow>
+                <SettingRow label="剪贴板历史">
+                  <HotkeyRecorder
+                    value={cfg.clipboardHotkey}
+                    defaultValue="alt+c"
+                    onChange={(v) => saveModelConfig({ clipboardHotkey: v })}
+                  />
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="打字快捷键"
+                subtitle="参考微信输入法常用按键习惯，修改后空闲时自动静默生效"
+              >
+                <SettingRow label="中 / 英文切换键">
+                  <SelectInput
+                    value={cfg.switchKey || "shift_l"}
+                    onChange={(v) => saveAppearance({ switchKey: v })}
                     options={[
-                      { value: "alt+q", label: "Alt + Q" },
-                      { value: "ctrl+shift+a", label: "Ctrl + Shift + A" },
-                      { value: "f10", label: "F10" },
+                      { value: "shift_l", label: "左 Shift（默认）" },
+                      { value: "shift_r", label: "右 Shift" },
+                      { value: "shift_both", label: "左 / 右 Shift" },
+                      { value: "control_l", label: "左 Ctrl" },
+                      { value: "control_r", label: "右 Ctrl" },
+                      { value: "none", label: "关闭单键切换" },
+                    ]}
+                  />
+                </SettingRow>
+                {cfg.switchKey !== "none" && (
+                  <SettingRow label="打字中途切换行为" desc="输入拼音到一半按切换键时如何处理已输入的字母">
+                    <SelectInput
+                      value={cfg.shiftMode || "commit_code"}
+                      onChange={(v) => saveAppearance({ shiftMode: v })}
+                      options={[
+                        { value: "commit_code", label: "字母直接上屏并切换（默认）" },
+                        { value: "commit_text", label: "首选汉字上屏并切换" },
+                        { value: "inline_ascii", label: "行内临时输入英文" },
+                      ]}
+                    />
+                  </SettingRow>
+                )}
+                <SettingRow label="简繁快速切换">
+                  <SelectInput
+                    value={cfg.tradToggleHotkey || "ctrl+shift+f"}
+                    onChange={(v) => saveAppearance({ tradToggleHotkey: v })}
+                    options={[
+                      { value: "ctrl+shift+f", label: "Ctrl + Shift + F（微信默认）" },
+                      { value: "ctrl+shift+j", label: "Ctrl + Shift + J" },
                       { value: "off", label: "关闭" },
                     ]}
                   />
                 </SettingRow>
-                <SettingRow label="剪贴板历史">
+                <SettingRow label="中 / 英文标点切换">
                   <SelectInput
-                    value={cfg.clipboardHotkey}
-                    onChange={(v) => saveModelConfig({ clipboardHotkey: v })}
+                    value={cfg.punctToggleHotkey || "ctrl+period"}
+                    onChange={(v) => saveAppearance({ punctToggleHotkey: v })}
                     options={[
-                      { value: "alt+c", label: "Alt + C" },
-                      { value: "ctrl+shift+h", label: "Ctrl + Shift + H" },
-                      { value: "f8", label: "F8" },
+                      { value: "ctrl+period", label: "Ctrl + .（默认）" },
                       { value: "off", label: "关闭" },
                     ]}
                   />
+                </SettingRow>
+                <SettingRow
+                  label="逗号 / 句号翻页（, / .）"
+                  desc="默认已支持 - / = 与 PageUp / PageDown 翻页"
+                >
+                  <ToggleSwitch
+                    checked={!!cfg.pageCommaPeriod}
+                    onChange={(v) => saveAppearance({ pageCommaPeriod: v })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="内置常用按键"
+                  desc="Ctrl + ` 或 F4 打开输入法选单 · [ / ] 以词定字"
+                >
+                  <span className="text-[12px] text-[#6B7280] dark:text-[#9CA3AF] whitespace-nowrap">
+                    默认启用
+                  </span>
                 </SettingRow>
               </SettingCard>
 
@@ -928,29 +993,78 @@ export default function App() {
                     ]}
                   />
                 </SettingRow>
+                {cfg.asrMode === "offline" ? (
+                  <SettingRow label="离线语音模型" desc="从已下载的端侧语音模型中选择">
+                    <div className="flex items-center gap-2">
+                      <SelectInput
+                        value={cfg.offlineAsrModelId || ""}
+                        onChange={(v) => saveModelConfig({ offlineAsrModelId: v })}
+                        options={[
+                          { value: "", label: "未选择" },
+                          ...snap.offlineAsrModels
+                            .filter((m) => m.installed)
+                            .map((m) => ({ value: m.id, label: m.name })),
+                        ]}
+                      />
+                      <PillButton onClick={() => setTab("models")}>
+                        管理模型
+                      </PillButton>
+                    </div>
+                  </SettingRow>
+                ) : (
+                  <SettingRow label="在线语音模型" desc="从「模型配置」中已添加的语音模型中选择">
+                    <div className="flex items-center gap-2">
+                      {(snap.configuredModels ?? []).some((m) => m.kind === "asr") ? (
+                        <>
+                          <SelectInput
+                            value={snap.selectedAsrModelId || ""}
+                            onChange={(v) =>
+                              invoke("select_usage_model", { usage: "asr", modelId: v })
+                            }
+                            options={[
+                              { value: "", label: "请选择语音模型" },
+                              ...(snap.configuredModels ?? [])
+                                .filter((m) => m.kind === "asr")
+                                .map((m) => ({ value: m.id, label: m.name })),
+                            ]}
+                          />
+                          <PillButton onClick={() => invoke("test_asr")}>测语音</PillButton>
+                        </>
+                      ) : (
+                        <PillButton variant="primary" onClick={() => setTab("models")}>
+                          去添加语音模型
+                        </PillButton>
+                      )}
+                    </div>
+                  </SettingRow>
+                )}
                 <SettingRow label="语音识别后自动 AI 润色" desc="去除口癖停顿并自动补全标点">
                   <ToggleSwitch
                     checked={cfg.llmPostProcessEnabled}
                     onChange={(v) => saveModelConfig({ llmPostProcessEnabled: v })}
                   />
                 </SettingRow>
-              </SettingCard>
-
-              <SettingCard
-                title="当前模型服务"
-                subtitle="在线服务商（Provider）与离线模型已统一收口到「模型与服务商」独立页"
-                action={
-                  <PillButton variant="primary" onClick={() => setTab("models")}>
-                    前往模型与服务商
-                  </PillButton>
-                }
-              >
-                <SettingRow label="当前语音识别（ASR）" desc={snap.activeAsrSummary || "未配置"}>
-                  <PillButton onClick={() => invoke("test_asr")}>测语音</PillButton>
-                </SettingRow>
-                <SettingRow label="当前大模型（LLM）" desc={snap.activeLlmSummary || "未配置"}>
-                  <PillButton onClick={() => invoke("test_llm")}>测大模型</PillButton>
-                </SettingRow>
+                {cfg.llmPostProcessEnabled && (
+                  <SettingRow label="语音润色模型" desc="可单独指定轻量快模型，或跟随 AI 助手大模型">
+                    <div className="flex items-center gap-2">
+                      <SelectInput
+                        value={snap.selectedVoicePolishModelId || ""}
+                        onChange={(v) =>
+                          invoke("select_usage_model", {
+                            usage: "voice_polish",
+                            modelId: v,
+                          })
+                        }
+                        options={[
+                          { value: "", label: "跟随 AI 助手大模型" },
+                          ...(snap.configuredModels ?? [])
+                            .filter((m) => m.kind === "llm")
+                            .map((m) => ({ value: m.id, label: m.name })),
+                        ]}
+                      />
+                    </div>
+                  </SettingRow>
+                )}
               </SettingCard>
             </>
           )}
@@ -960,17 +1074,37 @@ export default function App() {
             <>
               <SettingCard
                 title="AI 文本助手"
-                subtitle={`${snap.aiStatus} · 当前模型：${snap.activeLlmSummary || "未配置"}`}
+                subtitle={snap.aiStatus}
                 action={
-                  <SegmentedControl
-                    value={aiStyle}
-                    onChange={setAiStyle}
-                    options={[
-                      { value: "auto", label: "自动" },
-                      { value: "work", label: "工作正式" },
-                      { value: "casual", label: "日常聊天" },
-                    ]}
-                  />
+                  <div className="flex items-center gap-2">
+                    {(snap.configuredModels ?? []).some((m) => m.kind === "llm") ? (
+                      <SelectInput
+                        value={snap.selectedLlmModelId || ""}
+                        onChange={(v) =>
+                          invoke("select_usage_model", { usage: "llm", modelId: v })
+                        }
+                        options={[
+                          { value: "", label: "请选择大模型" },
+                          ...(snap.configuredModels ?? [])
+                            .filter((m) => m.kind === "llm")
+                            .map((m) => ({ value: m.id, label: m.name })),
+                        ]}
+                      />
+                    ) : (
+                      <PillButton variant="primary" onClick={() => setTab("models")}>
+                        去添加大模型
+                      </PillButton>
+                    )}
+                    <SegmentedControl
+                      value={aiStyle}
+                      onChange={setAiStyle}
+                      options={[
+                        { value: "auto", label: "自动" },
+                        { value: "work", label: "工作正式" },
+                        { value: "casual", label: "日常聊天" },
+                      ]}
+                    />
+                  </div>
                 }
               >
                 <div className="p-5 space-y-3.5">
@@ -1392,12 +1526,12 @@ export default function App() {
                   </div>
                 )}
                 <SettingRow
-                  label="自动检查更新"
-                  desc="后台每 24 小时静默检查一次，仅在发现新版本时轻提示"
+                  label="自动更新"
+                  desc="每 10 分钟后台检查更新；开启后空闲时自动静默下载并升级（不打断打字）"
                 >
                   <ToggleSwitch
-                    checked={cfg.autoCheckUpdates}
-                    onChange={(v) => saveUpdatePrefs({ autoCheckUpdates: v })}
+                    checked={cfg.autoUpdate}
+                    onChange={(v) => saveUpdatePrefs({ autoUpdate: v })}
                   />
                 </SettingRow>
                 <SettingRow label="开源许可与引擎" desc="GPL-3.0-or-later · 内置 librime 1.18.0 + 雾凇拼音">

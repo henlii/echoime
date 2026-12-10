@@ -7,9 +7,10 @@ use crate::config::{data_dir, AppConfig};
 use crate::failover::EndpointConfig;
 use crate::sync_clipboard::{CachedAttachment, PendingLargeAttachment};
 use crate::transfer::{RemoteTransferFile, SyncNetworkNode};
+use crate::transfer_chat::{PeerConnectionState, TransferChatStore};
 use chrono::Local;
 use serde::Serialize;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -119,6 +120,11 @@ pub struct AppState {
     pub update_status: RwLock<String>,
     pub update_download_progress: RwLock<Option<crate::updater::UpdateDownloadProgress>>,
     pub update_cancel: AtomicBool,
+
+    // 微信风格直连文件传输助手状态
+    pub transfer_chat: Mutex<TransferChatStore>,
+    pub direct_server: RwLock<Option<crate::direct_transfer::DirectTransferInfo>>,
+    pub peer_states: RwLock<HashMap<String, PeerConnectionState>>,
 }
 
 impl AppState {
@@ -162,6 +168,11 @@ impl AppState {
             update_status: RwLock::new("当前已是最新版本".to_string()),
             update_download_progress: RwLock::new(None),
             update_cancel: AtomicBool::new(false),
+            transfer_chat: Mutex::new(TransferChatStore::load(
+                data_dir().join("transfer_chat.json"),
+            )),
+            direct_server: RwLock::new(None),
+            peer_states: RwLock::new(HashMap::new()),
         })
     }
 
@@ -369,6 +380,21 @@ impl AppState {
                 app: "EchoIME Companion".to_string(),
                 last_seen_ms: crate::sync_clipboard::now_ms(),
                 discovered_from_rime: false,
+                direct_endpoints: self
+                    .direct_server
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|d| d.endpoints.clone())
+                    .unwrap_or_default(),
+                direct_token: self
+                    .direct_server
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|d| d.token.clone())
+                    .unwrap_or_default(),
+                protocol_version: 2,
             },
             nodes: self.nodes.read().unwrap().clone(),
             incoming: self.incoming.read().unwrap().clone(),

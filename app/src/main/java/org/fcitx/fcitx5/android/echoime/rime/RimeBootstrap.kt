@@ -78,11 +78,23 @@ object RimeBootstrap {
 
             val iceCustomFile = RimeGrammarManager.customYamlFile(extDataDir)
             if (schemaFile.exists()) {
-                val needsCorrectionMigration = !iceCustomFile.exists() ||
-                    runCatching { !iceCustomFile.readText(Charsets.UTF_8).contains("translator/enable_correction") }
-                        .getOrDefault(false)
-                if (needsCorrectionMigration) {
-                    RimeGrammarManager.setSpellingCorrection(true, extDataDir)
+                val migrated = runCatching {
+                    org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance()
+                        .echoVoice.spellingCorrectionMigratedV2.getValue()
+                }.getOrDefault(true)
+                if (!migrated) {
+                    val hasLegacyTrue = iceCustomFile.isFile && runCatching {
+                        val txt = iceCustomFile.readText(Charsets.UTF_8)
+                        Regex("""["']?translator/enable_correction["']?\s*:\s*true\b""").containsMatchIn(txt)
+                    }.getOrDefault(false)
+                    if (hasLegacyTrue) {
+                        RimeGrammarManager.setSpellingCorrection(false, extDataDir)
+                    }
+                    runCatching {
+                        val prefs = org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance().echoVoice
+                        prefs.spellingCorrectionEnabled.setValue(false)
+                        prefs.spellingCorrectionMigratedV2.setValue(true)
+                    }
                 }
             }
 

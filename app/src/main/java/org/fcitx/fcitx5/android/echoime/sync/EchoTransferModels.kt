@@ -18,7 +18,10 @@ data class SyncNetworkNode(
     val platform: String = "unknown",
     val app: String = "EchoIME",
     val lastSeenMs: Long = 0L,
-    val discoveredFromRime: Boolean = false
+    val discoveredFromRime: Boolean = false,
+    val directEndpoints: List<String> = emptyList(),
+    val directToken: String = "",
+    val protocolVersion: Int = 1
 ) {
     fun formatSubtitle(nowMs: Long = System.currentTimeMillis()): String {
         val source = when {

@@ -5,32 +5,42 @@
 package org.fcitx.fcitx5.android.echoime.ui
 
 import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.Keep
 import androidx.appcompat.app.AlertDialog
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
-import androidx.preference.Preference
-import androidx.preference.PreferenceCategory
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.echoime.sync.EchoFileTransferEngine
-import org.fcitx.fcitx5.android.echoime.sync.RemoteTransferFile
-import org.fcitx.fcitx5.android.echoime.sync.SendPreparation
-import org.fcitx.fcitx5.android.echoime.sync.SyncClipboardCoordinator
+import org.fcitx.fcitx5.android.echoime.sync.EchoTransferChatStore
+import org.fcitx.fcitx5.android.echoime.sync.PeerConnectionState
 import org.fcitx.fcitx5.android.echoime.sync.SyncNetworkNode
-import org.fcitx.fcitx5.android.echoime.sync.TransferBucket
-import org.fcitx.fcitx5.android.echoime.sync.TransferTarget
-import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
+import org.fcitx.fcitx5.android.echoime.sync.TransferChatMessage
 import org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute
-import org.fcitx.fcitx5.android.utils.addCategory
-import org.fcitx.fcitx5.android.utils.addPreference
 import org.fcitx.fcitx5.android.utils.navigateWithAnim
 import org.fcitx.fcitx5.android.utils.toast
 import splitties.dimensions.dp
@@ -40,890 +50,855 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * EchoIME 文件传输页面：
- * - 剪贴板同步（SyncClipboard）：仅 10 MB 以内自动同步，超过 10 MB 静默跳过并在本页提供按需手动下载；
- * - 同步网络节点传输（WebDAV）：自动发现同步网络内的设备节点，发送大文件或多文件时弹窗选择目标节点；
- * - 接收端：实时展示发给本机收件箱（inbox/<selfId>/）与公共中转（shared/）文件，本地不建历史库。
+ * EchoIME 微信风格直连文件传输助手（Android 端）：
+ * - 设备列表视图：展示同步网络内的在线/已知设备、直连状态与未读角标，点击目标设备立即建立直连；
+ * - 1 对 1 微信聊天视图：右侧微信绿气泡、左侧白气泡、图片内联缩略图、文件卡片与底部文字/图片/文件发送栏；
+ * - 彻底移除旧「收件箱」表单，与剪贴板同步完全独立。
  */
-class EchoTransferFragment : PaddingPreferenceFragment() {
+class EchoTransferFragment : Fragment() {
 
-    private var selfNodePref: Preference? = null
-    private var sendStatusPref: Preference? = null
-    private var pendingLargeScPref: Preference? = null
-    private var latestScPref: Preference? = null
-    private var nodesCategory: PreferenceCategory? = null
-    private var inboxCategory: PreferenceCategory? = null
+    private var discoveredNodes: List<SyncNetworkNode> = emptyList()
+    private var selectedPeer: SyncNetworkNode? = null
 
-    private val dynamicNodePrefs = mutableListOf<Preference>()
-    private val dynamicInboxPrefs = mutableListOf<Preference>()
-    private var discoveredNodesCache: List<SyncNetworkNode> = emptyList()
-    private var pendingDirectNodeId: String? = null
-    private var pendingDirectNodeName: String? = null
-    private var activeDialog: AlertDialog? = null
-    private var nextBusyToken: Long = 1L
-    private var activeBusyToken: Long = 0L
+    private lateinit var rootContainer: LinearLayout
+    private lateinit var deviceListPane: LinearLayout
+    private lateinit var chatPane: LinearLayout
 
-    private fun tryAcquireBusy(): Long? {
-        if (activeBusyToken != 0L) return null
-        val token = nextBusyToken++
-        activeBusyToken = token
-        return token
-    }
+    private lateinit var selfNameView: TextView
+    private lateinit var deviceListView: RecyclerView
+    private lateinit var emptyDevicesView: TextView
 
-    private fun releaseBusy(token: Long) {
-        if (activeBusyToken == token) {
-            activeBusyToken = 0L
-        }
-    }
+    private lateinit var chatPeerTitle: TextView
+    private lateinit var chatStatusBadge: TextView
+    private lateinit var chatRecyclerView: RecyclerView
+    private lateinit var connectBanner: LinearLayout
+    private lateinit var imgSendBtn: TextView
+    private lateinit var fileSendBtn: TextView
+    private lateinit var textSendBtn: TextView
+    private lateinit var chatInputEdit: EditText
+    private var relayPollJob: kotlinx.coroutines.Job? = null
 
-    private val pickSmartLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            if (uris.isNullOrEmpty()) return@registerForActivityResult
-            handleSmartPickedUris(uris)
-        }
+    private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private val deviceAdapter = DeviceListAdapter()
+    private val chatAdapter = ChatMessageAdapter()
 
-    private val pickManualNodeLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            if (uris.isNullOrEmpty()) return@registerForActivityResult
-            handleManualPickedUris(uris)
-        }
-
-    private val pickForDirectNodeLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            val nodeId = pendingDirectNodeId
-            val nodeName = pendingDirectNodeName
-            pendingDirectNodeId = null
-            pendingDirectNodeName = null
-            if (uris.isNullOrEmpty() || nodeId.isNullOrBlank()) return@registerForActivityResult
-            val target = if (nodeId == SHARED_NODE_SENTINEL) {
-                TransferTarget.SharedFolder
-            } else {
-                val matched = discoveredNodesCache.firstOrNull { it.nodeId == nodeId }
-                    ?: SyncNetworkNode(nodeId = nodeId, displayName = nodeName ?: nodeId)
-                TransferTarget.DeviceNode(matched)
+    private val storeListener: () -> Unit = {
+        if (isAdded) {
+            activity?.runOnUiThread {
+                if (isAdded) {
+                    refreshUiFromStore()
+                }
             }
-            sendUrisToTarget(uris, target)
-        }
-
-    @Keep
-    private val attachmentListener = SyncClipboardCoordinator.OnAttachmentUpdateListener {
-        if (isAdded) {
-            updateLatestScPreferences()
         }
     }
 
-    @Keep
-    private val pendingLargeListener = SyncClipboardCoordinator.OnPendingLargeUpdateListener {
-        if (isAdded) {
-            updateLatestScPreferences()
+    private val pickImagesLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNullOrEmpty()) return@registerForActivityResult
+            sendUrisToActivePeer(uris)
         }
-    }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        if (savedInstanceState != null) {
-            pendingDirectNodeId = savedInstanceState.getString(KEY_DIRECT_NODE_ID)
-            pendingDirectNodeName = savedInstanceState.getString(KEY_DIRECT_NODE_NAME)
+    private val pickFilesLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNullOrEmpty()) return@registerForActivityResult
+            sendUrisToActivePeer(uris)
         }
-    }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.putString(KEY_DIRECT_NODE_ID, pendingDirectNodeId)
-        outState.putString(KEY_DIRECT_NODE_NAME, pendingDirectNodeName)
-    }
-
-    override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+    override fun onCreateView(
+        inflater: LayoutInflater,
+        container: ViewGroup?,
+        savedInstanceState: Bundle?
+    ): View {
         val ctx = requireContext()
-        preferenceScreen = preferenceManager.createPreferenceScreen(ctx).apply {
-            addHelpCategory(R.string.echo_transfer_self_node_category, EchoHelpCatalog.TRANSFER_SELF_AND_SEND) {
-                selfNodePref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_transfer_self_node_title)
-                    setOnPreferenceClickListener {
-                        showRenameSelfNodeDialog()
-                        true
-                    }
-                }.also { addPreference(it) }
-            }
+        val isDark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val bgColor = if (isDark) Color.parseColor("#181A1F") else Color.parseColor("#F5F5F5")
+        val cardColor = if (isDark) Color.parseColor("#22252D") else Color.WHITE
+        val textPrimary = if (isDark) Color.parseColor("#F3F4F6") else Color.parseColor("#111827")
+        val textSecondary = if (isDark) Color.parseColor("#9CA3AF") else Color.parseColor("#6B7280")
+        val dividerColor = if (isDark) Color.parseColor("#2E3340") else Color.parseColor("#E5E7EB")
 
-            addHelpCategory(R.string.echo_transfer_send_category, EchoHelpCatalog.TRANSFER_SELF_AND_SEND) {
-                addPreference(
-                    R.string.echo_transfer_pick_auto,
-                    R.string.echo_transfer_pick_auto_summary
-                ) {
-                    pickSmartLauncher.launch(arrayOf("*/*"))
-                }
-                addPreference(
-                    R.string.echo_transfer_pick_images,
-                    R.string.echo_transfer_pick_images_summary
-                ) {
-                    pickSmartLauncher.launch(arrayOf("image/*"))
-                }
-                addPreference(
-                    R.string.echo_transfer_pick_node_manual,
-                    R.string.echo_transfer_pick_node_manual_summary
-                ) {
-                    pickManualNodeLauncher.launch(arrayOf("*/*"))
-                }
-                sendStatusPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_transfer_last_status)
-                    summary = getString(R.string.echo_transfer_status_idle)
-                }.also { addPreference(it) }
-            }
+        rootContainer = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bgColor)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
 
-            addHelpCategory(R.string.echo_transfer_sc_category, EchoHelpCatalog.TRANSFER_SC) {
-                addPreference(
-                    R.string.echo_transfer_sc_refresh,
-                    R.string.echo_transfer_sc_refresh_summary
-                ) {
-                    refreshLatestScAttachment(allowOversizeManual = false)
-                }
-                pendingLargeScPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    isVisible = false
-                    setOnPreferenceClickListener {
-                        refreshLatestScAttachment(allowOversizeManual = true)
-                        true
-                    }
-                }.also { addPreference(it) }
-                latestScPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setOnPreferenceClickListener {
-                        val latest = SyncClipboardCoordinator.getLatestAttachment()
-                        if (latest != null && latest.localFile.isFile) {
-                            showLocalFileActionDialog(
-                                file = latest.localFile,
-                                fileName = latest.fileName,
-                                mimeType = latest.mimeType,
-                                isImage = latest.isImage,
-                                canClearCache = true
-                            )
-                        } else if (!EchoFileTransferEngine.isSyncClipboardConfigured()) {
-                            navigateWithAnim(SettingsRoute.EchoSync)
-                        } else {
-                            refreshLatestScAttachment(allowOversizeManual = false)
-                        }
-                        true
-                    }
-                }.also { addPreference(it) }
-            }
+        // ==================== 1. 设备列表视图 ====================
+        deviceListPane = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
 
-            addHelpCategory(R.string.echo_transfer_nodes_category, EchoHelpCatalog.TRANSFER_NODES_AND_INBOX) {
-                nodesCategory = this
-                addPreference(
-                    R.string.echo_transfer_nodes_refresh,
-                    R.string.echo_transfer_nodes_refresh_summary
-                ) {
-                    refreshSyncNetworkNodes(forceAnnounce = true, silentError = false)
-                }
+        val devHeader = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(cardColor)
+            setPadding(dp(16), dp(12), dp(12), dp(12))
+            selfNameView = TextView(ctx).apply {
+                textSize = 14f
+                setTextColor(textPrimary)
+                setTypeface(null, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { showRenameDialog() }
             }
+            addView(selfNameView)
 
-            addHelpCategory(R.string.echo_transfer_inbox_category, EchoHelpCatalog.TRANSFER_NODES_AND_INBOX) {
-                inboxCategory = this
-                addPreference(
-                    R.string.echo_transfer_inbox_refresh,
-                    R.string.echo_transfer_inbox_refresh_summary
-                ) {
-                    refreshIncomingFiles(silentError = false)
+            val refreshBtn = TextView(ctx).apply {
+                text = "刷新设备"
+                textSize = 13f
+                setTextColor(Color.parseColor("#07C160"))
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setOnClickListener { refreshNodesAndPoll(forceAnnounce = true) }
+            }
+            addView(refreshBtn)
+        }
+        deviceListPane.addView(devHeader)
+        deviceListPane.addView(View(ctx).apply {
+            setBackgroundColor(dividerColor)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+        })
+
+        emptyDevicesView = TextView(ctx).apply {
+            text = "暂未发现其他设备\n在电脑或其他手机配置同一 WebDAV 后点击刷新"
+            textSize = 13.5f
+            gravity = Gravity.CENTER
+            setTextColor(textSecondary)
+            setPadding(dp(24), dp(48), dp(24), dp(24))
+            setOnClickListener {
+                if (!EchoFileTransferEngine.isWebDavConfigured()) {
+                    navigateWithAnim(SettingsRoute.EchoSync)
+                } else {
+                    refreshNodesAndPoll(forceAnnounce = true)
                 }
             }
         }
-        updateSelfNodePreference()
-        updateLatestScPreferences()
-        renderWebDavPlaceholdersIfNeeded()
+        deviceListPane.addView(emptyDevicesView)
+
+        deviceListView = RecyclerView(ctx).apply {
+            layoutManager = LinearLayoutManager(ctx)
+            adapter = deviceAdapter
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        deviceListPane.addView(deviceListView)
+        rootContainer.addView(deviceListPane)
+
+        // ==================== 2. 1 对 1 微信聊天视图 ====================
+        chatPane = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val chatHeader = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(cardColor)
+            setPadding(dp(8), dp(10), dp(10), dp(10))
+
+            val backBtn = TextView(ctx).apply {
+                text = "← 设备"
+                textSize = 13.5f
+                setTextColor(Color.parseColor("#2563EB"))
+                setPadding(dp(8), dp(6), dp(10), dp(6))
+                setOnClickListener { showDeviceListView() }
+            }
+            addView(backBtn)
+
+            val titleCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                chatPeerTitle = TextView(ctx).apply {
+                    textSize = 15f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(textPrimary)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                addView(chatPeerTitle)
+                chatStatusBadge = TextView(ctx).apply {
+                    textSize = 11.5f
+                    setTextColor(textSecondary)
+                }
+                addView(chatStatusBadge)
+            }
+            addView(titleCol)
+
+            val reconnectBtn = TextView(ctx).apply {
+                text = "重连"
+                textSize = 12.5f
+                setTextColor(Color.parseColor("#07C160"))
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setOnClickListener {
+                    selectedPeer?.let { peer -> connectPeer(peer) }
+                }
+            }
+            addView(reconnectBtn)
+
+            val clearBtn = TextView(ctx).apply {
+                text = "清空"
+                textSize = 12.5f
+                setTextColor(textSecondary)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                setOnClickListener {
+                    val peer = selectedPeer ?: return@setOnClickListener
+                    AlertDialog.Builder(ctx)
+                        .setTitle("清空当前会话")
+                        .setMessage("仅清除本机留档记录，不删除已保存到相册/下载的文件。")
+                        .setPositiveButton(android.R.string.ok) { _, _ ->
+                            EchoTransferChatStore.clearSession(peer.nodeId)
+                        }
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show()
+                }
+            }
+            addView(clearBtn)
+        }
+        chatPane.addView(chatHeader)
+        chatPane.addView(View(ctx).apply {
+            setBackgroundColor(dividerColor)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+        })
+
+        chatRecyclerView = RecyclerView(ctx).apply {
+            layoutManager = LinearLayoutManager(ctx).apply { stackFromEnd = true }
+            adapter = chatAdapter
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        chatPane.addView(chatRecyclerView)
+
+        connectBanner = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(if (isDark) Color.parseColor("#3B2F13") else Color.parseColor("#FFFBEB"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            visibility = View.GONE
+            addView(TextView(ctx).apply {
+                text = "请先与对方建立连接后再发送（优先直连，无法直连走中转保底）"
+                textSize = 12f
+                setTextColor(if (isDark) Color.parseColor("#FDE68A") else Color.parseColor("#92400E"))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(TextView(ctx).apply {
+                text = "建立连接"
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = roundedBg(Color.parseColor("#07C160"), dp(6))
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setOnClickListener { selectedPeer?.let { connectPeer(it) } }
+            })
+        }
+        chatPane.addView(connectBanner)
+
+        chatPane.addView(View(ctx).apply {
+            setBackgroundColor(dividerColor)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+        })
+
+        val bottomBar = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(cardColor)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+
+            imgSendBtn = TextView(ctx).apply {
+                text = "图"
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(textPrimary)
+                background = roundedBg(if (isDark) Color.parseColor("#2E3340") else Color.parseColor("#F3F4F6"), dp(8))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setOnClickListener { pickImagesLauncher.launch(arrayOf("image/*")) }
+            }
+            addView(imgSendBtn)
+
+            fileSendBtn = TextView(ctx).apply {
+                text = "文件"
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(textPrimary)
+                background = roundedBg(if (isDark) Color.parseColor("#2E3340") else Color.parseColor("#F3F4F6"), dp(8))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+                setOnClickListener { pickFilesLauncher.launch(arrayOf("*/*")) }
+            }
+            addView(fileSendBtn)
+
+            chatInputEdit = EditText(ctx).apply {
+                hint = "输入文字消息…"
+                textSize = 14f
+                setTextColor(textPrimary)
+                setHintTextColor(textSecondary)
+                maxLines = 4
+                imeOptions = EditorInfo.IME_ACTION_SEND
+                background = roundedBg(bgColor, dp(8))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(6)
+                    marginEnd = dp(6)
+                }
+                setOnEditorActionListener { _, actionId, _ ->
+                    if (actionId == EditorInfo.IME_ACTION_SEND) {
+                        sendCurrentText()
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            addView(chatInputEdit)
+
+            textSendBtn = TextView(ctx).apply {
+                text = "发送"
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = roundedBg(Color.parseColor("#07C160"), dp(8))
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                setOnClickListener { sendCurrentText() }
+            }
+            addView(textSendBtn)
+        }
+        chatPane.addView(bottomBar)
+        rootContainer.addView(chatPane)
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
+            v.setPadding(sysBars.left, 0, sysBars.right, sysBars.bottom)
+            insets
+        }
+
+        return rootContainer
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-        SyncClipboardCoordinator.addAttachmentListener(attachmentListener)
-        SyncClipboardCoordinator.addPendingLargeListener(pendingLargeListener)
-        updateSelfNodePreference()
-        updateLatestScPreferences()
-        if (EchoFileTransferEngine.isWebDavConfigured()) {
-            refreshSyncNetworkNodes(forceAnnounce = false, silentError = true)
-            refreshIncomingFiles(silentError = true)
-        }
+        val ctx = requireContext()
+        EchoFileTransferEngine.ensureDirectServerStarted(ctx)
+        EchoTransferChatStore.addListener(storeListener)
+        updateSelfHeader()
+        refreshNodesAndPoll(forceAnnounce = true)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        relayPollJob?.cancel()
+        relayPollJob = null
+        EchoTransferChatStore.activeChatPeerId = null
+    }
+
+    override fun onResume() {
+        super.onResume()
+        EchoTransferChatStore.activeChatPeerId = selectedPeer?.nodeId
+        refreshUiFromStore()
+        if (selectedPeer != null) startRelayPoller()
     }
 
     override fun onDestroyView() {
-        activeDialog?.dismiss()
-        activeDialog = null
-        activeBusyToken = 0L
-        selfNodePref = null
-        sendStatusPref = null
-        pendingLargeScPref = null
-        latestScPref = null
-        nodesCategory = null
-        inboxCategory = null
-        dynamicNodePrefs.clear()
-        dynamicInboxPrefs.clear()
-        SyncClipboardCoordinator.removeAttachmentListener(attachmentListener)
-        SyncClipboardCoordinator.removePendingLargeListener(pendingLargeListener)
+        relayPollJob?.cancel()
+        relayPollJob = null
+        EchoTransferChatStore.activeChatPeerId = null
+        EchoTransferChatStore.removeListener(storeListener)
         super.onDestroyView()
     }
 
-    private fun updateSelfNodePreference() {
-        val pref = selfNodePref ?: return
-        val name = EchoFileTransferEngine.getSelfDisplayName()
-        val id = EchoFileTransferEngine.resolveSelfNodeId()
-        pref.summary = getString(R.string.echo_transfer_self_node_summary, name, id)
+    private fun startRelayPoller() {
+        relayPollJob?.cancel()
+        val ctx = context ?: return
+        relayPollJob = viewLifecycleOwner.lifecycleScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(5_000L)
+                if (EchoFileTransferEngine.isWebDavConfigured()) {
+                    EchoFileTransferEngine.pollSessionMessages(ctx)
+                }
+            }
+        }
     }
 
-    private fun showRenameSelfNodeDialog() {
+    private fun updateSelfHeader() {
+        selfNameView.text = "本机：${EchoFileTransferEngine.getSelfDisplayName()}（点击改名）"
+    }
+
+    private fun showRenameDialog() {
         val ctx = requireContext()
-        val input = EditText(ctx).apply {
+        val edit = EditText(ctx).apply {
             setText(EchoFileTransferEngine.getSelfDisplayName())
-            hint = getString(R.string.echo_transfer_self_node_hint)
             setSingleLine(true)
-            setPadding(dp(20), dp(12), dp(20), dp(12))
         }
         AlertDialog.Builder(ctx)
-            .setTitle(R.string.echo_transfer_self_node_title)
-            .setView(input)
+            .setTitle("修改本机显示名称")
+            .setView(edit)
             .setPositiveButton(android.R.string.ok) { _, _ ->
-                EchoFileTransferEngine.setSelfDisplayName(input.text?.toString().orEmpty())
-                updateSelfNodePreference()
-                if (EchoFileTransferEngine.isWebDavConfigured()) {
-                    viewLifecycleOwner.lifecycleScope.launch {
-                        EchoFileTransferEngine.announceSelfNode(force = true)
-                    }
-                }
+                EchoFileTransferEngine.setSelfDisplayName(edit.text?.toString().orEmpty())
+                updateSelfHeader()
+                refreshNodesAndPoll(forceAnnounce = true)
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private fun handleSmartPickedUris(uris: List<Uri>) {
-        val appCtx = requireContext().applicationContext
+    private fun refreshNodesAndPoll(forceAnnounce: Boolean) {
+        val ctx = context ?: return
         viewLifecycleOwner.lifecycleScope.launch {
-            val prep = withContext(Dispatchers.IO) {
-                EchoFileTransferEngine.inspectSendMode(appCtx, uris)
-            }
-            if (!isAdded) return@launch
-            when (prep) {
-                SendPreparation.AutoSyncClipboard -> {
-                    sendUrisToTarget(uris, TransferTarget.SyncClipboard)
-                }
-                is SendPreparation.RequireNodePicker -> {
-                    showTargetNodePickerDialog(
-                        uris = uris,
-                        includeSyncClipboardOption = false
-                    )
-                }
-            }
-        }
-    }
-
-    private fun handleManualPickedUris(uris: List<Uri>) {
-        val appCtx = requireContext().applicationContext
-        viewLifecycleOwner.lifecycleScope.launch {
-            val prep = withContext(Dispatchers.IO) {
-                EchoFileTransferEngine.inspectSendMode(appCtx, uris)
-            }
-            if (!isAdded) return@launch
-            val allowSc = uris.size == 1 && (
-                prep is SendPreparation.AutoSyncClipboard ||
-                    (prep is SendPreparation.RequireNodePicker && prep.hasUnknownSize)
-                )
-            showTargetNodePickerDialog(uris = uris, includeSyncClipboardOption = allowSc)
-        }
-    }
-
-    private fun showTargetNodePickerDialog(
-        uris: List<Uri>,
-        includeSyncClipboardOption: Boolean
-    ) {
-        if (!EchoFileTransferEngine.isWebDavConfigured() && !includeSyncClipboardOption) {
-            requireContext().toast(R.string.echo_transfer_need_webdav_for_large_or_multi)
-            navigateWithAnim(SettingsRoute.EchoSync)
-            return
-        }
-        val token = tryAcquireBusy()
-        if (token == null) {
-            context?.toast(R.string.echo_transfer_busy)
-            return
-        }
-        sendStatusPref?.summary = getString(R.string.echo_transfer_discovering_nodes)
-        viewLifecycleOwner.lifecycleScope.launch {
-            val nodesResult = try {
-                if (EchoFileTransferEngine.isWebDavConfigured()) {
-                    EchoFileTransferEngine.discoverNodes(forceAnnounce = false)
-                } else {
-                    Result.success(emptyList())
-                }
-            } finally {
-                releaseBusy(token)
-            }
-            if (!isAdded) return@launch
-            val nodes = nodesResult.onFailure { err ->
-                requireContext().toast(
-                    getString(R.string.echo_transfer_failed, err.message ?: err.javaClass.simpleName)
-                )
-            }.getOrElse { discoveredNodesCache }
-            discoveredNodesCache = nodes
-            renderDiscoveredNodesList(nodes)
-
-            val targets = mutableListOf<TransferTarget>()
-            val labels = mutableListOf<String>()
-            if (includeSyncClipboardOption && EchoFileTransferEngine.isSyncClipboardConfigured()) {
-                targets.add(TransferTarget.SyncClipboard)
-                labels.add(
-                    "${TransferTarget.SyncClipboard.displayLabel()}\n${getString(R.string.echo_transfer_sc_target_subtitle)}"
-                )
-            }
             if (EchoFileTransferEngine.isWebDavConfigured()) {
-                for (node in nodes) {
-                    targets.add(TransferTarget.DeviceNode(node))
-                    labels.add("${node.displayName}\n${node.formatSubtitle()}")
-                }
-                targets.add(TransferTarget.SharedFolder)
-                labels.add(
-                    "${TransferTarget.SharedFolder.displayLabel()}\n${getString(R.string.echo_transfer_shared_target_subtitle)}"
-                )
-            }
-            if (targets.isEmpty()) {
-                sendStatusPref?.summary = getString(R.string.echo_transfer_status_idle)
-                requireContext().toast(R.string.echo_transfer_need_webdav_config)
-                navigateWithAnim(SettingsRoute.EchoSync)
-                return@launch
-            }
-
-            activeDialog?.dismiss()
-            activeDialog = AlertDialog.Builder(requireContext())
-                .setTitle(getString(R.string.echo_transfer_choose_target_dialog_title, uris.size))
-                .setItems(labels.toTypedArray()) { _, which ->
-                    val chosen = targets.getOrNull(which) ?: return@setItems
-                    sendUrisToTarget(uris, chosen)
-                }
-                .setNegativeButton(android.R.string.cancel) { _, _ ->
-                    sendStatusPref?.summary = getString(R.string.echo_transfer_status_idle)
-                }
-                .setOnCancelListener {
-                    sendStatusPref?.summary = getString(R.string.echo_transfer_status_idle)
-                }
-                .show()
-        }
-    }
-
-    private fun sendUrisToTarget(uris: List<Uri>, target: TransferTarget) {
-        val token = tryAcquireBusy()
-        if (token == null) {
-            context?.toast(R.string.echo_transfer_busy)
-            return
-        }
-        val appCtx = requireContext().applicationContext
-        sendStatusPref?.summary = getString(R.string.echo_transfer_uploading_to, uris.size, target.displayLabel())
-        viewLifecycleOwner.lifecycleScope.launch {
-            val result = try {
-                EchoFileTransferEngine.sendUrisToTarget(appCtx, uris, target)
-            } finally {
-                releaseBusy(token)
-            }
-            if (!isAdded) return@launch
-            result.onSuccess { res ->
-                val route = if (res.usedBackup) "备用" else "主"
-                val sizeText = EchoFileTransferEngine.formatFileSize(res.totalBytes)
-                val msg = getString(
-                    R.string.echo_transfer_upload_success,
-                    res.uploadedNames.size,
-                    sizeText,
-                    res.targetLabel,
-                    route
-                )
-                sendStatusPref?.summary = stampMessage(msg)
-                requireContext().toast(msg)
-                if (target is TransferTarget.SharedFolder) {
-                    refreshIncomingFiles(silentError = true)
-                }
-            }.onFailure { err ->
-                val msg = getString(
-                    R.string.echo_transfer_failed,
-                    err.message ?: err.javaClass.simpleName
-                )
-                sendStatusPref?.summary = stampMessage(msg)
-                requireContext().toast(msg)
-            }
-        }
-    }
-
-    private fun refreshLatestScAttachment(allowOversizeManual: Boolean) {
-        if (!EchoFileTransferEngine.isSyncClipboardConfigured()) {
-            requireContext().toast(R.string.echo_transfer_need_sc_config)
-            navigateWithAnim(SettingsRoute.EchoSync)
-            return
-        }
-        val token = tryAcquireBusy()
-        if (token == null) {
-            context?.toast(R.string.echo_transfer_busy)
-            return
-        }
-        sendStatusPref?.summary = getString(
-            if (allowOversizeManual) R.string.echo_transfer_pulling_large else R.string.echo_sync_in_progress
-        )
-        viewLifecycleOwner.lifecycleScope.launch {
-            val result = try {
-                SyncClipboardCoordinator.pullLatestAttachment(allowOversizeManual = allowOversizeManual)
-            } finally {
-                releaseBusy(token)
-            }
-            if (!isAdded) return@launch
-            result.onSuccess { (msg, _) ->
-                sendStatusPref?.summary = stampMessage(msg)
-                updateLatestScPreferences()
-                requireContext().toast(msg)
-            }.onFailure { err ->
-                val msg = getString(
-                    R.string.echo_transfer_failed,
-                    err.message ?: err.javaClass.simpleName
-                )
-                sendStatusPref?.summary = stampMessage(msg)
-                requireContext().toast(msg)
-            }
-        }
-    }
-
-    private fun updateLatestScPreferences() {
-        val pendingPref = pendingLargeScPref
-        val pending = SyncClipboardCoordinator.getPendingLargeAttachment()
-        if (pendingPref != null) {
-            if (pending != null) {
-                pendingPref.isVisible = true
-                val sizeText = EchoFileTransferEngine.formatFileSize(pending.sizeBytes)
-                pendingPref.title = getString(R.string.echo_transfer_sc_pending_large_title, pending.fileName)
-                pendingPref.summary = getString(R.string.echo_transfer_sc_pending_large_summary, sizeText)
-            } else {
-                pendingPref.isVisible = false
-            }
-        }
-
-        val pref = latestScPref ?: return
-        val latest = SyncClipboardCoordinator.getLatestAttachment()
-        if (latest != null && latest.localFile.isFile) {
-            val typeTag = getString(
-                if (latest.isImage) R.string.echo_bar_image_prefix else R.string.echo_bar_file_prefix
-            )
-            pref.title = "$typeTag ${latest.fileName}"
-            val sizeText = EchoFileTransferEngine.formatFileSize(latest.size)
-            val timeText = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(latest.updatedAtMs))
-            pref.summary = getString(R.string.echo_transfer_sc_item_summary, sizeText, timeText)
-        } else if (!EchoFileTransferEngine.isSyncClipboardConfigured()) {
-            pref.setTitle(R.string.echo_transfer_sc_not_configured)
-            pref.setSummary(R.string.echo_transfer_go_sync_settings)
-        } else {
-            pref.setTitle(R.string.echo_transfer_sc_empty)
-            pref.setSummary(R.string.echo_transfer_sc_empty_summary)
-        }
-    }
-
-    private fun renderWebDavPlaceholdersIfNeeded() {
-        if (EchoFileTransferEngine.isWebDavConfigured()) return
-        nodesCategory?.let { cat ->
-            clearDynamicPrefs(cat, dynamicNodePrefs)
-            val hint = Preference(requireContext()).apply {
-                isIconSpaceReserved = false
-                isSingleLineTitle = false
-                setTitle(R.string.echo_transfer_webdav_not_configured)
-                setSummary(R.string.echo_transfer_go_sync_settings)
-                setOnPreferenceClickListener {
-                    navigateWithAnim(SettingsRoute.EchoSync)
-                    true
-                }
-            }
-            cat.addPreference(hint)
-            dynamicNodePrefs.add(hint)
-        }
-        inboxCategory?.let { cat ->
-            clearDynamicPrefs(cat, dynamicInboxPrefs)
-            val hint = Preference(requireContext()).apply {
-                isIconSpaceReserved = false
-                isSingleLineTitle = false
-                setTitle(R.string.echo_transfer_webdav_not_configured)
-                setSummary(R.string.echo_transfer_go_sync_settings)
-                setOnPreferenceClickListener {
-                    navigateWithAnim(SettingsRoute.EchoSync)
-                    true
-                }
-            }
-            cat.addPreference(hint)
-            dynamicInboxPrefs.add(hint)
-        }
-    }
-
-    private fun refreshSyncNetworkNodes(forceAnnounce: Boolean, silentError: Boolean) {
-        if (!EchoFileTransferEngine.isWebDavConfigured()) {
-            renderWebDavPlaceholdersIfNeeded()
-            if (!silentError) {
-                requireContext().toast(R.string.echo_transfer_need_webdav_config)
-                navigateWithAnim(SettingsRoute.EchoSync)
-            }
-            return
-        }
-        viewLifecycleOwner.lifecycleScope.launch {
-            val result = EchoFileTransferEngine.discoverNodes(forceAnnounce = forceAnnounce)
-            if (!isAdded) return@launch
-            result.onSuccess { nodes ->
-                discoveredNodesCache = nodes
-                renderDiscoveredNodesList(nodes)
-            }.onFailure { err ->
-                if (!silentError) {
-                    val msg = getString(
-                        R.string.echo_transfer_failed,
-                        err.message ?: err.javaClass.simpleName
-                    )
-                    sendStatusPref?.summary = stampMessage(msg)
-                    requireContext().toast(msg)
-                }
-            }
-        }
-    }
-
-    private fun renderDiscoveredNodesList(nodes: List<SyncNetworkNode>) {
-        val cat = nodesCategory ?: return
-        clearDynamicPrefs(cat, dynamicNodePrefs)
-        val ctx = requireContext()
-
-        if (nodes.isEmpty()) {
-            val emptyPref = Preference(ctx).apply {
-                isIconSpaceReserved = false
-                isSingleLineTitle = false
-                setTitle(R.string.echo_transfer_nodes_empty)
-                setSummary(R.string.echo_transfer_nodes_empty_summary)
-            }
-            cat.addPreference(emptyPref)
-            dynamicNodePrefs.add(emptyPref)
-        } else {
-            for (node in nodes) {
-                val nodePref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    title = node.displayName
-                    summary = getString(R.string.echo_transfer_node_item_summary, node.formatSubtitle())
-                    setOnPreferenceClickListener {
-                        pendingDirectNodeId = node.nodeId
-                        pendingDirectNodeName = node.displayName
-                        pickForDirectNodeLauncher.launch(arrayOf("*/*"))
-                        true
-                    }
-                }
-                cat.addPreference(nodePref)
-                dynamicNodePrefs.add(nodePref)
-            }
-        }
-
-        val sharedPref = Preference(ctx).apply {
-            isIconSpaceReserved = false
-            isSingleLineTitle = false
-            title = TransferTarget.SharedFolder.displayLabel()
-            setSummary(R.string.echo_transfer_shared_node_click_hint)
-            setOnPreferenceClickListener {
-                pendingDirectNodeId = SHARED_NODE_SENTINEL
-                pendingDirectNodeName = TransferTarget.SharedFolder.displayLabel()
-                pickForDirectNodeLauncher.launch(arrayOf("*/*"))
-                true
-            }
-        }
-        cat.addPreference(sharedPref)
-        dynamicNodePrefs.add(sharedPref)
-    }
-
-    private fun refreshIncomingFiles(silentError: Boolean) {
-        val cat = inboxCategory ?: return
-        if (!EchoFileTransferEngine.isWebDavConfigured()) {
-            renderWebDavPlaceholdersIfNeeded()
-            if (!silentError) {
-                requireContext().toast(R.string.echo_transfer_need_webdav_config)
-                navigateWithAnim(SettingsRoute.EchoSync)
-            }
-            return
-        }
-        viewLifecycleOwner.lifecycleScope.launch {
-            val result = EchoFileTransferEngine.listIncomingWebDavFiles()
-            if (!isAdded) return@launch
-            result.onSuccess { files ->
-                clearDynamicPrefs(cat, dynamicInboxPrefs)
-                val ctx = requireContext()
-                if (files.isEmpty()) {
-                    val emptyPref = Preference(ctx).apply {
-                        isIconSpaceReserved = false
-                        isSingleLineTitle = false
-                        setTitle(R.string.echo_transfer_inbox_empty)
-                        setSummary(R.string.echo_transfer_inbox_empty_summary)
-                    }
-                    cat.addPreference(emptyPref)
-                    dynamicInboxPrefs.add(emptyPref)
-                } else {
-                    for (remoteFile in files) {
-                        val tag = getString(
-                            when (remoteFile.bucket) {
-                                TransferBucket.INBOX -> R.string.echo_transfer_bucket_inbox
-                                TransferBucket.SHARED -> R.string.echo_transfer_bucket_shared
-                            }
-                        )
-                        val itemPref = Preference(ctx).apply {
-                            isIconSpaceReserved = false
-                            isSingleLineTitle = false
-                            title = "$tag ${remoteFile.entry.name}"
-                            val sizeText = EchoFileTransferEngine.formatFileSize(remoteFile.entry.contentLength)
-                            summary = if (!remoteFile.entry.lastModified.isNullOrBlank()) {
-                                "$sizeText · ${remoteFile.entry.lastModified}"
-                            } else {
-                                sizeText
-                            }
-                            setOnPreferenceClickListener {
-                                showRemoteFileActionDialog(remoteFile)
-                                true
-                            }
+                val res = EchoFileTransferEngine.discoverNodes(forceAnnounce = forceAnnounce)
+                res.onSuccess { list ->
+                    discoveredNodes = list
+                    selectedPeer?.let { cur ->
+                        discoveredNodes.firstOrNull { it.nodeId == cur.nodeId }?.let { updated ->
+                            selectedPeer = updated
                         }
-                        cat.addPreference(itemPref)
-                        dynamicInboxPrefs.add(itemPref)
                     }
+                    refreshUiFromStore()
+                }.onFailure { err ->
+                    if (forceAnnounce) ctx.toast("刷新设备失败：${err.message ?: "网络异常"}")
                 }
-            }.onFailure { err ->
-                if (!silentError) {
-                    val msg = getString(
-                        R.string.echo_transfer_failed,
-                        err.message ?: err.javaClass.simpleName
-                    )
-                    sendStatusPref?.summary = stampMessage(msg)
-                    requireContext().toast(msg)
+                EchoFileTransferEngine.pollSessionMessages(ctx)
+            } else {
+                discoveredNodes = emptyList()
+                refreshUiFromStore()
+            }
+        }
+    }
+
+    private fun openChatWithPeer(peer: SyncNetworkNode) {
+        selectedPeer = peer
+        EchoTransferChatStore.activeChatPeerId = peer.nodeId
+        EchoTransferChatStore.markRead(peer.nodeId)
+        deviceListPane.visibility = View.GONE
+        chatPane.visibility = View.VISIBLE
+        refreshUiFromStore()
+        connectPeer(peer)
+        startRelayPoller()
+    }
+
+    private fun showDeviceListView() {
+        relayPollJob?.cancel()
+        relayPollJob = null
+        selectedPeer = null
+        EchoTransferChatStore.activeChatPeerId = null
+        chatPane.visibility = View.GONE
+        deviceListPane.visibility = View.VISIBLE
+        refreshUiFromStore()
+    }
+
+    private fun connectPeer(peer: SyncNetworkNode) {
+        val ctx = context ?: return
+        chatStatusBadge.text = "正在建立连接…"
+        viewLifecycleOwner.lifecycleScope.launch {
+            val st = EchoFileTransferEngine.connectToPeer(ctx, peer)
+            if (selectedPeer?.nodeId == peer.nodeId) {
+                updateStatusBadge(st)
+                updateComposerLock(peer.nodeId)
+                if (!st.connected) {
+                    ctx.toast("${peer.displayName} 当前未在线，无法建立连接")
                 }
             }
         }
     }
 
-    private fun clearDynamicPrefs(category: PreferenceCategory, list: MutableList<Preference>) {
-        list.forEach { category.removePreference(it) }
-        list.clear()
+    private fun updateComposerLock(peerNodeId: String) {
+        val connected = EchoFileTransferEngine.isPeerConnected(peerNodeId)
+        connectBanner.visibility = if (connected) View.GONE else View.VISIBLE
+        imgSendBtn.isEnabled = connected
+        fileSendBtn.isEnabled = connected
+        chatInputEdit.isEnabled = connected
+        textSendBtn.isEnabled = connected
+        val alpha = if (connected) 1.0f else 0.4f
+        imgSendBtn.alpha = alpha
+        fileSendBtn.alpha = alpha
+        textSendBtn.alpha = alpha
+        chatInputEdit.hint = if (connected) "输入文字消息（单文件最大 256 MB）…" else "请先建立连接后再发送"
     }
 
-    private fun showLocalFileActionDialog(
-        file: File,
-        fileName: String,
-        mimeType: String,
-        isImage: Boolean,
-        canClearCache: Boolean
-    ) {
-        val actions = mutableListOf(
-            getString(R.string.echo_transfer_action_save),
-            getString(R.string.echo_transfer_action_open),
-            getString(R.string.echo_transfer_action_share)
-        )
-        if (canClearCache) {
-            actions.add(getString(R.string.echo_transfer_action_clear_cache))
+    private fun updateStatusBadge(st: PeerConnectionState) {
+        when {
+            st.connected && st.transport == "direct" -> {
+                chatStatusBadge.text = "● 已直连（局域网/尾网）"
+                chatStatusBadge.setTextColor(Color.parseColor("#07C160"))
+            }
+            st.connected && st.transport == "webdav" -> {
+                chatStatusBadge.text = "● 已连接（WebDAV 中转保底）"
+                chatStatusBadge.setTextColor(Color.parseColor("#D97706"))
+            }
+            else -> {
+                chatStatusBadge.text = "● 未连接（请先建立连接）"
+                chatStatusBadge.setTextColor(Color.parseColor("#6B7280"))
+            }
         }
-        AlertDialog.Builder(requireContext())
-            .setTitle(fileName)
-            .setItems(actions.toTypedArray()) { _, which ->
-                if (which in 0..2 && !file.isFile) {
-                    updateLatestScPreferences()
-                    requireContext().toast(R.string.echo_transfer_sc_empty)
-                    return@setItems
+    }
+
+    private fun sendCurrentText() {
+        val ctx = context ?: return
+        val peer = selectedPeer ?: return
+        val text = chatInputEdit.text?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) return
+        chatInputEdit.setText("")
+        viewLifecycleOwner.lifecycleScope.launch {
+            val res = EchoFileTransferEngine.sendTextToPeer(ctx, peer, text)
+            res.onFailure { ctx.toast("发送失败：${it.message ?: "未知错误"}") }
+        }
+    }
+
+    private fun sendUrisToActivePeer(uris: List<Uri>) {
+        val ctx = context ?: return
+        val peer = selectedPeer ?: return
+        ctx.toast("正在发送 ${uris.size} 个文件…")
+        viewLifecycleOwner.lifecycleScope.launch {
+            val res = EchoFileTransferEngine.sendUrisToPeerChat(ctx, peer, uris)
+            val ok = res.getOrDefault(0)
+            if (ok > 0) ctx.toast("已发送 $ok 个文件") else ctx.toast("发送失败")
+        }
+    }
+
+    private fun refreshUiFromStore() {
+        emptyDevicesView.visibility = if (discoveredNodes.isEmpty()) View.VISIBLE else View.GONE
+        deviceAdapter.submit(discoveredNodes)
+
+        val peer = selectedPeer ?: return
+        chatPeerTitle.text = peer.displayName
+        updateStatusBadge(EchoTransferChatStore.getPeerState(peer.nodeId))
+        updateComposerLock(peer.nodeId)
+        val msgs = EchoTransferChatStore.messagesFor(peer.nodeId)
+        chatAdapter.submit(msgs)
+        if (msgs.isNotEmpty()) {
+            chatRecyclerView.scrollToPosition(msgs.size - 1)
+        }
+    }
+
+    private fun roundedBg(color: Int, radiusPx: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = radiusPx.toFloat()
+        }
+
+    private inner class DeviceListAdapter : RecyclerView.Adapter<DeviceListAdapter.VH>() {
+        private var items: List<SyncNetworkNode> = emptyList()
+
+        fun submit(list: List<SyncNetworkNode>) {
+            items = list
+            notifyDataSetChanged()
+        }
+
+        inner class VH(val root: LinearLayout, val title: TextView, val sub: TextView, val badge: TextView) :
+            RecyclerView.ViewHolder(root)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val ctx = parent.context
+            val isDark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(if (isDark) Color.parseColor("#22252D") else Color.WHITE)
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 1 }
+            }
+            val col = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val title = TextView(ctx).apply {
+                textSize = 15.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (isDark) Color.parseColor("#F3F4F6") else Color.parseColor("#111827"))
+            }
+            val sub = TextView(ctx).apply {
+                textSize = 12.5f
+                setTextColor(if (isDark) Color.parseColor("#9CA3AF") else Color.parseColor("#6B7280"))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            col.addView(title)
+            col.addView(sub)
+            row.addView(col)
+
+            val badge = TextView(ctx).apply {
+                textSize = 11f
+                setTextColor(Color.WHITE)
+                background = roundedBg(Color.parseColor("#EF4444"), dp(10))
+                setPadding(dp(7), dp(2), dp(7), dp(2))
+                visibility = View.GONE
+            }
+            row.addView(badge)
+            return VH(row, title, sub, badge)
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            val node = items[position]
+            val st = EchoTransferChatStore.getPeerState(node.nodeId)
+            val prefix = if (st.connected) "● " else ""
+            holder.title.text = "$prefix${node.displayName}"
+            val last = EchoTransferChatStore.lastMessageFor(node.nodeId)
+            holder.sub.text = when {
+                last == null -> "${node.formatSubtitle()} · 点击建立直连"
+                last.kind == "text" || last.kind == "system" -> last.text
+                last.kind == "image" -> "[图片] ${last.fileName}"
+                else -> "[文件] ${last.fileName}"
+            }
+            val unread = EchoTransferChatStore.unreadCount(node.nodeId)
+            if (unread > 0) {
+                holder.badge.visibility = View.VISIBLE
+                holder.badge.text = unread.toString()
+            } else {
+                holder.badge.visibility = View.GONE
+            }
+            holder.root.setOnClickListener { openChatWithPeer(node) }
+        }
+    }
+
+    private inner class ChatMessageAdapter : RecyclerView.Adapter<ChatMessageAdapter.VH>() {
+        private var items: List<TransferChatMessage> = emptyList()
+
+        fun submit(list: List<TransferChatMessage>) {
+            items = list
+            notifyDataSetChanged()
+        }
+
+        inner class VH(val box: LinearLayout) : RecyclerView.ViewHolder(box)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val box = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(4)
+                    bottomMargin = dp(4)
                 }
-                when (which) {
-                    0 -> saveLocalFile(file, fileName, mimeType, isImage)
-                    1 -> openLocalFile(file, mimeType)
-                    2 -> shareLocalFile(file, fileName, mimeType)
-                    3 -> {
-                        SyncClipboardCoordinator.clearLatestAttachment()
-                        updateLatestScPreferences()
-                        requireContext().toast(R.string.echo_transfer_cache_cleared)
+            }
+            return VH(box)
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            val msg = items[position]
+            val ctx = holder.box.context
+            val isDark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+            holder.box.removeAllViews()
+
+            val timeStr = timeFmt.format(Date(msg.timestampMs))
+            if (msg.direction == "system" || msg.kind == "system") {
+                holder.box.gravity = Gravity.CENTER_HORIZONTAL
+                val pill = TextView(ctx).apply {
+                    text = "${msg.text} · $timeStr"
+                    textSize = 11.5f
+                    setTextColor(if (isDark) Color.parseColor("#9CA3AF") else Color.parseColor("#6B7280"))
+                    background = roundedBg(if (isDark) Color.parseColor("#2A2E38") else Color.parseColor("#E5E7EB"), dp(12))
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                }
+                holder.box.addView(pill)
+                return
+            }
+
+            val isOut = msg.direction == "out"
+            holder.box.gravity = if (isOut) Gravity.END else Gravity.START
+
+            val metaTv = TextView(ctx).apply {
+                val ch = if (msg.transport == "direct") "直连" else "中转"
+                val stTxt = when (msg.status) {
+                    "sending" -> " · 发送中…"
+                    "failed" -> " · 发送失败"
+                    else -> ""
+                }
+                text = "${if (isOut) "本机" else msg.senderName} · $timeStr · $ch$stTxt"
+                textSize = 10.5f
+                setTextColor(Color.parseColor("#9CA3AF"))
+                setPadding(dp(4), 0, dp(4), dp(2))
+            }
+            holder.box.addView(metaTv)
+
+            val bubbleBg = if (isOut) {
+                if (isDark) Color.parseColor("#2B6B3A") else Color.parseColor("#95EC69")
+            } else {
+                if (isDark) Color.parseColor("#262A34") else Color.WHITE
+            }
+            val textColor = if (isDark) Color.parseColor("#F3F4F6") else Color.parseColor("#111827")
+
+            when (msg.kind) {
+                "text" -> {
+                    val tv = TextView(ctx).apply {
+                        text = msg.text
+                        textSize = 14.5f
+                        setTextColor(textColor)
+                        background = roundedBg(bubbleBg, dp(10))
+                        setPadding(dp(12), dp(9), dp(12), dp(9))
+                        maxWidth = dp(280)
+                        setOnClickListener {
+                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("echoime", msg.text))
+                            ctx.toast("已复制文本")
+                        }
+                        setOnLongClickListener {
+                            confirmDeleteMessage(msg)
+                            true
+                        }
                     }
+                    holder.box.addView(tv)
                 }
+                "image" -> {
+                    val card = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = roundedBg(if (isDark) Color.parseColor("#262A34") else Color.WHITE, dp(10))
+                        setPadding(dp(6), dp(6), dp(6), dp(6))
+                    }
+                    val file = File(msg.localPath)
+                    if (file.isFile) {
+                        val bmp = decodeSampledBitmap(file, ctx.dp(220), ctx.dp(220))
+                        if (bmp != null) {
+                            card.addView(ImageView(ctx).apply {
+                                setImageBitmap(bmp)
+                                adjustViewBounds = true
+                                maxWidth = dp(220)
+                                maxHeight = dp(220)
+                            })
+                        }
+                    }
+                    card.addView(TextView(ctx).apply {
+                        text = "${msg.fileName} (${formatBytes(msg.fileSize)})"
+                        textSize = 11.5f
+                        setTextColor(Color.parseColor("#6B7280"))
+                        setPadding(dp(4), dp(4), dp(4), 0)
+                        maxWidth = dp(220)
+                    })
+                    card.setOnClickListener { showFileActionDialog(msg, isImage = true) }
+                    holder.box.addView(card)
+                }
+                else -> {
+                    val card = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = roundedBg(if (isDark) Color.parseColor("#262A34") else Color.WHITE, dp(10))
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        layoutParams = LinearLayout.LayoutParams(dp(240), ViewGroup.LayoutParams.WRAP_CONTENT)
+                    }
+                    card.addView(TextView(ctx).apply {
+                        text = msg.fileName.ifEmpty { "未命名文件" }
+                        textSize = 14f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(textColor)
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    card.addView(TextView(ctx).apply {
+                        text = "${formatBytes(msg.fileSize)} · 点击打开或保存"
+                        textSize = 11.5f
+                        setTextColor(Color.parseColor("#6B7280"))
+                        setPadding(0, dp(4), 0, 0)
+                    })
+                    card.setOnClickListener { showFileActionDialog(msg, isImage = false) }
+                    holder.box.addView(card)
+                }
+            }
+        }
+    }
+
+    private fun confirmDeleteMessage(msg: TransferChatMessage) {
+        val ctx = context ?: return
+        AlertDialog.Builder(ctx)
+            .setTitle("删除该条消息？")
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                EchoTransferChatStore.deleteMessage(msg.peerNodeId, msg.id)
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private fun showRemoteFileActionDialog(remoteFile: RemoteTransferFile) {
-        val actions = arrayOf(
-            getString(R.string.echo_transfer_action_download_save),
-            getString(R.string.echo_transfer_action_download_open),
-            getString(R.string.echo_transfer_action_download_share),
-            getString(R.string.echo_transfer_action_delete_remote)
-        )
-        AlertDialog.Builder(requireContext())
-            .setTitle(remoteFile.entry.name)
+    private fun showFileActionDialog(msg: TransferChatMessage, isImage: Boolean) {
+        val ctx = context ?: return
+        val file = File(msg.localPath)
+        val actions = if (isImage) {
+            arrayOf("用其他应用打开", "保存到系统相册", "删除该条记录")
+        } else {
+            arrayOf("用其他应用打开", "保存到系统下载目录", "删除该条记录")
+        }
+        AlertDialog.Builder(ctx)
+            .setTitle(msg.fileName)
             .setItems(actions) { _, which ->
                 when (which) {
-                    0 -> downloadRemoteThen(remoteFile) { file, mime, isImage ->
-                        saveLocalFile(file, remoteFile.entry.name, mime, isImage)
+                    0 -> {
+                        if (!file.isFile) {
+                            ctx.toast("本地缓存文件不存在")
+                        } else {
+                            runCatching {
+                                val uri = EchoFileTransferEngine.getShareableUri(ctx, file)
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(uri, msg.mimeType.ifBlank { "*/*" })
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                startActivity(Intent.createChooser(intent, "打开文件"))
+                            }.onFailure { ctx.toast("无法打开该文件") }
+                        }
                     }
-                    1 -> downloadRemoteThen(remoteFile) { file, mime, _ ->
-                        openLocalFile(file, mime)
+                    1 -> {
+                        if (!file.isFile) {
+                            ctx.toast("本地缓存文件不存在")
+                        } else {
+                            viewLifecycleOwner.lifecycleScope.launch {
+                                val res = EchoFileTransferEngine.saveFileToPublicStorage(
+                                    context = ctx,
+                                    localFile = file,
+                                    fileName = msg.fileName,
+                                    mimeType = msg.mimeType,
+                                    isImage = isImage
+                                )
+                                if (res.isSuccess) ctx.toast("保存成功") else ctx.toast("保存失败：${res.exceptionOrNull()?.message}")
+                            }
+                        }
                     }
-                    2 -> downloadRemoteThen(remoteFile) { file, mime, _ ->
-                        shareLocalFile(file, remoteFile.entry.name, mime)
-                    }
-                    3 -> confirmDeleteRemoteFile(remoteFile)
+                    2 -> EchoTransferChatStore.deleteMessage(msg.peerNodeId, msg.id)
                 }
             }
-            .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private fun downloadRemoteThen(
-        remoteFile: RemoteTransferFile,
-        onDownloaded: (File, String, Boolean) -> Unit
-    ) {
-        val token = tryAcquireBusy()
-        if (token == null) {
-            context?.toast(R.string.echo_transfer_busy)
-            return
-        }
-        val appCtx = requireContext().applicationContext
-        sendStatusPref?.summary = getString(R.string.echo_transfer_downloading, remoteFile.entry.name)
-        viewLifecycleOwner.lifecycleScope.launch {
-            val result = try {
-                EchoFileTransferEngine.downloadTransferFile(appCtx, remoteFile)
-            } finally {
-                releaseBusy(token)
+    private fun decodeSampledBitmap(file: File, reqW: Int, reqH: Int): android.graphics.Bitmap? {
+        return runCatching {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+            var sample = 1
+            while (opts.outWidth / sample > reqW * 2 || opts.outHeight / sample > reqH * 2) {
+                sample *= 2
             }
-            if (!isAdded) return@launch
-            result.onSuccess { localFile ->
-                val (mime, isImage) = EchoFileTransferEngine.resolveEffectiveMimeAndIsImage(
-                    file = localFile,
-                    fileName = remoteFile.entry.name,
-                    declaredImage = false
-                )
-                sendStatusPref?.summary = stampMessage(
-                    getString(
-                        R.string.echo_transfer_downloaded,
-                        remoteFile.entry.name,
-                        EchoFileTransferEngine.formatFileSize(localFile.length())
-                    )
-                )
-                onDownloaded(localFile, mime, isImage)
-            }.onFailure { err ->
-                val msg = getString(
-                    R.string.echo_transfer_failed,
-                    err.message ?: err.javaClass.simpleName
-                )
-                sendStatusPref?.summary = stampMessage(msg)
-                requireContext().toast(msg)
-            }
-        }
+            val dec = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeFile(file.absolutePath, dec)
+        }.getOrNull()
     }
 
-    private fun confirmDeleteRemoteFile(remoteFile: RemoteTransferFile) {
-        AlertDialog.Builder(requireContext())
-            .setTitle(R.string.echo_transfer_delete_confirm_title)
-            .setMessage(getString(R.string.echo_transfer_delete_confirm_msg, remoteFile.entry.name))
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                viewLifecycleOwner.lifecycleScope.launch {
-                    val result = EchoFileTransferEngine.deleteTransferFile(remoteFile)
-                    if (!isAdded) return@launch
-                    result.onSuccess {
-                        requireContext().toast(getString(R.string.echo_transfer_deleted, remoteFile.entry.name))
-                        refreshIncomingFiles(silentError = true)
-                    }.onFailure { err ->
-                        requireContext().toast(
-                            getString(
-                                R.string.echo_transfer_failed,
-                                err.message ?: err.javaClass.simpleName
-                            )
-                        )
-                    }
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
-
-    private fun saveLocalFile(file: File, fileName: String, mimeType: String, isImage: Boolean) {
-        val token = tryAcquireBusy()
-        if (token == null) {
-            context?.toast(R.string.echo_transfer_busy)
-            return
-        }
-        val appCtx = requireContext().applicationContext
-        viewLifecycleOwner.lifecycleScope.launch {
-            val result = try {
-                EchoFileTransferEngine.saveFileToPublicStorage(
-                    context = appCtx,
-                    localFile = file,
-                    fileName = fileName,
-                    mimeType = mimeType,
-                    isImage = isImage
-                )
-            } finally {
-                releaseBusy(token)
-            }
-            if (!isAdded) return@launch
-            result.onSuccess {
-                val dest = getString(
-                    if (isImage && mimeType.startsWith("image/", ignoreCase = true)) {
-                        R.string.echo_transfer_saved_gallery
-                    } else {
-                        R.string.echo_transfer_saved_downloads
-                    }
-                )
-                val msg = getString(R.string.echo_transfer_saved_ok, dest, fileName)
-                sendStatusPref?.summary = stampMessage(msg)
-                requireContext().toast(msg)
-            }.onFailure { err ->
-                requireContext().toast(
-                    getString(
-                        R.string.echo_transfer_failed,
-                        err.message ?: err.javaClass.simpleName
-                    )
-                )
-            }
-        }
-    }
-
-    private fun openLocalFile(file: File, mimeType: String) {
-        val ctx = requireContext()
-        runCatching {
-            val uri = EchoFileTransferEngine.getShareableUri(ctx, file)
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mimeType)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            startActivity(Intent.createChooser(intent, file.name))
-        }.onFailure {
-            ctx.toast(R.string.echo_transfer_no_viewer_app)
-        }
-    }
-
-    private fun shareLocalFile(file: File, fileName: String, mimeType: String) {
-        val ctx = requireContext()
-        runCatching {
-            val uri = EchoFileTransferEngine.getShareableUri(ctx, file)
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = mimeType
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_TITLE, fileName)
-                clipData = ClipData.newRawUri(fileName, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooser = Intent.createChooser(intent, fileName).apply {
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            startActivity(chooser)
-        }.onFailure { err ->
-            ctx.toast(
-                getString(
-                    R.string.echo_transfer_failed,
-                    err.message ?: err.javaClass.simpleName
-                )
-            )
-        }
-    }
-
-    private fun stampMessage(message: String): String {
-        val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        return "[$ts] $message"
-    }
-
-    companion object {
-        private const val KEY_DIRECT_NODE_ID = "echo_direct_node_id"
-        private const val KEY_DIRECT_NODE_NAME = "echo_direct_node_name"
-        private const val SHARED_NODE_SENTINEL = "__echoime_shared__"
+    private fun formatBytes(bytes: Long): String = when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
     }
 }

@@ -38,12 +38,14 @@ use std::thread;
 
 static LAST_SETTINGS_SNAPSHOT: OnceLock<Mutex<String>> = OnceLock::new();
 static LAST_WIZARD_SNAPSHOT: OnceLock<Mutex<String>> = OnceLock::new();
+static LAST_TRANSFER_SNAPSHOT: OnceLock<Mutex<String>> = OnceLock::new();
 static DEPLOY_GEN: AtomicU64 = AtomicU64::new(0);
 
 pub fn reset_snapshot_cache(kind: WindowKind) {
     let slot = match kind {
         WindowKind::Settings => LAST_SETTINGS_SNAPSHOT.get_or_init(|| Mutex::new(String::new())),
         WindowKind::Wizard => LAST_WIZARD_SNAPSHOT.get_or_init(|| Mutex::new(String::new())),
+        WindowKind::Transfer => LAST_TRANSFER_SNAPSHOT.get_or_init(|| Mutex::new(String::new())),
     };
     if let Ok(mut g) = slot.lock() {
         g.clear();
@@ -180,13 +182,19 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
             })
         });
 
+    let now_for_nodes = now_ms();
     let mut nodes: Vec<Value> = snap
         .nodes
         .iter()
         .map(|n| {
+            let online = n.last_seen_ms > 0
+                && now_for_nodes.saturating_sub(n.last_seen_ms) <= PEER_ONLINE_WINDOW_MS;
             json!({
                 "nodeId": n.node_id,
                 "label": format!("{} ({})", n.display_name, n.node_id),
+                "online": online,
+                "lastSeenMs": n.last_seen_ms,
+                "platform": n.platform,
             })
         })
         .collect();
@@ -413,9 +421,70 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "enableCorrection": wcfg.enable_correction,
     });
 
+    let (transfer_sessions_json, transfer_unread_json, transfer_total_unread) =
+        if let Ok(chat) = state.transfer_chat.lock() {
+            let mut sessions_map = serde_json::Map::new();
+            let mut unread_map = serde_json::Map::new();
+            for (peer_id, list) in chat.all_sessions() {
+                let items: Vec<Value> = list
+                    .iter()
+                    .map(|m| {
+                        let preview = if m.kind == "image" && !m.local_path.is_empty() {
+                            crate::transfer_chat::build_image_preview_data_url(
+                                std::path::Path::new(&m.local_path),
+                            )
+                            .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        json!({
+                            "id": m.id,
+                            "peerNodeId": m.peer_node_id,
+                            "senderNodeId": m.sender_node_id,
+                            "senderName": m.sender_name,
+                            "direction": m.direction,
+                            "kind": m.kind,
+                            "text": m.text,
+                            "fileName": m.file_name,
+                            "fileSize": m.file_size,
+                            "fileSizeText": fmt_size(m.file_size as i64),
+                            "mimeType": m.mime_type,
+                            "localPath": m.local_path,
+                            "remotePath": m.remote_path,
+                            "transport": m.transport,
+                            "status": m.status,
+                            "timestampMs": m.timestamp_ms,
+                            "previewDataUrl": preview,
+                        })
+                    })
+                    .collect();
+                sessions_map.insert(peer_id.clone(), Value::Array(items));
+                unread_map.insert(peer_id.clone(), json!(chat.unread_count(peer_id)));
+            }
+            (
+                Value::Object(sessions_map),
+                Value::Object(unread_map),
+                chat.total_unread(),
+            )
+        } else {
+            (json!({}), json!({}), 0)
+        };
+    let peer_states_json = serde_json::to_value(state.peer_states.read().unwrap().clone())
+        .unwrap_or_else(|_| json!({}));
+    let direct_ready = state.direct_server.read().unwrap().is_some();
+
     json!({
         "appVersion": current_app_version(),
-        "windowMode": match kind { WindowKind::Wizard => "wizard", WindowKind::Settings => "settings" },
+        "windowMode": match kind {
+            WindowKind::Wizard => "wizard",
+            WindowKind::Settings => "settings",
+            WindowKind::Transfer => "transfer",
+        },
+        "transferSessions": transfer_sessions_json,
+        "transferUnread": transfer_unread_json,
+        "transferTotalUnread": transfer_total_unread,
+        "peerStates": peer_states_json,
+        "directReady": direct_ready,
         "darkMode": tok.is_dark,
         "builtinImeReady": builtin_ready,
         "tsfRegistered": tsf_registered,
@@ -472,7 +541,8 @@ pub fn push_toast(msg: impl Into<String>) {
 
 pub fn push_snapshot(state: &AppState) {
     let (settings_open, wizard_open) = webview_window::open_window_kinds();
-    if !settings_open && !wizard_open {
+    let transfer_open = webview_window::is_transfer_open();
+    if !settings_open && !wizard_open && !transfer_open {
         return;
     }
     if settings_open {
@@ -517,6 +587,28 @@ pub fn push_snapshot(state: &AppState) {
             .unwrap_or(true);
         if changed {
             webview_window::push_event_to(WindowKind::Wizard, &ev_str);
+        }
+    }
+    if transfer_open {
+        let ev_str = json!({
+            "type": "snapshot",
+            "payload": build_snapshot_json(state, WindowKind::Transfer)
+        })
+        .to_string();
+        let slot = LAST_TRANSFER_SNAPSHOT.get_or_init(|| Mutex::new(String::new()));
+        let changed = slot
+            .lock()
+            .map(|mut prev| {
+                if *prev == ev_str {
+                    false
+                } else {
+                    *prev = ev_str.clone();
+                    true
+                }
+            })
+            .unwrap_or(true);
+        if changed {
+            webview_window::push_event_to(WindowKind::Transfer, &ev_str);
         }
     }
 }
@@ -1915,6 +2007,486 @@ pub fn handle_command(
             });
             Ok(json!({}))
         }
+        "refresh_nodes" => {
+            let st = state.clone();
+            thread::spawn(move || {
+                let cfg = st.config.read().unwrap().clone();
+                let ep = st.webdav_endpoint();
+                if !ep.is_configured() {
+                    push_toast("请先在「同步」页配置统一后端地址");
+                    return;
+                }
+                let (d_eps, d_tok) = st
+                    .direct_server
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|d| (d.endpoints.clone(), d.token.clone()))
+                    .unwrap_or_default();
+                let _ = TransferEngine::announce_self_node_with_direct(
+                    &ep,
+                    &cfg.device_id,
+                    &cfg.display_name,
+                    d_eps,
+                    d_tok,
+                );
+                if let Ok(nodes) = TransferEngine::discover_nodes(&ep, &cfg.device_id) {
+                    *st.nodes.write().unwrap() = nodes;
+                }
+                let dl_dir = PathBuf::from(&cfg.downloads_dir);
+                if let Ok(relayed) = TransferEngine::poll_session_messages_webdav(
+                    &ep,
+                    &cfg.device_id,
+                    &dl_dir,
+                    |msg_id| {
+                        st.transfer_chat
+                            .lock()
+                            .map(|c| c.is_webdav_consumed(msg_id))
+                            .unwrap_or(false)
+                    },
+                ) {
+                    for msg in relayed {
+                        let msg_id = msg.id.clone();
+                        if let Ok(mut chat) = st.transfer_chat.lock() {
+                            chat.mark_webdav_consumed(&msg_id);
+                            chat.append_message(msg, false);
+                        }
+                    }
+                }
+                push_toast("已刷新设备列表");
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "transfer_send_dropped_file" => {
+            let peer_id = str_field(&payload, "peerNodeId").unwrap_or_default();
+            let raw_name = str_field(&payload, "fileName").unwrap_or_else(|| "file.bin".to_string());
+            let data_url = str_field(&payload, "dataUrl").unwrap_or_default();
+            if peer_id.is_empty() || !data_url.contains("base64,") {
+                return Err("无效的拖拽文件".to_string());
+            }
+            if let Err(msg) = ensure_peer_connected(&state, &peer_id) {
+                push_toast(&msg);
+                return Err(msg);
+            }
+            let st = state.clone();
+            thread::spawn(move || {
+                use base64::Engine as _;
+                let b64 = data_url.split("base64,").nth(1).unwrap_or("");
+                if b64.len() > 44 * 1024 * 1024 {
+                    push_toast("拖拽文件超过 32 MB，请点击「选文件」流式发送");
+                    return;
+                }
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                    push_toast("解析拖拽文件失败");
+                    return;
+                };
+                if bytes.len() > 32 * 1024 * 1024 {
+                    push_toast("拖拽文件超过 32 MB，请点击「选文件」流式发送");
+                    return;
+                }
+                let safe_name = crate::sync_clipboard::sanitize_attachment_name(&raw_name);
+                let dl = PathBuf::from(&st.config.read().unwrap().downloads_dir);
+                let _ = fs::create_dir_all(&dl);
+                let path = dl.join(format!("drop_{}_{}", now_ms(), safe_name));
+                if fs::write(&path, bytes).is_ok() {
+                    send_paths_to_peer(&st, &peer_id, vec![path.to_string_lossy().to_string()]);
+                }
+            });
+            Ok(json!({}))
+        }
+        "open_transfer_window" => {
+            let peer = str_field(&payload, "peerNodeId").filter(|s| !s.trim().is_empty());
+            webview_window::request_open_transfer(state.clone(), peer);
+            Ok(json!({}))
+        }
+        "transfer_mark_read" => {
+            if let Some(peer) = str_field(&payload, "peerNodeId") {
+                if let Ok(mut chat) = state.transfer_chat.lock() {
+                    chat.mark_read(&peer);
+                }
+                push_snapshot(&state);
+            }
+            Ok(json!({}))
+        }
+        "transfer_connect_peer" => {
+            let peer_id = str_field(&payload, "peerNodeId").unwrap_or_default();
+            if peer_id.is_empty() {
+                return Err("请选择目标设备".to_string());
+            }
+            let st = state.clone();
+            thread::spawn(move || {
+                let cfg = st.config.read().unwrap().clone();
+                let dav_ep = st.webdav_endpoint();
+                if dav_ep.is_configured() {
+                    if let Ok(nodes) = TransferEngine::discover_nodes(&dav_ep, &cfg.device_id) {
+                        *st.nodes.write().unwrap() = nodes;
+                    }
+                }
+                let peer_opt = st
+                    .nodes
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .find(|n| n.node_id == peer_id)
+                    .cloned();
+                let Some(peer) = peer_opt else {
+                    push_toast("未找到目标设备，请先刷新设备列表");
+                    return;
+                };
+                let (d_eps, d_tok) = st
+                    .direct_server
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|d| (d.endpoints.clone(), d.token.clone()))
+                    .unwrap_or_default();
+                let hello = crate::direct_transfer::DirectConnectPayload {
+                    from_node_id: cfg.device_id.clone(),
+                    from_display_name: cfg.display_name.clone(),
+                    from_platform: if cfg!(windows) { "windows" } else { "linux" }.to_string(),
+                    from_endpoints: d_eps,
+                    from_token: d_tok,
+                };
+                let now = now_ms();
+                match crate::direct_transfer::probe_and_connect_peer(&peer, &hello) {
+                    Ok(ep) => {
+                        st.peer_states.write().unwrap().insert(
+                            peer_id.clone(),
+                            crate::transfer_chat::PeerConnectionState {
+                                connected: true,
+                                transport: "direct".to_string(),
+                                active_endpoint: ep,
+                                last_connected_ms: now,
+                            },
+                        );
+                        let sys = crate::transfer_chat::TransferChatMessage {
+                            id: format!("sys_out_{peer_id}_{now}"),
+                            peer_node_id: peer_id.clone(),
+                            sender_node_id: cfg.device_id,
+                            sender_name: cfg.display_name,
+                            direction: "system".to_string(),
+                            kind: "system".to_string(),
+                            text: format!("已与 {} 建立直连", peer.display_name),
+                            file_name: String::new(),
+                            file_size: 0,
+                            mime_type: String::new(),
+                            local_path: String::new(),
+                            remote_path: String::new(),
+                            transport: "direct".to_string(),
+                            status: "sent".to_string(),
+                            timestamp_ms: now,
+                        };
+                        if let Ok(mut chat) = st.transfer_chat.lock() {
+                            chat.append_message(sys, false);
+                        }
+                        push_toast(format!("已直连：{}", peer.display_name));
+                    }
+                    Err(_) => {
+                        let peer_online = peer.last_seen_ms > 0
+                            && now.saturating_sub(peer.last_seen_ms) <= PEER_ONLINE_WINDOW_MS;
+                        if peer_online && dav_ep.is_configured() {
+                            let hello_msg = crate::transfer_chat::TransferChatMessage {
+                                id: format!("hello_{now}"),
+                                peer_node_id: peer_id.clone(),
+                                sender_node_id: cfg.device_id.clone(),
+                                sender_name: cfg.display_name.clone(),
+                                direction: "system".to_string(),
+                                kind: "connect_hello".to_string(),
+                                text: format!("{} 已通过中转建立连接", cfg.display_name),
+                                file_name: String::new(),
+                                file_size: 0,
+                                mime_type: String::new(),
+                                local_path: String::new(),
+                                remote_path: String::new(),
+                                transport: "webdav".to_string(),
+                                status: "sent".to_string(),
+                                timestamp_ms: now,
+                            };
+                            if TransferEngine::send_session_message_webdav(
+                                &dav_ep,
+                                &cfg.device_id,
+                                &peer_id,
+                                &hello_msg,
+                                None,
+                            )
+                            .is_ok()
+                            {
+                                st.peer_states.write().unwrap().insert(
+                                    peer_id.clone(),
+                                    crate::transfer_chat::PeerConnectionState {
+                                        connected: true,
+                                        transport: "webdav".to_string(),
+                                        active_endpoint: String::new(),
+                                        last_connected_ms: now,
+                                    },
+                                );
+                                let sys = crate::transfer_chat::TransferChatMessage {
+                                    id: format!("sys_relay_{peer_id}_{now}"),
+                                    peer_node_id: peer_id.clone(),
+                                    sender_node_id: cfg.device_id,
+                                    sender_name: cfg.display_name,
+                                    direction: "system".to_string(),
+                                    kind: "system".to_string(),
+                                    text: format!("直连不可达，已通过 WebDAV 中转与 {} 建立连接", peer.display_name),
+                                    file_name: String::new(),
+                                    file_size: 0,
+                                    mime_type: String::new(),
+                                    local_path: String::new(),
+                                    remote_path: String::new(),
+                                    transport: "webdav".to_string(),
+                                    status: "sent".to_string(),
+                                    timestamp_ms: now,
+                                };
+                                if let Ok(mut chat) = st.transfer_chat.lock() {
+                                    chat.append_message(sys, false);
+                                }
+                                push_toast(format!("无法直连，已通过中转连接：{}", peer.display_name));
+                            } else {
+                                st.peer_states.write().unwrap().insert(
+                                    peer_id.clone(),
+                                    crate::transfer_chat::PeerConnectionState {
+                                        connected: false,
+                                        transport: "none".to_string(),
+                                        active_endpoint: String::new(),
+                                        last_connected_ms: 0,
+                                    },
+                                );
+                                push_toast(format!("连接 {} 失败：中转服务不可用", peer.display_name));
+                            }
+                        } else {
+                            st.peer_states.write().unwrap().insert(
+                                peer_id.clone(),
+                                crate::transfer_chat::PeerConnectionState {
+                                    connected: false,
+                                    transport: "none".to_string(),
+                                    active_endpoint: String::new(),
+                                    last_connected_ms: 0,
+                                },
+                            );
+                            push_toast(format!(
+                                "{} 当前未在线，无法建立连接，请先在对方设备上启动 EchoIME",
+                                peer.display_name
+                            ));
+                        }
+                    }
+                }
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "transfer_send_text" => {
+            let peer_id = str_field(&payload, "peerNodeId").unwrap_or_default();
+            let text = str_field(&payload, "text").unwrap_or_default();
+            if peer_id.is_empty() || text.trim().is_empty() {
+                return Err("目标设备或消息内容不能为空".to_string());
+            }
+            if let Err(msg) = ensure_peer_connected(&state, &peer_id) {
+                push_toast(&msg);
+                return Err(msg);
+            }
+            let st = state.clone();
+            thread::spawn(move || {
+                let cfg = st.config.read().unwrap().clone();
+                let now = now_ms();
+                let msg_id = format!("txt_{now}");
+                let msg = crate::transfer_chat::TransferChatMessage {
+                    id: msg_id.clone(),
+                    peer_node_id: peer_id.clone(),
+                    sender_node_id: cfg.device_id.clone(),
+                    sender_name: cfg.display_name.clone(),
+                    direction: "out".to_string(),
+                    kind: "text".to_string(),
+                    text: text.trim().to_string(),
+                    file_name: String::new(),
+                    file_size: 0,
+                    mime_type: String::new(),
+                    local_path: String::new(),
+                    remote_path: String::new(),
+                    transport: "direct".to_string(),
+                    status: "sending".to_string(),
+                    timestamp_ms: now,
+                };
+                if let Ok(mut chat) = st.transfer_chat.lock() {
+                    chat.append_message(msg.clone(), false);
+                }
+                push_snapshot(&st);
+
+                let peer = st.nodes.read().unwrap().iter().find(|n| n.node_id == peer_id).cloned();
+                let active_ep = st.peer_states.read().unwrap().get(&peer_id).map(|s| s.active_endpoint.clone()).unwrap_or_default();
+                let mut direct_ok = false;
+                if let Some(ref p) = peer {
+                    if !p.direct_token.is_empty() {
+                        let mut eps = Vec::new();
+                        if !active_ep.is_empty() {
+                            eps.push(active_ep);
+                        }
+                        for ep in &p.direct_endpoints {
+                            if !ep.is_empty() && !eps.contains(ep) {
+                                eps.push(ep.clone());
+                            }
+                        }
+                        for ep in eps {
+                            if crate::direct_transfer::send_text_direct(&ep, &p.direct_token, &msg).is_ok() {
+                                direct_ok = true;
+                                st.peer_states.write().unwrap().insert(
+                                    peer_id.clone(),
+                                    crate::transfer_chat::PeerConnectionState {
+                                        connected: true,
+                                        transport: "direct".to_string(),
+                                        active_endpoint: ep,
+                                        last_connected_ms: now,
+                                    },
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if direct_ok {
+                    if let Ok(mut chat) = st.transfer_chat.lock() {
+                        chat.update_message_status(&peer_id, &msg_id, "sent", Some("direct"));
+                    }
+                } else {
+                    let ep = st.webdav_endpoint();
+                    match TransferEngine::send_session_message_webdav(&ep, &cfg.device_id, &peer_id, &msg, None) {
+                        Ok(_) => {
+                            if let Ok(mut chat) = st.transfer_chat.lock() {
+                                chat.update_message_status(&peer_id, &msg_id, "sent", Some("webdav"));
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut chat) = st.transfer_chat.lock() {
+                                chat.update_message_status(&peer_id, &msg_id, "failed", None);
+                            }
+                            push_toast(format!("发送失败：{e}"));
+                        }
+                    }
+                }
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "transfer_pick_files" => {
+            let peer_id = str_field(&payload, "peerNodeId").unwrap_or_default();
+            if peer_id.is_empty() {
+                return Err("请先选择目标设备".to_string());
+            }
+            if let Err(msg) = ensure_peer_connected(&state, &peer_id) {
+                push_toast(&msg);
+                return Err(msg);
+            }
+            let st = state.clone();
+            thread::spawn(move || {
+                let files = platform::pick_files_dialog();
+                if files.is_empty() {
+                    return;
+                }
+                send_paths_to_peer(&st, &peer_id, files);
+            });
+            Ok(json!({}))
+        }
+        "transfer_send_files" => {
+            let peer_id = str_field(&payload, "peerNodeId").unwrap_or_default();
+            let mut paths: Vec<String> = payload
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            if paths.is_empty() {
+                paths = state.queued_send_files.lock().unwrap().drain(..).collect();
+            }
+            if peer_id.is_empty() || paths.is_empty() {
+                return Err("请选择目标设备与文件".to_string());
+            }
+            if let Err(msg) = ensure_peer_connected(&state, &peer_id) {
+                push_toast(&msg);
+                return Err(msg);
+            }
+            let st = state.clone();
+            thread::spawn(move || {
+                send_paths_to_peer(&st, &peer_id, paths);
+            });
+            Ok(json!({}))
+        }
+        "transfer_send_clipboard_image" => {
+            let peer_id = str_field(&payload, "peerNodeId").unwrap_or_default();
+            let data_url = str_field(&payload, "dataUrl").unwrap_or_default();
+            if peer_id.is_empty() || !data_url.contains("base64,") {
+                return Err("无效的剪贴板图片".to_string());
+            }
+            if let Err(msg) = ensure_peer_connected(&state, &peer_id) {
+                push_toast(&msg);
+                return Err(msg);
+            }
+            let st = state.clone();
+            thread::spawn(move || {
+                use base64::Engine as _;
+                let b64 = data_url.split("base64,").nth(1).unwrap_or("");
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                    push_toast("解析剪贴板图片失败");
+                    return;
+                };
+                let dl = PathBuf::from(&st.config.read().unwrap().downloads_dir);
+                let _ = fs::create_dir_all(&dl);
+                let path = dl.join(format!("paste_{}.png", now_ms()));
+                if fs::write(&path, bytes).is_ok() {
+                    send_paths_to_peer(&st, &peer_id, vec![path.to_string_lossy().to_string()]);
+                }
+            });
+            Ok(json!({}))
+        }
+        "transfer_open_file" => {
+            if let Some(p) = str_field(&payload, "path") {
+                let path = PathBuf::from(&p);
+                if path.is_file() {
+                    platform::open_folder(&path);
+                } else {
+                    push_toast("本地文件不存在");
+                }
+            }
+            Ok(json!({}))
+        }
+        "transfer_reveal_file" => {
+            if let Some(p) = str_field(&payload, "path") {
+                let path = PathBuf::from(&p);
+                if let Some(parent) = path.parent() {
+                    platform::open_folder(parent);
+                }
+            }
+            Ok(json!({}))
+        }
+        "transfer_copy_text" => {
+            if let Some(t) = str_field(&payload, "text") {
+                let _ = platform::write_clipboard_text(&t);
+                push_toast("已复制到剪贴板");
+            }
+            Ok(json!({}))
+        }
+        "transfer_delete_message" => {
+            let peer_id = str_field(&payload, "peerNodeId").unwrap_or_default();
+            let msg_id = str_field(&payload, "msgId").unwrap_or_default();
+            if let Ok(mut chat) = state.transfer_chat.lock() {
+                chat.delete_message(&peer_id, &msg_id);
+            }
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "transfer_clear_session" => {
+            let peer_id = str_field(&payload, "peerNodeId").unwrap_or_default();
+            if let Ok(mut chat) = state.transfer_chat.lock() {
+                chat.clear_session(&peer_id);
+            }
+            push_snapshot(&state);
+            push_toast("已清空当前设备会话记录");
+            Ok(json!({}))
+        }
+        "transfer_clear_queued" => {
+            state.queued_send_files.lock().unwrap().clear();
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
         "pick_and_send_files" => {
             let target = str_field(&payload, "targetNode").filter(|s| s != "__shared__");
             let st = state.clone();
@@ -2183,5 +2755,157 @@ pub fn handle_command(
             Ok(json!({}))
         }
         _ => Err(format!("未知指令：{cmd}")),
+    }
+}
+
+const PEER_ONLINE_WINDOW_MS: u64 = 10 * 60 * 1000;
+const PEER_CONNECTION_TTL_MS: u64 = 30 * 60 * 1000;
+
+fn ensure_peer_connected(
+    state: &Arc<AppState>,
+    peer_id: &str,
+) -> Result<crate::transfer_chat::PeerConnectionState, String> {
+    let now = now_ms();
+    let st_opt = state.peer_states.read().unwrap().get(peer_id).cloned();
+    match st_opt {
+        Some(st) if st.connected && now.saturating_sub(st.last_connected_ms) <= PEER_CONNECTION_TTL_MS => {
+            Ok(st)
+        }
+        _ => Err("请先与目标设备建立连接后再发送".to_string()),
+    }
+}
+
+fn send_paths_to_peer(state: &Arc<AppState>, peer_id: &str, files: Vec<String>) {
+    if let Err(msg) = ensure_peer_connected(state, peer_id) {
+        push_toast(&msg);
+        return;
+    }
+    let cfg = state.config.read().unwrap().clone();
+    let peer = state
+        .nodes
+        .read()
+        .unwrap()
+        .iter()
+        .find(|n| n.node_id == peer_id)
+        .cloned();
+    let active_ep = state
+        .peer_states
+        .read()
+        .unwrap()
+        .get(peer_id)
+        .map(|s| s.active_endpoint.clone())
+        .unwrap_or_default();
+    let mut sent_ok = 0usize;
+    for raw_path in files {
+        let p = std::path::Path::new(&raw_path);
+        if !p.is_file() {
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file.bin")
+            .to_string();
+        let fsize = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        if fsize > crate::config::MAX_TRANSFER_FILE_BYTES {
+            push_toast(format!("单个文件不能超过 256 MB：{fname}"));
+            continue;
+        }
+        let (mime, is_img) = crate::transfer_chat::guess_mime_and_is_image(&fname);
+        let now = now_ms();
+        let msg_id = format!("f_{now}_{sent_ok}");
+        let msg = crate::transfer_chat::TransferChatMessage {
+            id: msg_id.clone(),
+            peer_node_id: peer_id.to_string(),
+            sender_node_id: cfg.device_id.clone(),
+            sender_name: cfg.display_name.clone(),
+            direction: "out".to_string(),
+            kind: if is_img { "image" } else { "file" }.to_string(),
+            text: String::new(),
+            file_name: fname.clone(),
+            file_size: fsize,
+            mime_type: mime.clone(),
+            local_path: raw_path.clone(),
+            remote_path: String::new(),
+            transport: "direct".to_string(),
+            status: "sending".to_string(),
+            timestamp_ms: now,
+        };
+        if let Ok(mut chat) = state.transfer_chat.lock() {
+            chat.append_message(msg.clone(), false);
+        }
+        push_snapshot(state);
+
+        let mut direct_ok = false;
+        if let Some(ref peer_node) = peer {
+            if !peer_node.direct_token.is_empty() {
+                let mut eps = Vec::new();
+                if !active_ep.is_empty() {
+                    eps.push(active_ep.clone());
+                }
+                for ep in &peer_node.direct_endpoints {
+                    if !ep.is_empty() && !eps.contains(ep) {
+                        eps.push(ep.clone());
+                    }
+                }
+                let meta = crate::direct_transfer::DirectFileMeta {
+                    id: msg_id.clone(),
+                    from_node_id: cfg.device_id.clone(),
+                    from_display_name: cfg.display_name.clone(),
+                    kind: msg.kind.clone(),
+                    file_name: fname.clone(),
+                    mime_type: mime.clone(),
+                    timestamp_ms: now,
+                };
+                for ep in eps {
+                    if crate::direct_transfer::send_file_direct(&ep, &peer_node.direct_token, p, &meta).is_ok() {
+                        direct_ok = true;
+                        state.peer_states.write().unwrap().insert(
+                            peer_id.to_string(),
+                            crate::transfer_chat::PeerConnectionState {
+                                connected: true,
+                                transport: "direct".to_string(),
+                                active_endpoint: ep,
+                                last_connected_ms: now,
+                            },
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        if direct_ok {
+            if let Ok(mut chat) = state.transfer_chat.lock() {
+                chat.update_message_status(peer_id, &msg_id, "sent", Some("direct"));
+            }
+            sent_ok += 1;
+        } else {
+            let ep = state.webdav_endpoint();
+            match TransferEngine::send_session_message_webdav(
+                &ep,
+                &cfg.device_id,
+                peer_id,
+                &msg,
+                Some(p),
+            ) {
+                Ok(_) => {
+                    if let Ok(mut chat) = state.transfer_chat.lock() {
+                        chat.update_message_status(peer_id, &msg_id, "sent", Some("webdav"));
+                    }
+                    sent_ok += 1;
+                }
+                Err(e) => {
+                    if let Ok(mut chat) = state.transfer_chat.lock() {
+                        chat.update_message_status(peer_id, &msg_id, "failed", None);
+                    }
+                    push_toast(format!("发送 {fname} 失败：{e}"));
+                }
+            }
+        }
+        push_snapshot(state);
+    }
+    if sent_ok > 0 {
+        push_toast(format!("已发送 {sent_ok} 个文件"));
     }
 }

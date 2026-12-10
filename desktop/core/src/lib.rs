@@ -3,6 +3,8 @@
  * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
  */
 pub mod ipc_protocol;
+pub mod pinyin_corrector;
+pub mod reranker;
 pub mod rime_bootstrap;
 pub mod rime_engine;
 pub mod rime_ffi;

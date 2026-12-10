@@ -44,3 +44,8 @@ EchoIME（回响输入法）以 GNU General Public License v3.0（见根目录 `
   - 上游仓库：https://github.com/apache/commons-compress
   - 上游许可：Apache-2.0
   - 使用方式：用于客户端安全解压端侧语音模型的 `.tar.bz2` 归档包。
+
+- **chinese-ime-lm（水杉输入法神经候选重排库与权重）**
+  - 上游仓库：https://github.com/metasequoiaime/chinese-ime-lm
+  - 上游许可：Apache-2.0（`chinese-ime-lm` Rust 推理库及 `pinyin-ime-reranker-4M` 模型权重，与 GPL-3.0 兼容；模型权重内嵌语料署名信息）
+  - 使用方式：在桌面端核心引擎中按严格词典命中保护门控对多条整句候选做上下文重排。

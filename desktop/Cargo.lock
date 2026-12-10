@@ -123,6 +123,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "chinese-ime-lm"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42bb8611d7950abc08e2de52426444c2267762fda85ac9a6f29e4a399e0b9a36"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -226,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "echoime-companion"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -249,6 +260,7 @@ dependencies = [
 name = "echoime-core"
 version = "0.4.1"
 dependencies = [
+ "chinese-ime-lm",
  "serde",
  "serde_json",
  "zip",

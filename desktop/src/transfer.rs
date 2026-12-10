@@ -14,6 +14,8 @@ pub const WEBDAV_TRANSFER_DIR: &str = "echoime-transfer";
 pub const NODES_SUBDIR: &str = "echoime-transfer/_nodes";
 pub const INBOX_ROOT_SUBDIR: &str = "echoime-transfer/inbox";
 pub const SHARED_SUBDIR: &str = "echoime-transfer/shared";
+pub const SESSIONS_ROOT_SUBDIR: &str = "echoime-transfer/sessions";
+pub const SESSION_RELAY_TTL_MS: u64 = 60 * 60 * 1000;
 const MAX_NODE_JSON_BYTES: u64 = 64 * 1024;
 const MAX_DISCOVERED_NODE_FILES: usize = 64;
 
@@ -30,6 +32,12 @@ pub struct SyncNetworkNode {
     pub last_seen_ms: u64,
     #[serde(default)]
     pub discovered_from_rime: bool,
+    #[serde(default)]
+    pub direct_endpoints: Vec<String>,
+    #[serde(default)]
+    pub direct_token: String,
+    #[serde(default)]
+    pub protocol_version: u32,
 }
 
 fn default_platform() -> String {
@@ -57,12 +65,28 @@ impl TransferEngine {
         self_id: &str,
         display_name: &str,
     ) -> Result<SyncNetworkNode, SyncError> {
+        Self::announce_self_node_with_direct(config, self_id, display_name, Vec::new(), String::new())
+    }
+
+    pub fn announce_self_node_with_direct(
+        config: &EndpointConfig,
+        self_id: &str,
+        display_name: &str,
+        direct_endpoints: Vec<String>,
+        direct_token: String,
+    ) -> Result<SyncNetworkNode, SyncError> {
         if !is_valid_device_id(self_id) {
             return Err(SyncError::NonRetryable("本机设备 ID 无效".to_string()));
         }
         let client = WebDavClient::new(config.clone())?;
         let inbox_self = format!("{INBOX_ROOT_SUBDIR}/{self_id}");
-        for dir in [WEBDAV_TRANSFER_DIR, NODES_SUBDIR, INBOX_ROOT_SUBDIR, &inbox_self] {
+        for dir in [
+            WEBDAV_TRANSFER_DIR,
+            NODES_SUBDIR,
+            INBOX_ROOT_SUBDIR,
+            &inbox_self,
+            SESSIONS_ROOT_SUBDIR,
+        ] {
             let _ = client.mkcol(dir);
         }
         let node = SyncNetworkNode {
@@ -72,6 +96,9 @@ impl TransferEngine {
             app: "EchoIME Companion".to_string(),
             last_seen_ms: now_ms(),
             discovered_from_rime: false,
+            direct_endpoints,
+            direct_token,
+            protocol_version: 2,
         };
         let bytes = serde_json::to_vec(&node)
             .map_err(|e| SyncError::NonRetryable(format!("序列化节点信息失败：{e}")))?;
@@ -113,6 +140,9 @@ impl TransferEngine {
                                     app: sanitize_ui_field(&parsed.app, 32, "EchoIME"),
                                     last_seen_ms: parsed.last_seen_ms.min(now_ms() + 5 * 60 * 1000),
                                     discovered_from_rime: false,
+                                    direct_endpoints: parsed.direct_endpoints,
+                                    direct_token: parsed.direct_token,
+                                    protocol_version: parsed.protocol_version,
                                 });
                             }
                         }
@@ -209,10 +239,162 @@ impl TransferEngine {
         client.delete(remote_path)?;
         Ok(())
     }
+
+    pub fn send_session_message_webdav(
+        config: &EndpointConfig,
+        self_id: &str,
+        peer_id: &str,
+        msg: &crate::transfer_chat::TransferChatMessage,
+        local_file: Option<&Path>,
+    ) -> Result<String, SyncError> {
+        let pair = session_pair_key(self_id, peer_id);
+        let client = WebDavClient::new(config.clone())?;
+        let sess_dir = format!("{SESSIONS_ROOT_SUBDIR}/{pair}");
+        let files_dir = format!("{sess_dir}/files");
+        let _ = client.mkcol(WEBDAV_TRANSFER_DIR);
+        let _ = client.mkcol(SESSIONS_ROOT_SUBDIR);
+        let _ = client.mkcol(&sess_dir);
+
+        let mut out_msg = msg.clone();
+        out_msg.transport = "webdav".to_string();
+        if let Some(lp) = local_file {
+            if let Ok(meta) = std::fs::metadata(lp) {
+                if meta.len() > MAX_MANUAL_DOWNLOAD_BYTES {
+                    return Err(SyncError::NonRetryable("单个文件不能超过 256 MB".to_string()));
+                }
+            }
+            let _ = client.mkcol(&files_dir);
+            let safe_name = sanitize_attachment_name(&msg.file_name);
+            let rpath = format!("{files_dir}/{}_{safe_name}", msg.id);
+            client.put_file(&rpath, lp)?;
+            out_msg.remote_path = rpath;
+        }
+        let json_bytes = serde_json::to_vec(&out_msg)
+            .map_err(|e| SyncError::NonRetryable(format!("序列化中转消息失败：{e}")))?;
+        let msg_path = format!("{sess_dir}/msg_{}_{}.json", msg.timestamp_ms, msg.id);
+        client.put_bytes(&msg_path, &json_bytes, "application/json; charset=utf-8")?;
+        Ok(out_msg.remote_path)
+    }
+
+    pub fn poll_session_messages_webdav(
+        config: &EndpointConfig,
+        self_id: &str,
+        downloads_dir: &Path,
+        mut is_consumed: impl FnMut(&str) -> bool,
+    ) -> Result<Vec<crate::transfer_chat::TransferChatMessage>, SyncError> {
+        let client = WebDavClient::new(config.clone())?;
+        let Ok(root) = client.propfind(SESSIONS_ROOT_SUBDIR, "1") else {
+            return Ok(Vec::new());
+        };
+        if root.http_code == 404 {
+            return Ok(Vec::new());
+        }
+        let now = now_ms();
+        let mut received = Vec::new();
+        for dir in root.entries.into_iter().filter(|e| e.is_directory) {
+            let parts: Vec<&str> = dir.name.split("__").collect();
+            if parts.len() != 2 || (parts[0] != self_id && parts[1] != self_id) {
+                continue;
+            }
+            let sess_dir = format!("{SESSIONS_ROOT_SUBDIR}/{}", dir.name);
+            let Ok(listing) = client.propfind(&sess_dir, "1") else {
+                continue;
+            };
+            for entry in listing.entries.into_iter().filter(|e| {
+                !e.is_directory && e.name.starts_with("msg_") && e.name.ends_with(".json")
+            }) {
+                let remote_json = format!("{sess_dir}/{}", entry.name);
+                let Ok(bytes) = client.get_bytes(&remote_json, MAX_NODE_JSON_BYTES) else {
+                    continue;
+                };
+                let Ok(mut msg) =
+                    serde_json::from_slice::<crate::transfer_chat::TransferChatMessage>(&bytes)
+                else {
+                    if let Some(ts) = extract_relay_timestamp_ms(&entry.name) {
+                        if now.saturating_sub(ts) > SESSION_RELAY_TTL_MS {
+                            let _ = client.delete(&remote_json);
+                        }
+                    }
+                    continue;
+                };
+                let ts = extract_relay_timestamp_ms(&entry.name).unwrap_or(msg.timestamp_ms);
+                if ts > 0 && now.saturating_sub(ts) > SESSION_RELAY_TTL_MS {
+                    if !msg.remote_path.is_empty()
+                        && validate_transfer_remote_path(&msg.remote_path).is_ok()
+                    {
+                        let _ = client.delete(&msg.remote_path);
+                    }
+                    let _ = client.delete(&remote_json);
+                    continue;
+                }
+                if msg.sender_node_id == self_id || is_consumed(&msg.id) {
+                    continue;
+                }
+                msg.peer_node_id = msg.sender_node_id.clone();
+                msg.direction = "in".to_string();
+                msg.transport = "webdav".to_string();
+                msg.status = "received".to_string();
+                if !msg.remote_path.is_empty()
+                    && validate_transfer_remote_path(&msg.remote_path).is_ok()
+                    && msg.file_size <= MAX_MANUAL_DOWNLOAD_BYTES
+                {
+                    let safe_name = sanitize_attachment_name(&msg.file_name);
+                    let dest = unique_dest_path(downloads_dir, &safe_name);
+                    if client
+                        .download_to_file(&msg.remote_path, &dest, MAX_MANUAL_DOWNLOAD_BYTES)
+                        .is_ok()
+                    {
+                        msg.local_path = dest.to_string_lossy().to_string();
+                        let _ = client.delete(&msg.remote_path);
+                    }
+                }
+                let _ = client.delete(&remote_json);
+                received.push(msg);
+            }
+            // 清理超过 1 小时的孤儿中转附件
+            let files_dir = format!("{sess_dir}/files");
+            if let Ok(files_listing) = client.propfind(&files_dir, "1") {
+                for f in files_listing.entries.into_iter().filter(|e| !e.is_directory) {
+                    if let Some(ts) = extract_relay_timestamp_ms(&f.name) {
+                        if now.saturating_sub(ts) > SESSION_RELAY_TTL_MS {
+                            let rpath = format!("{files_dir}/{}", f.name);
+                            if validate_transfer_remote_path(&rpath).is_ok() {
+                                let _ = client.delete(&rpath);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(received)
+    }
+}
+
+/// 从中转文件名（`msg_<ts>_...` 或 `f_<ts>_...`）提取毫秒时间戳，用于超时自动清理。
+pub fn extract_relay_timestamp_ms(file_name: &str) -> Option<u64> {
+    let rest = file_name
+        .strip_prefix("msg_")
+        .or_else(|| file_name.strip_prefix("f_"))?;
+    let ts_part = rest.split('_').next()?;
+    if ts_part.len() < 10 {
+        return None;
+    }
+    ts_part.parse::<u64>().ok()
+}
+
+pub fn session_pair_key(a: &str, b: &str) -> String {
+    if a <= b {
+        format!("{a}__{b}")
+    } else {
+        format!("{b}__{a}")
+    }
 }
 
 pub fn validate_transfer_remote_path(path: &str) -> Result<(), SyncError> {
-    if !path.starts_with("echoime-transfer/inbox/") && !path.starts_with("echoime-transfer/shared/") {
+    if !path.starts_with("echoime-transfer/inbox/")
+        && !path.starts_with("echoime-transfer/shared/")
+        && !path.starts_with("echoime-transfer/sessions/")
+    {
         return Err(SyncError::NonRetryable("不允许操作 echoime-transfer 之外的路径".to_string()));
     }
     if path.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
@@ -264,6 +446,9 @@ pub fn merge_discovered_nodes(
             app: "Rime Sync".to_string(),
             last_seen_ms: 0,
             discovered_from_rime: true,
+            direct_endpoints: Vec::new(),
+            direct_token: String::new(),
+            protocol_version: 1,
         });
     }
     let mut list: Vec<SyncNetworkNode> = by_id.into_values().collect();
@@ -304,6 +489,9 @@ mod tests {
             app: "EchoIME".into(),
             last_seen_ms: 1000,
             discovered_from_rime: false,
+            direct_endpoints: Vec::new(),
+            direct_token: String::new(),
+            protocol_version: 2,
         }];
         let rime = vec![
             WebDavEntry {

@@ -133,6 +133,20 @@ pub const OFFLINE_MODELS: &[OfflineModelSpec] = &[
         grammar_file_name: Some("wanxiang-lts-zh-hant.gram"),
         grammar_language: Some("wanxiang-lts-zh-hant"),
     },
+    OfflineModelSpec {
+        id: "reranker_chinese_ime_lm_4m",
+        category: ModelCategory::RimeGrammar,
+        display_name: "神经整句重排模型（chinese-ime-lm 4M）",
+        short_badge: "仅 4.5 MB · 4ms · Apache-2.0",
+        description: "纯本地字级神经重排器，结合前文在多条长句候选中选出更自然的首选，严格不覆盖词典精确命中。",
+        download_url: "https://github.com/metasequoiaime/chinese-ime-lm/releases/download/model-v1/sentence-model.safetensors",
+        approx_size_mb: 5,
+        archive_format: ArchiveFormat::RawFile,
+        asr_arch: None,
+        prune_non_int8: false,
+        grammar_file_name: Some("sentence-model.safetensors"),
+        grammar_language: None,
+    },
 ];
 
 pub fn find_model_by_id(id: &str) -> Option<&'static OfflineModelSpec> {

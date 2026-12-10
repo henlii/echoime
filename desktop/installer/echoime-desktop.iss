@@ -3,7 +3,7 @@
 
 #define MyAppName "EchoIME 输入法"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.5"
+  #define MyAppVersion "0.4.6"
 #endif
 #ifndef TsfSrcSha
   #define TsfSrcSha ""
@@ -66,12 +66,15 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\echoime-tsf-x64.dll"""; Flags: runhidden waituntilterminated; Tasks: registerime
 Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""{app}\echoime-tsf-x86.dll"""; Flags: runhidden waituntilterminated; Tasks: registerime
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""EchoIME Direct Transfer"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""EchoIME Direct Transfer"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--open-ui"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--after-update"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "KillEchoIme"
 Filename: "schtasks.exe"; Parameters: "/Delete /TN ""EchoIME_AutoUpdate"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DelAutoUpdateTask"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""EchoIME Direct Transfer"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFirewallRule"
 Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\echoime-tsf-x64.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregTsf64"
 Filename: "{syswow64}\regsvr32.exe"; Parameters: "/u /s ""{app}\echoime-tsf-x86.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregTsf32"
 

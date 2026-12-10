@@ -16,6 +16,7 @@ use std::sync::Arc;
 pub enum WindowKind {
     Settings,
     Wizard,
+    Transfer,
 }
 
 #[cfg(windows)]
@@ -53,6 +54,7 @@ mod win_impl {
     const WM_CLOSE_WIZARD: u32 = WM_APP + 103;
     const WM_PUSH_EVENT: u32 = WM_APP + 104;
     const WM_QUIT_APP: u32 = WM_APP + 105;
+    const WM_OPEN_TRANSFER: u32 = WM_APP + 106;
     const TIMER_SNAPSHOT_SYNC: usize = 901;
 
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -262,10 +264,15 @@ mod win_impl {
     static CTRL_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
     static PENDING_OPEN: OnceLock<Mutex<Option<(Option<String>, Option<String>, bool)>>> =
         OnceLock::new();
+    static PENDING_TRANSFER_PEER: OnceLock<Mutex<Option<String>>> = OnceLock::new();
     static PENDING_EVENTS: OnceLock<Mutex<Vec<(Option<WindowKind>, String)>>> = OnceLock::new();
 
     fn pending_open() -> &'static Mutex<Option<(Option<String>, Option<String>, bool)>> {
         PENDING_OPEN.get_or_init(|| Mutex::new(None))
+    }
+
+    fn pending_transfer_peer() -> &'static Mutex<Option<String>> {
+        PENDING_TRANSFER_PEER.get_or_init(|| Mutex::new(None))
     }
 
     fn pending_events() -> &'static Mutex<Vec<(Option<WindowKind>, String)>> {
@@ -286,6 +293,7 @@ mod win_impl {
         env_creating: bool,
         settings: Option<WebWindowSlot>,
         wizard: Option<WebWindowSlot>,
+        transfer: Option<WebWindowSlot>,
     }
 
     thread_local! {
@@ -378,6 +386,11 @@ mod win_impl {
                     out.push((WindowKind::Wizard, w.hwnd));
                 }
             }
+            if let Some(ref t) = h.transfer {
+                if t.controller.is_null() {
+                    out.push((WindowKind::Transfer, t.hwnd));
+                }
+            }
             out
         });
         for (k, hwnd) in to_attach {
@@ -428,12 +441,14 @@ mod win_impl {
                 let slot = match kind {
                     WindowKind::Settings => h.settings.as_mut(),
                     WindowKind::Wizard => h.wizard.as_mut(),
+                    WindowKind::Transfer => h.transfer.as_mut(),
                 }?;
                 slot.controller = ctrl_ptr;
                 slot.webview = wv_ptr;
                 match kind {
                     WindowKind::Settings => SETTINGS_OPEN.store(true, Ordering::Release),
                     WindowKind::Wizard => WIZARD_OPEN.store(true, Ordering::Release),
+                    WindowKind::Transfer => TRANSFER_OPEN.store(true, Ordering::Release),
                 }
                 Some(slot.hwnd)
             });
@@ -462,6 +477,12 @@ mod win_impl {
         std::sync::atomic::AtomicBool::new(false);
     static WIZARD_OPEN: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    static TRANSFER_OPEN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub fn is_transfer_open() -> bool {
+        TRANSFER_OPEN.load(Ordering::Acquire)
+    }
 
     pub fn open_window_kinds() -> (bool, bool) {
         (
@@ -559,6 +580,7 @@ mod win_impl {
                     let slot = match kind {
                         WindowKind::Settings => h.settings.as_mut(),
                         WindowKind::Wizard => h.wizard.as_mut(),
+                        WindowKind::Transfer => h.transfer.as_mut(),
                     }?;
                     slot.pending_nav.take()
                 })
@@ -648,6 +670,7 @@ mod win_impl {
             let slot = match kind {
                 WindowKind::Settings => h.settings.as_mut(),
                 WindowKind::Wizard => h.wizard.as_mut(),
+                WindowKind::Transfer => h.transfer.as_mut(),
             }?;
             if pending_nav.is_some() {
                 slot.pending_nav = pending_nav.clone();
@@ -670,14 +693,17 @@ mod win_impl {
         let cls = match kind {
             WindowKind::Settings => to_wide("EchoImeSettingsWebWindow"),
             WindowKind::Wizard => to_wide("EchoImeWizardWebWindow"),
+            WindowKind::Transfer => to_wide("EchoImeTransferWebWindow"),
         };
         let title = match kind {
             WindowKind::Settings => to_wide("EchoIME 设置中心"),
             WindowKind::Wizard => to_wide("EchoIME 配置向导"),
+            WindowKind::Transfer => to_wide("EchoIME 文件传输助手"),
         };
         let (w, h_px) = match kind {
             WindowKind::Settings => (1020, 700),
             WindowKind::Wizard => (680, 560),
+            WindowKind::Transfer => (840, 580),
         };
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);
@@ -734,6 +760,7 @@ mod win_impl {
             match kind {
                 WindowKind::Settings => host.settings = Some(slot),
                 WindowKind::Wizard => host.wizard = Some(slot),
+                WindowKind::Transfer => host.transfer = Some(slot),
             }
             host.ctrl_hwnd
         });
@@ -750,6 +777,7 @@ mod win_impl {
         match kind {
             WindowKind::Settings => SETTINGS_OPEN.store(false, Ordering::Release),
             WindowKind::Wizard => WIZARD_OPEN.store(false, Ordering::Release),
+            WindowKind::Transfer => TRANSFER_OPEN.store(false, Ordering::Release),
         }
         settings_bridge::reset_snapshot_cache(kind);
         let taken = HOST.with(|c| {
@@ -760,9 +788,10 @@ mod win_impl {
             let slot = match kind {
                 WindowKind::Settings => h.settings.take(),
                 WindowKind::Wizard => h.wizard.take(),
+                WindowKind::Transfer => h.transfer.take(),
             };
-            let both_closed = h.settings.is_none() && h.wizard.is_none();
-            if both_closed && !h.ctrl_hwnd.is_null() {
+            let all_closed = h.settings.is_none() && h.wizard.is_none() && h.transfer.is_none();
+            if all_closed && !h.ctrl_hwnd.is_null() {
                 KillTimer(h.ctrl_hwnd, TIMER_SNAPSHOT_SYNC);
             }
             slot
@@ -802,6 +831,11 @@ mod win_impl {
                             return w.controller;
                         }
                     }
+                    if let Some(ref t) = h.transfer {
+                        if t.hwnd == hwnd {
+                            return t.controller;
+                        }
+                    }
                     null_mut()
                 });
                 if !ctrl.is_null() {
@@ -824,6 +858,8 @@ mod win_impl {
                         Some(WindowKind::Settings)
                     } else if h.wizard.as_ref().map(|w| w.hwnd) == Some(hwnd) {
                         Some(WindowKind::Wizard)
+                    } else if h.transfer.as_ref().map(|t| t.hwnd) == Some(hwnd) {
+                        Some(WindowKind::Transfer)
                     } else {
                         None
                     }
@@ -864,6 +900,12 @@ mod win_impl {
                 close_slot(WindowKind::Wizard);
                 0
             }
+            WM_OPEN_TRANSFER => {
+                let peer = pending_transfer_peer().lock().ok().and_then(|mut g| g.take());
+                let nav = peer.map(|p| json!({ "peerNodeId": p }));
+                open_or_focus_slot(WindowKind::Transfer, nav);
+                0
+            }
             WM_PUSH_EVENT => {
                 let batch: Vec<(Option<WindowKind>, String)> = pending_events()
                     .lock()
@@ -886,6 +928,13 @@ mod win_impl {
                             if let Some(ref w) = h.wizard {
                                 if !w.webview.is_null() {
                                     list.push(w.webview);
+                                }
+                            }
+                        }
+                        if target.is_none() || target == Some(WindowKind::Transfer) {
+                            if let Some(ref t) = h.transfer {
+                                if !t.webview.is_null() {
+                                    list.push(t.webview);
                                 }
                             }
                         }
@@ -912,6 +961,7 @@ mod win_impl {
                 0
             }
             WM_QUIT_APP => {
+                close_slot(WindowKind::Transfer);
                 close_slot(WindowKind::Wizard);
                 close_slot(WindowKind::Settings);
                 let env_ptr = HOST.with(|c| {
@@ -950,6 +1000,7 @@ mod win_impl {
             reg("EchoImeWebViewCtrl", ctrl_wnd_proc);
             reg("EchoImeSettingsWebWindow", web_wnd_proc);
             reg("EchoImeWizardWebWindow", web_wnd_proc);
+            reg("EchoImeTransferWebWindow", web_wnd_proc);
 
             let cls = to_wide("EchoImeWebViewCtrl");
             let ctrl_hwnd = CreateWindowExW(
@@ -975,6 +1026,7 @@ mod win_impl {
                     env_creating: false,
                     settings: None,
                     wizard: None,
+                    transfer: None,
                 });
             });
 
@@ -1030,6 +1082,18 @@ mod win_impl {
         }
     }
 
+    pub fn request_open_transfer(_state: Arc<AppState>, peer_node_id: Option<String>) {
+        if let Ok(mut g) = pending_transfer_peer().lock() {
+            *g = peer_node_id;
+        }
+        let raw = CTRL_HWND_RAW.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                PostMessageW(raw as HWND, WM_OPEN_TRANSFER, 0, 0);
+            }
+        }
+    }
+
     pub fn request_close_wizard() {
         let raw = CTRL_HWND_RAW.load(Ordering::SeqCst);
         if raw != 0 {
@@ -1075,14 +1139,23 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    open_window_kinds, push_event_all, push_event_to, request_close_wizard, request_open_ai_panel,
-    request_open_settings, request_open_wizard, request_quit_main_loop, run_main_ui_loop,
+    is_transfer_open, open_window_kinds, push_event_all, push_event_to, request_close_wizard,
+    request_open_ai_panel, request_open_settings, request_open_transfer, request_open_wizard,
+    request_quit_main_loop, run_main_ui_loop,
 };
 
 #[cfg(not(windows))]
 pub fn open_window_kinds() -> (bool, bool) {
     (false, false)
 }
+
+#[cfg(not(windows))]
+pub fn is_transfer_open() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn request_open_transfer(_state: Arc<AppState>, _peer_node_id: Option<String>) {}
 
 #[cfg(not(windows))]
 pub fn run_main_ui_loop(state: Arc<AppState>, on_ready: impl FnOnce()) {

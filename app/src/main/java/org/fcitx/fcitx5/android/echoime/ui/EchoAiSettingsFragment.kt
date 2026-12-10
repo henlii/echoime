@@ -321,8 +321,8 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                 MySwitchPreference(ctx).apply {
                     isIconSpaceReserved = false
                     isSingleLineTitle = false
-                    title = "智能拼写纠错"
-                    summary = "自动纠正拼音相邻误触键与字母错序（写入 Rime 配置并重新部署）"
+                    title = "邻键容错纠错（实验性）"
+                    summary = "默认关闭。雾凇已自带常见字母错序纠错；开启此项可能让高频邻键词排在精确候选前（写入 Rime 配置并重新部署）"
                     isChecked = voicePrefs.spellingCorrectionEnabled.getValue()
                     setOnPreferenceChangeListener { _, newValue ->
                         val enabled = newValue as? Boolean ?: return@setOnPreferenceChangeListener false

@@ -205,7 +205,7 @@ pub fn try_start_builtin_ime(
         }
     }
 
-    let engine = match EchoRimeEngine::start(&dll_path, &shared_dir, &user_dir, &log_dir) {
+    let mut engine = match EchoRimeEngine::start(&dll_path, &shared_dir, &user_dir, &log_dir) {
         Ok(e) => {
             state.log(format!(
                 "内置 librime 引擎已静默启动（版本 {}，目录 {}）",
@@ -219,6 +219,22 @@ pub fn try_start_builtin_ime(
             return None;
         }
     };
+
+    let reranker_path = user_dir.join("sentence-model.safetensors");
+    if reranker_path.is_file() {
+        match echoime_core::reranker::RerankerModel::load_from_file(&reranker_path) {
+            Ok(model) => {
+                state.log(format!(
+                    "已加载 chinese-ime-lm 神经重排模型（{}）",
+                    reranker_path.display()
+                ));
+                engine.set_reranker_model(Some(model));
+            }
+            Err(e) => {
+                state.log(format!("加载神经重排模型失败（将保持 Rime 原序）：{e}"));
+            }
+        }
+    }
 
     let mut ipc_router = IpcRouter::new(engine);
     {

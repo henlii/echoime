@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
 
-export type WindowMode = "settings" | "wizard";
+export type WindowMode = "settings" | "wizard" | "transfer";
 export type TabId = "appearance" | "input" | "models" | "voice" | "ai" | "sync" | "about";
 
 export interface CustomPhraseItem {
@@ -68,6 +68,9 @@ export interface ModelCard {
 export interface NodeOption {
   nodeId: string;
   label: string;
+  online?: boolean;
+  lastSeenMs?: number;
+  platform?: string;
 }
 
 export interface IncomingItem {
@@ -171,6 +174,33 @@ export interface DesktopConfig {
   fuzzyUanUang: boolean;
 }
 
+export interface TransferChatMessage {
+  id: string;
+  peerNodeId: string;
+  senderNodeId: string;
+  senderName: string;
+  direction: "out" | "in" | "system";
+  kind: "text" | "image" | "file" | "system";
+  text: string;
+  fileName: string;
+  fileSize: number;
+  fileSizeText: string;
+  mimeType: string;
+  localPath: string;
+  remotePath: string;
+  transport: "direct" | "webdav";
+  status: "sending" | "sent" | "received" | "failed";
+  timestampMs: number;
+  previewDataUrl: string;
+}
+
+export interface PeerConnectionState {
+  connected: boolean;
+  transport: string;
+  activeEndpoint: string;
+  lastConnectedMs: number;
+}
+
 export interface AppSnapshot {
   appVersion: string;
   windowMode: WindowMode;
@@ -216,6 +246,11 @@ export interface AppSnapshot {
   activeAsrProviderId: string;
   activeLlmSummary: string;
   activeAsrSummary: string;
+  transferSessions?: Record<string, TransferChatMessage[]>;
+  transferUnread?: Record<string, number>;
+  transferTotalUnread?: number;
+  peerStates?: Record<string, PeerConnectionState>;
+  directReady?: boolean;
   config: DesktopConfig;
 }
 

@@ -139,7 +139,7 @@ pub struct WeaselAppearanceConfig {
 }
 
 fn default_enable_correction() -> bool {
-    true
+    false
 }
 
 fn default_input_schema() -> String {
@@ -763,6 +763,32 @@ pub fn trigger_weasel_deploy(deployer_path: &str) -> Result<(), String> {
     } else {
         Err(format!("小狼毫重新部署返回非零状态：{status}"))
     }
+}
+
+/// 一次性回迁：将 v0.4.5 默认写入的 `translator/enable_correction: true` 调回 `false`，
+/// 避免 librime 邻键容错干扰雾凇拼音精确候选排序；之后用户仍可在设置页手动开启。
+pub fn disable_legacy_enable_correction_once(rime_dir: &Path) -> bool {
+    let mut changed = false;
+    let mut targets = vec![rime_dir.join("rime_ice.custom.yaml")];
+    let cur = load_weasel_config(rime_dir);
+    if cur.input_schema != "rime_ice" && !cur.input_schema.is_empty() {
+        targets.push(rime_dir.join(format!("{}.custom.yaml", cur.input_schema)));
+    }
+    for path in targets {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(mut map) = load_patch_map_strict(&path) {
+            let key = Value::String("translator/enable_correction".into());
+            if map.get(&key).and_then(|v| v.as_bool()) == Some(true) {
+                map.insert(key, Value::Bool(false));
+                if write_patch_yaml_atomic(&path, map).is_ok() {
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

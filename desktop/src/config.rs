@@ -7,7 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_AUTO_SYNC_MAX_BYTES: u64 = 10 * 1024 * 1024;
-pub const MAX_MANUAL_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_TRANSFER_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_MANUAL_DOWNLOAD_BYTES: u64 = MAX_TRANSFER_FILE_BYTES;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +170,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub offline_privacy_mode: bool,
     #[serde(default)]
+    pub correction_default_migrated_v2: bool,
+    #[serde(default)]
     pub custom_phrases: Vec<crate::custom_phrases::CustomPhrase>,
 
     // 自动更新设置（每 10 分钟固定检查，开关仅控制是否自动更新）
@@ -308,6 +311,7 @@ impl Default for AppConfig {
             ime_auto_space_cn_en: false,
             ime_remember_app_mode: true,
             offline_privacy_mode: false,
+            correction_default_migrated_v2: false,
             custom_phrases: Vec::new(),
             auto_update: true,
             update_manifest_url: String::new(),

@@ -67,27 +67,7 @@ patch:
         report.created_default_custom = true;
     }
 
-    let ice_custom = user_dir.join("rime_ice.custom.yaml");
-    if !ice_custom.is_file() {
-        let yaml = "patch:\n  \"translator/enable_correction\": true\n";
-        fs::write(&ice_custom, yaml.as_bytes())
-            .map_err(|e| format!("写入 rime_ice.custom.yaml 失败：{e}"))?;
-    } else if let Ok(existing) = fs::read_to_string(&ice_custom) {
-        if !existing.contains("translator/enable_correction") {
-            let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
-            if let Some(idx) = lines.iter().position(|l| {
-                let t = l.trim();
-                t == "patch:" || t.starts_with("patch: #") || t.starts_with("patch:#")
-            }) {
-                lines.insert(idx + 1, "  \"translator/enable_correction\": true".to_string());
-            } else {
-                lines.push("patch:".to_string());
-                lines.push("  \"translator/enable_correction\": true".to_string());
-            }
-            let updated = format!("{}\n", lines.join("\n").trim_end());
-            let _ = fs::write(&ice_custom, updated.as_bytes());
-        }
-    }
+    ensure_echoime_meta_lua(user_dir)?;
 
     let installation_yaml = user_dir.join("installation.yaml");
     if !installation_yaml.is_file() {
@@ -110,6 +90,92 @@ patch:
     }
 
     Ok(report)
+}
+
+const ECHOIME_META_LUA: &str = r#"-- EchoIME 候选元数据滤镜（仅在 EchoIME 会话显式开启 `_echoime_meta` 选项时生效）
+local M = {}
+function M.func(input, env)
+  if not env.engine.context:get_option("_echoime_meta") then
+    for cand in input:iter() do
+      yield(cand)
+    end
+    return
+  end
+  local seg = env.engine.context.composition:back()
+  local s_start = seg and seg.start or 0
+  local s_end = seg and seg._end or 0
+  for cand in input:iter() do
+    local g = cand:get_genuine()
+    local t = (g and g.type) or cand.type or ""
+    local ans = (cand.start == s_start and cand._end == s_end) and "1" or "0"
+    local dict = (ans == "1" and (t == "phrase" or t == "user_phrase" or t == "table" or t == "user_table")) and "1" or "0"
+    cand.comment = (cand.comment or "") .. "\x1f" .. ans .. dict
+    yield(cand)
+  end
+end
+return M
+"#;
+
+/// 确保 `lua/echoime_meta.lua` 与 `rime_ice.custom.yaml` 中的多整句候选配置就绪。
+/// 绝不写入 `translator/enable_correction: true`。
+pub fn ensure_echoime_meta_lua(user_dir: &Path) -> Result<(), String> {
+    let lua_dir = user_dir.join("lua");
+    fs::create_dir_all(&lua_dir)
+        .map_err(|e| format!("创建 Rime lua 目录失败：{e}"))?;
+    let lua_path = lua_dir.join("echoime_meta.lua");
+    let need_write = fs::read_to_string(&lua_path)
+        .map(|cur| cur != ECHOIME_META_LUA)
+        .unwrap_or(true);
+    if need_write {
+        fs::write(&lua_path, ECHOIME_META_LUA.as_bytes())
+            .map_err(|e| format!("写入 echoime_meta.lua 失败：{e}"))?;
+    }
+
+    let ice_custom = user_dir.join("rime_ice.custom.yaml");
+    if !ice_custom.is_file() {
+        let yaml = "patch:\n  \"translator/max_sentences\": 5\n  \"engine/filters/+\":\n    - lua_filter@*echoime_meta\n";
+        fs::write(&ice_custom, yaml.as_bytes())
+            .map_err(|e| format!("写入 rime_ice.custom.yaml 失败：{e}"))?;
+    } else if let Ok(existing) = fs::read_to_string(&ice_custom) {
+        let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+        let mut changed = false;
+        let find_patch = |ls: &[String]| {
+            ls.iter().position(|l| {
+                let t = l.trim();
+                t == "patch:" || t.starts_with("patch: #") || t.starts_with("patch:#")
+            })
+        };
+        if !existing.contains("translator/max_sentences") {
+            if let Some(idx) = find_patch(&lines) {
+                lines.insert(idx + 1, "  \"translator/max_sentences\": 5".to_string());
+            } else {
+                lines.push("patch:".to_string());
+                lines.push("  \"translator/max_sentences\": 5".to_string());
+            }
+            changed = true;
+        }
+        if !existing.contains("lua_filter@*echoime_meta") {
+            if let Some(f_idx) = lines.iter().position(|l| {
+                let t = l.trim().trim_start_matches(['"', '\'']);
+                t.starts_with("engine/filters/+:") || t.starts_with("engine/filters/+\":") || t.starts_with("engine/filters/+':")
+            }) {
+                lines.insert(f_idx + 1, "    - lua_filter@*echoime_meta".to_string());
+            } else if let Some(idx) = find_patch(&lines) {
+                lines.insert(idx + 1, "    - lua_filter@*echoime_meta".to_string());
+                lines.insert(idx + 1, "  \"engine/filters/+\":".to_string());
+            } else {
+                lines.push("patch:".to_string());
+                lines.push("  \"engine/filters/+\":".to_string());
+                lines.push("    - lua_filter@*echoime_meta".to_string());
+            }
+            changed = true;
+        }
+        if changed {
+            let updated = format!("{}\n", lines.join("\n").trim_end());
+            let _ = fs::write(&ice_custom, updated.as_bytes());
+        }
+    }
+    Ok(())
 }
 
 pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<usize, String> {
@@ -181,20 +247,24 @@ mod tests {
             .unwrap()
             .contains("pc-echo-01"));
 
-        assert!(fs::read_to_string(user_dir.join("rime_ice.custom.yaml"))
-            .unwrap()
-            .contains("translator/enable_correction"));
+        // 首次引导不应强制开启 librime 邻键纠错（避免干扰精确候选排序），但应就绪 max_sentences 与 meta 滤镜
+        let init_custom = fs::read_to_string(user_dir.join("rime_ice.custom.yaml")).unwrap();
+        assert!(!init_custom.contains("translator/enable_correction"));
+        assert!(init_custom.contains("translator/max_sentences"));
+        assert!(init_custom.contains("lua_filter@*echoime_meta"));
+        assert!(user_dir.join("lua/echoime_meta.lua").is_file());
 
-        // 老用户已有 rime_ice.custom.yaml 且无 enable_correction 时自动补齐
+        // 老用户已有 rime_ice.custom.yaml 时保留原样且不被强行注入 enable_correction: true
         fs::write(
             user_dir.join("rime_ice.custom.yaml"),
             "patch:\n  grammar/language: wanxiang-lts-zh-hans\n",
         )
         .unwrap();
         bootstrap_rime_user_dir(&user_dir, &sync_dir, "pc-echo-01", Some(&good_zip)).unwrap();
-        let migrated = fs::read_to_string(user_dir.join("rime_ice.custom.yaml")).unwrap();
-        assert!(migrated.contains("grammar/language: wanxiang-lts-zh-hans"));
-        assert!(migrated.contains("translator/enable_correction"));
+        let kept = fs::read_to_string(user_dir.join("rime_ice.custom.yaml")).unwrap();
+        assert!(kept.contains("grammar/language: wanxiang-lts-zh-hans"));
+        assert!(!kept.contains("translator/enable_correction"));
+        assert!(kept.contains("translator/max_sentences"));
 
         // 二次引导幂等不重复解压
         let report2 =

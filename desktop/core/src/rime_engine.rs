@@ -5,9 +5,11 @@
 use crate::ipc_protocol::{
     CaretRect, ImeCandidate, ImeContext, ImeStatus, IpcRequest, IpcResponse,
 };
+use crate::pinyin_corrector::{can_segment_valid_pinyin, repair_broken_pinyin};
+use crate::reranker::{strip_echoime_meta, RerankerModel, SessionReranker};
 use crate::rime_ffi::{
-    cstr_to_string, LoadedRimeLib, RimeCommit, RimeContext, RimeSessionId, RimeStatus, RimeTraits,
-    RIME_FALSE, RIME_TRUE,
+    cstr_to_string, LoadedRimeLib, RimeCandidateListIterator, RimeCommit, RimeContext,
+    RimeSessionId, RimeStatus, RimeTraits, RIME_FALSE, RIME_TRUE,
 };
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -628,6 +630,11 @@ pub struct EchoRimeEngine {
     next_id: u64,
     sessions: HashMap<u64, RimeSessionId>,
     initialized: bool,
+    reranker_model: Option<RerankerModel>,
+    session_rerankers: HashMap<u64, SessionReranker>,
+    promoted_rime_idx: HashMap<u64, usize>,
+    typo_overlay: HashMap<u64, Vec<ImeCandidate>>,
+    scratch_rime_sid: Option<RimeSessionId>,
 }
 
 impl EchoRimeEngine {
@@ -646,9 +653,196 @@ impl EchoRimeEngine {
             next_id: 1,
             sessions: HashMap::new(),
             initialized: false,
+            reranker_model: None,
+            session_rerankers: HashMap::new(),
+            promoted_rime_idx: HashMap::new(),
+            typo_overlay: HashMap::new(),
+            scratch_rime_sid: None,
         };
         engine.init_rime(true, false)?;
         Ok(engine)
+    }
+
+    pub fn set_reranker_model(&mut self, model: Option<RerankerModel>) {
+        self.reranker_model = model;
+        self.session_rerankers.clear();
+        self.promoted_rime_idx.clear();
+    }
+
+    fn enable_meta_option(&self, rime_sid: RimeSessionId) {
+        if let (Some(set_opt), Ok(name)) =
+            (self.lib.api().set_option, CString::new("_echoime_meta"))
+        {
+            unsafe {
+                set_opt(rime_sid, name.as_ptr(), RIME_TRUE);
+            }
+        }
+    }
+
+    fn ensure_scratch_session(&mut self) -> Option<RimeSessionId> {
+        if let Some(sid) = self.scratch_rime_sid {
+            return Some(sid);
+        }
+        let create = self.lib.api().create_session?;
+        let sid = unsafe { create() };
+        if sid != 0 {
+            self.scratch_rime_sid = Some(sid);
+            Some(sid)
+        } else {
+            None
+        }
+    }
+
+    fn get_raw_input(&self, sid: RimeSessionId) -> String {
+        let Some(get_input) = self.lib.api().get_input else {
+            return String::new();
+        };
+        unsafe { cstr_to_string(get_input(sid)) }
+    }
+
+    fn record_commit_context(&mut self, session_id: u64, commit: &Option<String>) {
+        if let Some(ref text) = commit {
+            if let Some(rr) = self.session_rerankers.get_mut(&session_id) {
+                rr.push_commit(text);
+            }
+        }
+    }
+
+    /// 对当前第 0 页组合候选执行两道严格门控增强：
+    /// 1. 若为 `rime_ice` 且输入无法切分为合法拼音音节，走 `pinyin_corrector` 临时查询修复候选；
+    /// 2. 否则若已加载 `chinese-ime-lm` 重排模型，按 `echoime_meta.lua` 提供的精确元数据执行门控重排。
+    fn enhance_context(
+        &mut self,
+        session_id: u64,
+        sid: RimeSessionId,
+        status: &ImeStatus,
+        ctx: &mut ImeContext,
+    ) {
+        self.promoted_rime_idx.remove(&session_id);
+        self.typo_overlay.remove(&session_id);
+
+        if !status.is_composing
+            || status.is_ascii_mode
+            || ctx.page_no != 0
+            || ctx.candidates.is_empty()
+        {
+            return;
+        }
+
+        // Gate 1: 严格零误伤邻键/错序纠错（仅 rime_ice 全拼且输入破损时触发）
+        if status.schema_id == "rime_ice" {
+            let raw = self.get_raw_input(sid);
+            let exact_english_hit = ctx.candidates[0].text.eq_ignore_ascii_case(&raw);
+            if !exact_english_hit && !can_segment_valid_pinyin(&raw) {
+                let repairs = repair_broken_pinyin(&raw);
+                if !repairs.is_empty() {
+                    if let Some(scratch_sid) = self.ensure_scratch_session() {
+                        let mut overlay: Vec<ImeCandidate> = Vec::new();
+                        for rep in repairs {
+                            if let (Some(set_in), Ok(c_rep)) =
+                                (self.lib.api().set_input, CString::new(rep.as_str()))
+                            {
+                                unsafe {
+                                    set_in(scratch_sid, c_rep.as_ptr());
+                                }
+                                let s_ctx = self.read_context(scratch_sid);
+                                if let Some(clear) = self.lib.api().clear_composition {
+                                    unsafe {
+                                        clear(scratch_sid);
+                                    }
+                                }
+                                if let Some(top) = s_ctx.candidates.first() {
+                                    let is_cjk = top.text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+                                    let dup_existing = ctx.candidates[0].text == top.text
+                                        || overlay.iter().any(|o| o.text == top.text);
+                                    if is_cjk && !dup_existing {
+                                        let hint = if s_ctx.preedit.is_empty() {
+                                            rep.clone()
+                                        } else {
+                                            s_ctx.preedit
+                                        };
+                                        overlay.push(ImeCandidate {
+                                            text: top.text.clone(),
+                                            comment: format!("纠错: {hint}"),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if !overlay.is_empty() {
+                            let max_len = ctx.page_size.max(5).max(ctx.candidates.len());
+                            let mut merged = overlay.clone();
+                            merged.extend(ctx.candidates.iter().cloned());
+                            merged.truncate(max_len);
+                            ctx.candidates = merged;
+                            self.typo_overlay.insert(session_id, overlay);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Gate 2: chinese-ime-lm 门控神经重排（需已加载模型且 echoime_meta.lua 提供精确元数据）
+        let Some(ref model) = self.reranker_model else {
+            return;
+        };
+        let (Some(iter_begin), Some(iter_next), Some(iter_end)) = (
+            self.lib.api().candidate_list_begin,
+            self.lib.api().candidate_list_next,
+            self.lib.api().candidate_list_end,
+        ) else {
+            return;
+        };
+
+        let mut iter = RimeCandidateListIterator {
+            ptr: std::ptr::null_mut(),
+            index: 0,
+            candidate: crate::rime_ffi::RimeCandidate {
+                text: std::ptr::null_mut(),
+                comment: std::ptr::null_mut(),
+                reserved: std::ptr::null_mut(),
+            },
+        };
+        let mut meta_cands: Vec<(String, String, bool, bool)> = Vec::new();
+        if unsafe { iter_begin(sid, &mut iter) == RIME_TRUE } {
+            while meta_cands.len() < 16 && unsafe { iter_next(&mut iter) == RIME_TRUE } {
+                let text = unsafe { cstr_to_string(iter.candidate.text) };
+                let raw_comment = unsafe { cstr_to_string(iter.candidate.comment) };
+                let (clean_comment, meta) = strip_echoime_meta(&raw_comment);
+                let Some((ans, dict)) = meta else {
+                    unsafe { iter_end(&mut iter) };
+                    return;
+                };
+                meta_cands.push((text, clean_comment, ans, dict));
+            }
+            unsafe { iter_end(&mut iter) };
+        }
+        if meta_cands.len() < 2 {
+            return;
+        }
+        let rr = self
+            .session_rerankers
+            .entry(session_id)
+            .or_insert_with(|| model.new_session());
+        let facts: Vec<(String, bool, bool)> = meta_cands
+            .iter()
+            .map(|(t, _, ans, dict)| (t.clone(), *ans, *dict))
+            .collect();
+        if let Some(promoted) = rr.best_promotion(&facts) {
+            let (p_text, p_comment, _, _) = &meta_cands[promoted];
+            let promoted_cand = ImeCandidate {
+                text: p_text.clone(),
+                comment: p_comment.clone(),
+            };
+            let max_len = ctx.page_size.max(5).max(ctx.candidates.len());
+            if promoted < ctx.candidates.len() {
+                ctx.candidates.remove(promoted);
+            }
+            ctx.candidates.insert(0, promoted_cand);
+            ctx.candidates.truncate(max_len);
+            self.promoted_rime_idx.insert(session_id, promoted);
+        }
     }
 
     fn init_rime(&mut self, call_setup: bool, full_check: bool) -> Result<(), String> {
@@ -726,11 +920,15 @@ impl EchoRimeEngine {
         }
         self.initialized = false;
         self.sessions.clear();
+        self.scratch_rime_sid = None;
+        self.promoted_rime_idx.clear();
+        self.typo_overlay.clear();
         self.init_rime(false, true)?;
         for id in old_keys {
             if let Some(create) = self.lib.api().create_session {
                 let rime_sid = unsafe { create() };
                 if rime_sid != 0 {
+                    self.enable_meta_option(rime_sid);
                     self.sessions.insert(id, rime_sid);
                 }
             }
@@ -759,6 +957,7 @@ impl EchoRimeEngine {
         let create = self.lib.api().create_session?;
         let sid = unsafe { create() };
         if sid != 0 {
+            self.enable_meta_option(sid);
             self.sessions.insert(session_id, sid);
             Some(sid)
         } else {
@@ -813,9 +1012,11 @@ impl EchoRimeEngine {
                 out.candidates.reserve(n);
                 for i in 0..n {
                     let cand = unsafe { &*ctx.menu.candidates.add(i) };
+                    let raw_comment = unsafe { cstr_to_string(cand.comment) };
+                    let (clean_comment, _) = strip_echoime_meta(&raw_comment);
                     out.candidates.push(ImeCandidate {
                         text: unsafe { cstr_to_string(cand.text) },
-                        comment: unsafe { cstr_to_string(cand.comment) },
+                        comment: clean_comment,
                     });
                 }
             }
@@ -901,12 +1102,16 @@ impl ImeBackend for EchoRimeEngine {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.enable_meta_option(rime_sid);
         self.sessions.insert(id, rime_sid);
         let status = self.read_status(rime_sid);
         Ok((id, status))
     }
 
     fn destroy_session(&mut self, session_id: u64) {
+        self.session_rerankers.remove(&session_id);
+        self.promoted_rime_idx.remove(&session_id);
+        self.typo_overlay.remove(&session_id);
         if let Some(rime_sid) = self.sessions.remove(&session_id) {
             if let Some(destroy) = self.lib.api().destroy_session {
                 unsafe {
@@ -924,6 +1129,22 @@ impl ImeBackend for EchoRimeEngine {
         let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
             return KeyProcessOutput::default();
         };
+
+        let has_override = self.typo_overlay.contains_key(&session_id)
+            || self.promoted_rime_idx.contains_key(&session_id);
+        if has_override && mask == 0 {
+            let ui_idx = if keycode == 0x20 {
+                Some(0usize)
+            } else if (0x31..=0x39).contains(&keycode) {
+                Some((keycode - 0x31) as usize)
+            } else {
+                None
+            };
+            if let Some(idx) = ui_idx {
+                return self.select_candidate(session_id, idx);
+            }
+        }
+
         let eaten = self
             .lib
             .api()
@@ -931,8 +1152,10 @@ impl ImeBackend for EchoRimeEngine {
             .map(|f| unsafe { f(sid, keycode, mask) == RIME_TRUE })
             .unwrap_or(false);
         let commit = self.read_commit(sid);
-        let context = self.read_context(sid);
+        self.record_commit_context(session_id, &commit);
+        let mut context = self.read_context(sid);
         let status = self.read_status(sid);
+        self.enhance_context(session_id, sid, &status, &mut context);
         KeyProcessOutput {
             eaten,
             commit,
@@ -945,6 +1168,8 @@ impl ImeBackend for EchoRimeEngine {
         let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
             return KeyProcessOutput::default();
         };
+        self.promoted_rime_idx.remove(&session_id);
+        self.typo_overlay.remove(&session_id);
         let eaten = self
             .lib
             .api()
@@ -952,6 +1177,7 @@ impl ImeBackend for EchoRimeEngine {
             .map(|f| unsafe { f(sid) == RIME_TRUE })
             .unwrap_or(false);
         let commit = self.read_commit(sid);
+        self.record_commit_context(session_id, &commit);
         let context = self.read_context(sid);
         let status = self.read_status(sid);
         KeyProcessOutput {
@@ -966,6 +1192,8 @@ impl ImeBackend for EchoRimeEngine {
         let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
             return KeyProcessOutput::default();
         };
+        self.promoted_rime_idx.remove(&session_id);
+        self.typo_overlay.remove(&session_id);
         if let Some(clear) = self.lib.api().clear_composition {
             unsafe {
                 clear(sid);
@@ -985,15 +1213,71 @@ impl ImeBackend for EchoRimeEngine {
         let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
             return KeyProcessOutput::default();
         };
-        let eaten = self
-            .lib
-            .api()
-            .select_candidate_on_current_page
-            .map(|f| unsafe { f(sid, index) == RIME_TRUE })
-            .unwrap_or(false);
+
+        if let Some(overlay) = self.typo_overlay.remove(&session_id) {
+            if index < overlay.len() {
+                let chosen = overlay[index].text.clone();
+                if let Some(clear) = self.lib.api().clear_composition {
+                    unsafe {
+                        clear(sid);
+                    }
+                }
+                let commit = Some(chosen);
+                self.record_commit_context(session_id, &commit);
+                let context = self.read_context(sid);
+                let status = self.read_status(sid);
+                return KeyProcessOutput {
+                    eaten: true,
+                    commit,
+                    context,
+                    status,
+                };
+            }
+            let rime_idx = index - overlay.len();
+            let eaten = self
+                .lib
+                .api()
+                .select_candidate_on_current_page
+                .map(|f| unsafe { f(sid, rime_idx) == RIME_TRUE })
+                .unwrap_or(false);
+            let commit = self.read_commit(sid);
+            self.record_commit_context(session_id, &commit);
+            let mut context = self.read_context(sid);
+            let status = self.read_status(sid);
+            self.enhance_context(session_id, sid, &status, &mut context);
+            return KeyProcessOutput {
+                eaten,
+                commit,
+                context,
+                status,
+            };
+        }
+
+        let eaten = if let Some(promoted) = self.promoted_rime_idx.remove(&session_id) {
+            let target_abs = if index == 0 {
+                promoted
+            } else if index <= promoted {
+                index - 1
+            } else {
+                index
+            };
+            self.lib
+                .api()
+                .select_candidate
+                .map(|f| unsafe { f(sid, target_abs) == RIME_TRUE })
+                .unwrap_or(false)
+        } else {
+            self.lib
+                .api()
+                .select_candidate_on_current_page
+                .map(|f| unsafe { f(sid, index) == RIME_TRUE })
+                .unwrap_or(false)
+        };
         let commit = self.read_commit(sid);
-        let context = self.read_context(sid);
+        self.record_commit_context(session_id, &commit);
+        let mut context = self.read_context(sid);
         let status = self.read_status(sid);
+        self.enhance_context(session_id, sid, &status, &mut context);
         KeyProcessOutput {
             eaten,
             commit,
@@ -1006,6 +1290,8 @@ impl ImeBackend for EchoRimeEngine {
         let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
             return KeyProcessOutput::default();
         };
+        self.promoted_rime_idx.remove(&session_id);
+        self.typo_overlay.remove(&session_id);
         let eaten = self
             .lib
             .api()
@@ -1046,6 +1332,8 @@ impl ImeBackend for EchoRimeEngine {
         let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
             return KeyProcessOutput::default();
         };
+        self.promoted_rime_idx.remove(&session_id);
+        self.typo_overlay.remove(&session_id);
         let eaten = self
             .lib
             .api()
@@ -1066,6 +1354,8 @@ impl ImeBackend for EchoRimeEngine {
         let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
             return (ImeContext::default(), ImeStatus::default());
         };
+        self.promoted_rime_idx.remove(&session_id);
+        self.typo_overlay.remove(&session_id);
         if let (Some(set_opt), Ok(opt_c)) = (self.lib.api().set_option, CString::new(option)) {
             unsafe {
                 set_opt(sid, opt_c.as_ptr(), if value { RIME_TRUE } else { RIME_FALSE });

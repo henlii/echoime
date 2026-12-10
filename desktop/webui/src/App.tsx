@@ -23,6 +23,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { ModelsView } from "./components/ModelsView";
+import { TransferView } from "./components/TransferView";
 import {
   AppSnapshot,
   DesktopConfig,
@@ -159,6 +160,7 @@ export default function App() {
   const [tab, setTab] = useState<TabId>("appearance");
   const [syncSubTab, setSyncSubTab] = useState<"sync" | "transfer">("sync");
   const [wizardStep, setWizardStep] = useState(0);
+  const [transferPeerId, setTransferPeerId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
   const toastIdRef = useRef(0);
   const [phraseCode, setPhraseCode] = useState("");
@@ -192,7 +194,8 @@ export default function App() {
       } else if (ev.type === "toast") {
         showToast(String(ev.payload ?? ""));
       } else if (ev.type === "navigate") {
-        const p = ev.payload as { tab?: TabId; subTab?: "sync" | "transfer"; refreshAi?: boolean };
+        const p = ev.payload as { tab?: TabId; subTab?: "sync" | "transfer"; refreshAi?: boolean; peerNodeId?: string };
+        if (p?.peerNodeId) setTransferPeerId(p.peerNodeId);
         if (p?.tab) setTab(p.tab);
         if (p?.subTab) setSyncSubTab(p.subTab);
         if (p?.refreshAi) {
@@ -342,6 +345,16 @@ export default function App() {
       <div className="h-full flex items-center justify-center bg-[#F5F6F8] dark:bg-[#14161B] text-[#6B7280] text-sm">
         正在加载 EchoIME…
       </div>
+    );
+  }
+
+  if (mode === "transfer") {
+    return (
+      <TransferView
+        snap={snap}
+        initialPeerId={transferPeerId}
+        toastText={toast?.text ?? null}
+      />
     );
   }
 
@@ -993,11 +1006,11 @@ export default function App() {
                   />
                 </SettingRow>
                 <SettingRow
-                  label="智能拼写纠错"
-                  desc="自动纠正全拼/双拼中的相邻误触键与字母错序（开启后静默生效）"
+                  label="邻键容错纠错（实验性）"
+                  desc="默认关闭。雾凇拼音已自带常见字母错序纠错；此开关为相邻按键容错，开启后高频邻键词可能排在精确候选前"
                 >
                   <ToggleSwitch
-                    checked={cfg.enableCorrection !== false}
+                    checked={cfg.enableCorrection === true}
                     onChange={(v) => saveInputSettings({ enableCorrection: v })}
                   />
                 </SettingRow>
@@ -1585,12 +1598,15 @@ export default function App() {
                 </>
               ) : (
                 <SettingCard
-                  title="跨设备文件互传"
-                  subtitle={snap.selfInfo}
+                  title="文件传输助手（直连 · 微信风格）"
+                  subtitle="选择目标设备建立局域网/尾网直连，实时发文字、贴截图、传文件，离线自动走 WebDAV 中转"
                   action={
                     <div className="flex gap-2">
-                      <PillButton onClick={() => invoke("refresh_inbox")}>
-                        <RefreshCw className="w-3.5 h-3.5" /> 刷新
+                      <PillButton
+                        variant="primary"
+                        onClick={() => invoke("open_transfer_window")}
+                      >
+                        <Send className="w-3.5 h-3.5" /> 打开文件传输助手
                       </PillButton>
                       <PillButton onClick={() => invoke("open_downloads")}>
                         <FolderOpen className="w-3.5 h-3.5" /> 接收目录
@@ -1598,93 +1614,18 @@ export default function App() {
                     </div>
                   }
                 >
-                  <SettingRow label="发送目标设备">
-                    <div className="flex gap-2">
-                      <SelectInput
-                        value={selectedNode}
-                        onChange={setSelectedNode}
-                        options={
-                          snap.nodes.length > 0
-                            ? snap.nodes.map((n) => ({
-                                value: n.nodeId,
-                                label: n.label,
-                              }))
-                            : [{ value: "__shared__", label: "公共中转目录" }]
-                        }
-                      />
-                      <PillButton
-                        variant="primary"
-                        onClick={() =>
-                          invoke("pick_and_send_files", { targetNode: selectedNode })
-                        }
-                      >
-                        <Send className="w-3.5 h-3.5" /> 选择文件发送
-                      </PillButton>
-                    </div>
+                  <SettingRow
+                    label="直连传输状态"
+                    desc={
+                      snap.directReady
+                        ? `直连服务已就绪 · 已发现 ${snap.nodes.filter((n) => n.nodeId !== "__shared__").length} 台设备`
+                        : "正在启动直连服务…"
+                    }
+                  >
+                    <PillButton onClick={() => invoke("refresh_nodes")}>
+                      <RefreshCw className="w-3.5 h-3.5" /> 刷新设备
+                    </PillButton>
                   </SettingRow>
-                  {snap.queuedFiles.length > 0 && (
-                    <SettingRow
-                      label={`待发送队列（${snap.queuedFiles.length} 个）`}
-                      desc={snap.queuedFiles.join("，")}
-                    >
-                      <PillButton
-                        variant="primary"
-                        onClick={() =>
-                          invoke("send_queued_files", { targetNode: selectedNode })
-                        }
-                      >
-                        立即发送
-                      </PillButton>
-                    </SettingRow>
-                  )}
-                  <div className="p-5 space-y-2">
-                    <div className="text-[12.5px] font-medium text-[#6B7280]">
-                      收件箱（{snap.incomingFiles.length}）
-                    </div>
-                    {snap.incomingFiles.length === 0 ? (
-                      <div className="text-[12.5px] text-[#9CA3AF] py-4 text-center">
-                        暂无待接收文件
-                      </div>
-                    ) : (
-                      snap.incomingFiles.map((f) => (
-                        <div
-                          key={f.remotePath}
-                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-[#F8FAFC] dark:bg-[#242832]"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="text-[13px] font-medium truncate">
-                              {f.name}
-                            </div>
-                            <div className="text-[11.5px] text-[#6B7280]">
-                              {f.bucketLabel} · {f.sizeText}
-                            </div>
-                          </div>
-                          <div className="flex gap-2 shrink-0">
-                            <PillButton
-                              variant="primary"
-                              onClick={() =>
-                                invoke("download_incoming", {
-                                  remotePath: f.remotePath,
-                                })
-                              }
-                            >
-                              <Download className="w-3.5 h-3.5" /> 下载
-                            </PillButton>
-                            <PillButton
-                              variant="danger"
-                              onClick={() =>
-                                invoke("delete_incoming", {
-                                  remotePath: f.remotePath,
-                                })
-                              }
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </PillButton>
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
                 </SettingCard>
               )}
             </>

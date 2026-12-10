@@ -11,6 +11,7 @@ mod clipboard_history;
 mod config;
 mod custom_phrases;
 mod d2d_layered;
+mod direct_transfer;
 mod failover;
 mod hash;
 mod ime_server;
@@ -21,6 +22,7 @@ mod settings_bridge;
 mod state;
 mod sync_clipboard;
 mod transfer;
+mod transfer_chat;
 mod updater;
 mod weasel_config;
 mod webdav;
@@ -170,6 +172,18 @@ fn main() {
             for msg in models::heal_misplaced_downloads(&rime_dir, &config::models_dir()) {
                 st.log(format!("启动自愈：{msg}"));
             }
+            // 一次性回迁：关闭 v0.4.5 默认开启的 librime 邻键容错纠错，避免干扰精确候选排序
+            {
+                let need_migrate = !st.config.read().unwrap().correction_default_migrated_v2;
+                if need_migrate {
+                    if weasel_config::disable_legacy_enable_correction_once(&rime_dir) {
+                        st.log("启动迁移：已将默认邻键纠错回迁为关闭，恢复精确候选排序");
+                    }
+                    let mut cfg_w = st.config.write().unwrap();
+                    cfg_w.correction_default_migrated_v2 = true;
+                    let _ = cfg_w.save_atomic(&st.config_path);
+                }
+            }
             if let Some(ime_handle) = ime_server::try_start_builtin_ime(&st, tx) {
                 *st.builtin_ime.write().unwrap() = Some(ime_handle);
             }
@@ -180,6 +194,93 @@ fn main() {
     {
         let st = state.clone();
         thread::spawn(move || sc_poll_loop(st));
+    }
+
+    // 2. 启动本机直连文件传输服务（标准库 TcpListener，支持局域网/尾网直连与实时提醒）
+    {
+        let st = state.clone();
+        let cfg_init = st.config.read().unwrap().clone();
+        let dl_dir = std::path::PathBuf::from(&cfg_init.downloads_dir);
+        let st_cb = st.clone();
+        match direct_transfer::start_direct_server(
+            cfg_init.device_id.clone(),
+            cfg_init.display_name.clone(),
+            dl_dir,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            move |ev| match ev {
+                direct_transfer::DirectIncomingEvent::PeerConnected(payload) => {
+                    let now = crate::sync_clipboard::now_ms();
+                    {
+                        let mut ps = st_cb.peer_states.write().unwrap();
+                        ps.insert(
+                            payload.from_node_id.clone(),
+                            transfer_chat::PeerConnectionState {
+                                connected: true,
+                                transport: "direct".to_string(),
+                                active_endpoint: payload
+                                    .from_endpoints
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                last_connected_ms: now,
+                            },
+                        );
+                    }
+                    let sys_msg = transfer_chat::TransferChatMessage {
+                        id: format!("sys_conn_{}_{}", payload.from_node_id, now),
+                        peer_node_id: payload.from_node_id.clone(),
+                        sender_node_id: payload.from_node_id.clone(),
+                        sender_name: payload.from_display_name.clone(),
+                        direction: "system".to_string(),
+                        kind: "system".to_string(),
+                        text: format!("{} 已建立直连，可开始互传", payload.from_display_name),
+                        file_name: String::new(),
+                        file_size: 0,
+                        mime_type: String::new(),
+                        local_path: String::new(),
+                        remote_path: String::new(),
+                        transport: "direct".to_string(),
+                        status: "received".to_string(),
+                        timestamp_ms: now,
+                    };
+                    if let Ok(mut chat) = st_cb.transfer_chat.lock() {
+                        chat.append_message(sys_msg, false);
+                    }
+                    platform::show_balloon(
+                        "EchoIME 文件传输已连接",
+                        &format!("{} 已与本机建立直连", payload.from_display_name),
+                    );
+                    st_cb.log(format!("直连握手成功：{}", payload.from_display_name));
+                    settings_bridge::push_snapshot(&st_cb);
+                }
+                direct_transfer::DirectIncomingEvent::MessageReceived(msg) => {
+                    let title = format!("收到来自 {} 的消息", msg.sender_name);
+                    let body = if msg.kind == "text" {
+                        msg.text.chars().take(60).collect::<String>()
+                    } else if msg.kind == "image" {
+                        format!("图片：{}", msg.file_name)
+                    } else {
+                        format!("文件：{}", msg.file_name)
+                    };
+                    let mark_unread = !webview_window::is_transfer_open();
+                    if let Ok(mut chat) = st_cb.transfer_chat.lock() {
+                        chat.append_message(msg, mark_unread);
+                    }
+                    platform::show_balloon(&title, &body);
+                    settings_bridge::push_snapshot(&st_cb);
+                }
+            },
+        ) {
+            Ok(info) => {
+                st.log(format!(
+                    "直连文件传输服务已启动（端口 {}，{} 个局域网/尾网地址）",
+                    info.port,
+                    info.endpoints.len()
+                ));
+                *st.direct_server.write().unwrap() = Some(info);
+            }
+            Err(e) => st.log(format!("直连文件传输服务启动失败：{e}")),
+        }
     }
 
     // 3. WebDAV node heartbeat + inbox watcher + periodic Rime sync
@@ -243,11 +344,7 @@ fn main() {
     let st_ready = state.clone();
     webview_window::run_main_ui_loop(state.clone(), move || {
         if has_queued {
-            webview_window::request_open_settings(
-                st_ready.clone(),
-                Some("sync".into()),
-                Some("transfer".into()),
-            );
+            webview_window::request_open_transfer(st_ready.clone(), None);
         } else if need_onboarding {
             webview_window::request_open_wizard(st_ready.clone());
         } else if open_ui_on_start {
@@ -524,11 +621,7 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
                     if let Ok(mut q) = state.queued_send_files.lock() {
                         q.extend(paths);
                     }
-                    webview_window::request_open_settings(
-                        state.clone(),
-                        Some("sync".into()),
-                        Some("transfer".into()),
-                    );
+                    webview_window::request_open_transfer(state.clone(), None);
                 } else {
                     webview_window::request_open_settings(state.clone(), None, None);
                 }
@@ -746,6 +839,11 @@ fn show_unified_context_menu(state: &AppState, x: i32, y: i32) {
         "剪贴板历史",
         &cfg.clipboard_hotkey.to_uppercase(),
     ));
+    items.push(ModernMenuItem::item(
+        "open_transfer",
+        "文件传输助手",
+        "",
+    ));
     items.push(ModernMenuItem::separator());
     items.push(ModernMenuItem::item("sync_rime", "立即同步 Rime 词库", ""));
     items.push(ModernMenuItem::item("pull_sc", "立即拉取剪贴板", ""));
@@ -811,6 +909,9 @@ fn handle_overlay_actions(
                 }
                 "clipboard" => {
                     let _ = action_tx.send(TrayAction::ClipboardHotkey);
+                }
+                "open_transfer" => {
+                    webview_window::request_open_transfer(state.clone(), None);
                 }
                 "sync_rime" => {
                     let _ = action_tx.send(TrayAction::SyncRime);
@@ -1470,14 +1571,97 @@ fn webdav_and_rime_loop(state: Arc<AppState>) {
         let ep = state.webdav_endpoint();
 
         if !state.paused.load(Ordering::Relaxed) && ep.is_configured() {
-            // Announce self node & refresh node list every 4 minutes
+            // Announce self node (with direct endpoints & token) & refresh node list every 4 minutes
             if last_announce.elapsed() >= Duration::from_secs(240) {
-                if TransferEngine::announce_self_node(&ep, &cfg.device_id, &cfg.display_name).is_ok() {
+                let (d_eps, d_tok) = state
+                    .direct_server
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|d| (d.endpoints.clone(), d.token.clone()))
+                    .unwrap_or_default();
+                if TransferEngine::announce_self_node_with_direct(
+                    &ep,
+                    &cfg.device_id,
+                    &cfg.display_name,
+                    d_eps,
+                    d_tok,
+                )
+                .is_ok()
+                {
                     state.webdav_healthy.store(true, Ordering::Relaxed);
                     last_announce = Instant::now();
                 }
                 if let Ok(nodes) = TransferEngine::discover_nodes(&ep, &cfg.device_id) {
                     *state.nodes.write().unwrap() = nodes;
+                }
+            }
+
+            // Poll WebDAV session relay messages (fallback when direct transfer was offline)
+            let dl_dir = std::path::PathBuf::from(&cfg.downloads_dir);
+            if let Ok(relayed) = TransferEngine::poll_session_messages_webdav(
+                &ep,
+                &cfg.device_id,
+                &dl_dir,
+                |msg_id| {
+                    state
+                        .transfer_chat
+                        .lock()
+                        .map(|c| c.is_webdav_consumed(msg_id))
+                        .unwrap_or(false)
+                },
+            ) {
+                for mut msg in relayed {
+                    let msg_id = msg.id.clone();
+                    let now = crate::sync_clipboard::now_ms();
+                    if msg.kind == "connect_hello" {
+                        {
+                            let mut ps = state.peer_states.write().unwrap();
+                            ps.insert(
+                                msg.sender_node_id.clone(),
+                                transfer_chat::PeerConnectionState {
+                                    connected: true,
+                                    transport: "webdav".to_string(),
+                                    active_endpoint: String::new(),
+                                    last_connected_ms: now,
+                                },
+                            );
+                        }
+                        let sender_name = msg.sender_name.clone();
+                        msg.direction = "system".to_string();
+                        msg.kind = "system".to_string();
+                        msg.text = format!("{sender_name} 已通过中转与本机建立连接");
+                        let inserted = if let Ok(mut chat) = state.transfer_chat.lock() {
+                            chat.mark_webdav_consumed(&msg_id);
+                            chat.append_message(msg, false)
+                        } else {
+                            false
+                        };
+                        if inserted {
+                            platform::show_balloon(
+                                "EchoIME 文件传输已连接",
+                                &format!("{sender_name} 已通过中转与本机建立连接"),
+                            );
+                            settings_bridge::push_snapshot(&state);
+                        }
+                        continue;
+                    }
+                    let title = format!("收到来自 {} 的中转消息", msg.sender_name);
+                    let body = if msg.kind == "text" {
+                        msg.text.chars().take(60).collect::<String>()
+                    } else {
+                        format!("文件：{}", msg.file_name)
+                    };
+                    let inserted = if let Ok(mut chat) = state.transfer_chat.lock() {
+                        chat.mark_webdav_consumed(&msg_id);
+                        chat.append_message(msg, !webview_window::is_transfer_open())
+                    } else {
+                        false
+                    };
+                    if inserted {
+                        platform::show_balloon(&title, &body);
+                        settings_bridge::push_snapshot(&state);
+                    }
                 }
             }
 

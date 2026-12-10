@@ -76,6 +76,16 @@ object RimeBootstrap {
                 writeDefaultCustomYaml(defaultCustomFile)
             }
 
+            val iceCustomFile = RimeGrammarManager.customYamlFile(extDataDir)
+            if (schemaFile.exists()) {
+                val needsCorrectionMigration = !iceCustomFile.exists() ||
+                    runCatching { !iceCustomFile.readText(Charsets.UTF_8).contains("translator/enable_correction") }
+                        .getOrDefault(false)
+                if (needsCorrectionMigration) {
+                    RimeGrammarManager.setSpellingCorrection(true, extDataDir)
+                }
+            }
+
             ensureInstallationYaml(extDataDir, preferredInstallationId)
         }
     }

@@ -13,7 +13,7 @@ object EchoColloquialPhraseBank {
     // 逗号/顿号/分号后的自然口语衔接（按前句末尾关键词匹配）
     private val COMMA_RULES: List<Pair<List<String>, List<String>>> = listOf(
         listOf("不好意思", "抱歉", "对不起") to listOf("刚看到消息", "让你久等了", "我晚点回复你", "麻烦你了"),
-        listOf("好的", "好嘞", "行", "可以", "没问题") to listOf("没问题", "我马上看看", "收到", "那就这么定了"),
+        listOf("好的", "好嘞", "可以", "没问题") to listOf("我马上看看", "收到", "那就这么定了"),
         listOf("谢谢", "感谢", "多谢") to listOf("麻烦你了", "辛苦了", "太感谢了", "回头请你吃饭"),
         listOf("没事", "没关系", "不客气") to listOf("不用客气", "慢慢来", "不着急", "有需要随时说"),
         listOf("下雨", "下雨了", "下雪", "降温", "天气冷") to listOf("记得带伞", "出门注意安全", "注意保暖", "懒得出门了"),
@@ -109,15 +109,17 @@ object EchoColloquialPhraseBank {
 
     fun predict(
         ctx: PredictionContextSnapshot,
-        maxResults: Int = 4
+        maxResults: Int = 2
     ): List<String> {
-        if (maxResults <= 0 || !ctx.canTrigger) return emptyList()
+        val cap = maxResults.coerceAtMost(2)
+        if (cap <= 0 || !ctx.canTrigger) return emptyList()
         val results = LinkedHashSet<String>()
 
         fun addAll(items: List<String>) {
             for (item in items) {
-                if (results.size >= maxResults) return
+                if (results.size >= cap) return
                 if (ctx.afterPrefix.isNotEmpty() && ctx.afterPrefix.startsWith(item)) continue
+                if (item == ctx.previousClause || item == ctx.currentClause) continue
                 results.add(item)
             }
         }
@@ -126,9 +128,9 @@ object EchoColloquialPhraseBank {
             TrailingPunctuation.COMMA_PAUSE -> {
                 val prev = ctx.previousClause
                 for ((triggers, continuations) in COMMA_RULES) {
-                    if (triggers.any { prev.endsWith(it) || prev.contains(it) }) {
+                    if (triggers.any { prev.endsWith(it) }) {
                         addAll(continuations)
-                        if (results.size >= maxResults) break
+                        if (results.size >= cap) break
                     }
                 }
             }
@@ -138,13 +140,13 @@ object EchoColloquialPhraseBank {
                     prev.endsWith("吗") || prev.endsWith("呢")
                 val rules = if (isQuestion) QUESTION_RULES else STATEMENT_END_RULES
                 for ((triggers, continuations) in rules) {
-                    if (triggers.any { prev.endsWith(it) || prev.contains(it) }) {
+                    if (triggers.any { prev.endsWith(it) }) {
                         addAll(continuations)
-                        if (results.size >= maxResults) break
+                        if (results.size >= cap) break
                     }
                 }
-                if (results.isEmpty() && isQuestion) {
-                    addAll(listOf("方便回我一下", "你看行不行", "麻烦确认一下"))
+                if (results.isEmpty() && isQuestion && ctx.scene == InputScene.CHAT) {
+                    addAll(listOf("方便回我一下", "你看行不行"))
                 }
             }
             TrailingPunctuation.NONE -> {
@@ -152,7 +154,7 @@ object EchoColloquialPhraseBank {
                 for ((triggers, continuations) in MID_CLAUSE_RULES) {
                     if (triggers.any { cur.endsWith(it) }) {
                         addAll(continuations)
-                        if (results.size >= maxResults) break
+                        if (results.size >= cap) break
                     }
                 }
             }

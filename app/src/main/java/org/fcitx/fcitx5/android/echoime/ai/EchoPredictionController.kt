@@ -95,15 +95,24 @@ class EchoPredictionController :
         currentAppPackage = info.packageName.orEmpty()
         currentScene = EchoPredictionContextParser.classifyScene(info.imeOptions, info.inputType)
         sessionDraftText = ""
+        lastObservedBefore = ""
         lastRecordedDraftHash = 0
         dismissedRawBefore = null
         clearPredictions()
     }
 
+    private var lastObservedBefore: String = ""
+
     override fun onImeUpdate(ime: InputMethodEntry) {
-        isChineseIme = ime.uniqueName.contains("rime", ignoreCase = true) ||
-            ime.uniqueName.contains("pinyin", ignoreCase = true) ||
-            ime.languageCode.startsWith("zh", ignoreCase = true)
+        val isLatinSubMode = ime.subMode.label.equals("Latin", ignoreCase = true) ||
+            ime.subMode.name.equals("Latin", ignoreCase = true) ||
+            ime.subMode.label == "A" ||
+            ime.subMode.icon == "fcitx_rime_latin"
+        isChineseIme = !isLatinSubMode &&
+            !ime.languageCode.startsWith("en", ignoreCase = true) &&
+            (ime.uniqueName.contains("rime", ignoreCase = true) ||
+                ime.uniqueName.contains("pinyin", ignoreCase = true) ||
+                ime.languageCode.startsWith("zh", ignoreCase = true))
         if (!isChineseIme) {
             clearPredictions()
         }
@@ -190,7 +199,16 @@ class EchoPredictionController :
             val after = runCatching { ic.getTextAfterCursor(AFTER_FETCH_CHARS, 0) }.getOrNull()
 
             val beforeStr = before?.toString().orEmpty()
+            val isBackspaceShrink = beforeStr.isNotEmpty() &&
+                lastObservedBefore.startsWith(beforeStr) &&
+                beforeStr.length < lastObservedBefore.length
+            lastObservedBefore = beforeStr
             observeSessionDraft(beforeStr)
+            if (isBackspaceShrink) {
+                dismissedRawBefore = beforeStr
+                hidePredictionBarOnly()
+                return@launch
+            }
 
             if (dismissedRawBefore != null && dismissedRawBefore == beforeStr) {
                 return@launch
@@ -230,16 +248,11 @@ class EchoPredictionController :
                 } else {
                     emptyList()
                 }
-                val colloquial = EchoColloquialPhraseBank.predict(ctx, maxResults = 4)
-                val libimeInput = if (ctx.trailingPunctuation == TrailingPunctuation.NONE) {
-                    ctx.currentClause
-                } else {
-                    ctx.previousClause
-                }
-                val libime = if (libimeInput.isNotEmpty()) {
+                val colloquial = EchoColloquialPhraseBank.predict(ctx, maxResults = 2)
+                val libime = if (ctx.trailingPunctuation == TrailingPunctuation.NONE && ctx.currentClause.isNotEmpty()) {
                     EchoLocalPredictor.predict(
-                        context = libimeInput,
-                        afterPunctuation = ctx.trailingPunctuation != TrailingPunctuation.NONE,
+                        context = ctx.currentClause,
+                        afterPunctuation = false,
                         maxResults = 8
                     )
                 } else {
@@ -259,6 +272,9 @@ class EchoPredictionController :
                 colloquial = colloquialCands,
                 libime = libimeCands,
                 afterPrefix = ctx.afterPrefix,
+                previousClause = ctx.previousClause,
+                currentClause = ctx.currentClause,
+                rawBefore = ctx.rawBefore,
                 maxResults = MAX_PREDICTIONS
             )
 
@@ -301,6 +317,9 @@ class EchoPredictionController :
         if (isPrivateMode || !predPrefs.cloudPredictionEnabled.getValue()) return
         val resolved = EchoConfiguredModelStore.resolveForUsage(voicePrefs, EchoModelUsage.CLOUD_PRED)
         val primaryUrl = resolved?.baseUrl?.trim()?.ifEmpty { null } ?: voicePrefs.llmPrimaryUrl.getValue().trim()
+        val backupUrl = resolved?.backupUrl?.trim()?.ifEmpty { null } ?: voicePrefs.llmBackupUrl.getValue().trim()
+        val apiKey = resolved?.apiKey?.trim()?.ifEmpty { null } ?: voicePrefs.llmApiKey.getValue().trim()
+        val timeoutSec = (resolved?.timeoutSec ?: 5).coerceIn(3, 15)
         val effectiveModel = resolved?.model?.trim()?.ifEmpty { null }
             ?: predPrefs.cloudPredictionModel.getValue().trim().ifEmpty { voicePrefs.llmModel.getValue().trim() }
         if (primaryUrl.isEmpty() || effectiveModel.isEmpty()) return
@@ -311,7 +330,7 @@ class EchoPredictionController :
         } else {
             0
         }
-        val cacheKey = "${ctx.scene.name}|${ctx.rawBefore.takeLast(40)}|$clipKey"
+        val cacheKey = "${primaryUrl.hashCode()}|$effectiveModel|${ctx.scene.name}|${ctx.rawBefore.takeLast(40)}|$clipKey"
 
         val cached = synchronized(cloudCache) { cloudCache[cacheKey] }
         if (cached != null) {
@@ -322,6 +341,9 @@ class EchoPredictionController :
                 colloquial = colloquialCands,
                 libime = libimeCands,
                 afterPrefix = ctx.afterPrefix,
+                previousClause = ctx.previousClause,
+                currentClause = ctx.currentClause,
+                rawBefore = ctx.rawBefore,
                 maxResults = MAX_PREDICTIONS
             )
             if (merged.isNotEmpty() && token == requestToken && canPredict()) {
@@ -338,9 +360,9 @@ class EchoPredictionController :
             val cloudResult = withContext(Dispatchers.IO) {
                 val client = EchoLlmClient(
                     primaryUrl = primaryUrl,
-                    backupUrl = voicePrefs.llmBackupUrl.getValue().trim(),
-                    apiKey = voicePrefs.llmApiKey.getValue().trim(),
-                    timeoutSec = 5
+                    backupUrl = backupUrl,
+                    apiKey = apiKey,
+                    timeoutSec = timeoutSec
                 )
                 client.predictShortSentences(
                     ctx = ctx,
@@ -364,6 +386,9 @@ class EchoPredictionController :
                 colloquial = colloquialCands,
                 libime = libimeCands,
                 afterPrefix = ctx.afterPrefix,
+                previousClause = ctx.previousClause,
+                currentClause = ctx.currentClause,
+                rawBefore = ctx.rawBefore,
                 maxResults = MAX_PREDICTIONS
             )
             if (merged.isNotEmpty()) {
@@ -402,7 +427,7 @@ class EchoPredictionController :
             sessionDraftText = trimmed
             val lastChar = trimmed.last()
             val punct = EchoPredictionContextParser.classifyPunctuation(lastChar)
-            if (punct != TrailingPunctuation.NONE && trimmed.length >= 3) {
+            if (punct == TrailingPunctuation.SENTENCE_END && trimmed.length >= 3) {
                 recordDraftAsync(trimmed)
             }
         }

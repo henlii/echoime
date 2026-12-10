@@ -114,6 +114,36 @@ pub struct WeaselAppearanceConfig {
     pub trad_toggle_hotkey: String,
     #[serde(default = "default_punct_hotkey")]
     pub punct_toggle_hotkey: String,
+    #[serde(default = "default_input_schema")]
+    pub input_schema: String,
+    #[serde(default)]
+    pub fuzzy_zh_ch_sh: bool,
+    #[serde(default)]
+    pub fuzzy_l_n: bool,
+    #[serde(default)]
+    pub fuzzy_f_h: bool,
+    #[serde(default)]
+    pub fuzzy_r_l: bool,
+    #[serde(default)]
+    pub fuzzy_an_ang: bool,
+    #[serde(default)]
+    pub fuzzy_en_eng: bool,
+    #[serde(default)]
+    pub fuzzy_in_ing: bool,
+    #[serde(default)]
+    pub fuzzy_ian_iang: bool,
+    #[serde(default)]
+    pub fuzzy_uan_uang: bool,
+    #[serde(default = "default_enable_correction")]
+    pub enable_correction: bool,
+}
+
+fn default_enable_correction() -> bool {
+    true
+}
+
+fn default_input_schema() -> String {
+    "rime_ice".to_string()
 }
 
 fn default_switch_key() -> String {
@@ -144,6 +174,17 @@ impl Default for WeaselAppearanceConfig {
             page_comma_period: false,
             trad_toggle_hotkey: default_trad_hotkey(),
             punct_toggle_hotkey: default_punct_hotkey(),
+            input_schema: default_input_schema(),
+            fuzzy_zh_ch_sh: false,
+            fuzzy_l_n: false,
+            fuzzy_f_h: false,
+            fuzzy_r_l: false,
+            fuzzy_an_ang: false,
+            fuzzy_en_eng: false,
+            fuzzy_in_ing: false,
+            fuzzy_ian_iang: false,
+            fuzzy_uan_uang: false,
+            enable_correction: default_enable_correction(),
         }
     }
 }
@@ -176,6 +217,17 @@ impl WeaselAppearanceConfig {
             "ctrl+period" | "off" => self.punct_toggle_hotkey.clone(),
             _ => default_punct_hotkey(),
         };
+        let input_schema = match self.input_schema.as_str() {
+            "rime_ice"
+            | "double_pinyin_flypy"
+            | "double_pinyin"
+            | "double_pinyin_mspy"
+            | "double_pinyin_sogou"
+            | "double_pinyin_abc"
+            | "double_pinyin_jiajia"
+            | "double_pinyin_ziguang" => self.input_schema.clone(),
+            _ => default_input_schema(),
+        };
         Self {
             color_scheme: scheme,
             horizontal: self.horizontal,
@@ -190,6 +242,17 @@ impl WeaselAppearanceConfig {
             page_comma_period: self.page_comma_period,
             trad_toggle_hotkey,
             punct_toggle_hotkey,
+            input_schema,
+            fuzzy_zh_ch_sh: self.fuzzy_zh_ch_sh,
+            fuzzy_l_n: self.fuzzy_l_n,
+            fuzzy_f_h: self.fuzzy_f_h,
+            fuzzy_r_l: self.fuzzy_r_l,
+            fuzzy_an_ang: self.fuzzy_an_ang,
+            fuzzy_en_eng: self.fuzzy_en_eng,
+            fuzzy_in_ing: self.fuzzy_in_ing,
+            fuzzy_ian_iang: self.fuzzy_ian_iang,
+            fuzzy_uan_uang: self.fuzzy_uan_uang,
+            enable_correction: self.enable_correction,
         }
     }
 }
@@ -352,6 +415,39 @@ pub fn load_weasel_config(rime_dir: &Path) -> WeaselAppearanceConfig {
         cfg.page_comma_period = has_comma;
         cfg.trad_toggle_hotkey = trad;
         cfg.punct_toggle_hotkey = punct;
+    }
+    if let Some(Value::Sequence(schemas)) = d_patch.get(Value::String("schema_list".into())) {
+        if let Some(first) = schemas
+            .first()
+            .and_then(|v| v.as_mapping())
+            .and_then(|m| map_get_str(m, "schema"))
+        {
+            cfg.input_schema = first;
+        }
+    }
+    let ice_patch = load_patch_map(&rime_dir.join("rime_ice.custom.yaml"));
+    if let Some(enabled) = ice_patch
+        .get(Value::String("translator/enable_correction".into()))
+        .and_then(|v| v.as_bool())
+    {
+        cfg.enable_correction = enabled;
+    }
+    if let Some(Value::Sequence(rules)) = ice_patch.get(Value::String("speller/algebra/+".into())) {
+        let has_rule = |needle: &str| {
+            rules
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|s| s == needle)
+        };
+        cfg.fuzzy_zh_ch_sh = has_rule("derive/^([zcs])h/$1/");
+        cfg.fuzzy_l_n = has_rule("derive/^l/n/");
+        cfg.fuzzy_f_h = has_rule("derive/^f/h/");
+        cfg.fuzzy_r_l = has_rule("derive/^r/l/");
+        cfg.fuzzy_an_ang = has_rule("derive/ang$/an/");
+        cfg.fuzzy_en_eng = has_rule("derive/eng$/en/");
+        cfg.fuzzy_in_ing = has_rule("derive/in$/ing/");
+        cfg.fuzzy_ian_iang = has_rule("derive/ian$/iang/");
+        cfg.fuzzy_uan_uang = has_rule("derive/uan$/uang/");
     }
     cfg.clamped()
 }
@@ -548,7 +644,108 @@ pub fn save_weasel_config(rime_dir: &Path, cfg: &WeaselAppearanceConfig) -> Resu
             Value::Sequence(bindings),
         );
     }
+    let mk_schema = |s: &str| -> Value {
+        let mut m = Mapping::new();
+        m.insert(Value::String("schema".into()), Value::String(s.into()));
+        Value::Mapping(m)
+    };
+    let mut schema_list = vec![mk_schema(&c.input_schema)];
+    if c.input_schema != "rime_ice" {
+        schema_list.push(mk_schema("rime_ice"));
+    }
+    d_patch.insert(
+        Value::String("schema_list".into()),
+        Value::Sequence(schema_list),
+    );
     write_patch_yaml_atomic(&default_path, d_patch)?;
+
+    // 模糊音写入 rime_ice.custom.yaml（保留已有 grammar 等配置）
+    let ice_path = rime_dir.join("rime_ice.custom.yaml");
+    let mut ice_patch = load_patch_map_strict(&ice_path)?;
+    let mut fuzzy_rules: Vec<Value> = Vec::new();
+    let mut push_pair = |a: &str, b: &str| {
+        fuzzy_rules.push(Value::String(a.into()));
+        fuzzy_rules.push(Value::String(b.into()));
+    };
+    if c.fuzzy_zh_ch_sh {
+        push_pair("derive/^([zcs])h/$1/", "derive/^([zcs])([^h])/$1h$2/");
+    }
+    if c.fuzzy_l_n {
+        push_pair("derive/^l/n/", "derive/^n/l/");
+    }
+    if c.fuzzy_f_h {
+        push_pair("derive/^f/h/", "derive/^h/f/");
+    }
+    if c.fuzzy_r_l {
+        push_pair("derive/^l/r/", "derive/^r/l/");
+    }
+    if c.fuzzy_an_ang {
+        push_pair("derive/ang$/an/", "derive/an$/ang/");
+    }
+    if c.fuzzy_en_eng {
+        push_pair("derive/eng$/en/", "derive/en$/eng/");
+    }
+    if c.fuzzy_in_ing {
+        push_pair("derive/in$/ing/", "derive/ing$/in/");
+    }
+    if c.fuzzy_ian_iang {
+        push_pair("derive/ian$/iang/", "derive/iang$/ian/");
+    }
+    if c.fuzzy_uan_uang {
+        push_pair("derive/uan$/uang/", "derive/uang$/uan/");
+    }
+    if fuzzy_rules.is_empty() {
+        ice_patch.remove(Value::String("speller/algebra/+".into()));
+    } else {
+        ice_patch.insert(
+            Value::String("speller/algebra/+".into()),
+            Value::Sequence(fuzzy_rules.clone()),
+        );
+    }
+    ice_patch.insert(
+        Value::String("translator/enable_correction".into()),
+        Value::Bool(c.enable_correction),
+    );
+    write_patch_yaml_atomic(&ice_path, ice_patch.clone())?;
+
+    // 双拼方案同步拼写纠错、模糊音与当前语法模型键，避免切换双拼后丢失优化
+    if c.input_schema != "rime_ice" {
+        let dp_path = rime_dir.join(format!("{}.custom.yaml", c.input_schema));
+        let mut dp_patch = load_patch_map_strict(&dp_path)?;
+        dp_patch.insert(
+            Value::String("translator/enable_correction".into()),
+            Value::Bool(c.enable_correction),
+        );
+        if fuzzy_rules.is_empty() {
+            dp_patch.remove(Value::String("speller/algebra/+".into()));
+        } else {
+            dp_patch.insert(
+                Value::String("speller/algebra/+".into()),
+                Value::Sequence(fuzzy_rules),
+            );
+        }
+        const SYNC_KEYS: &[&str] = &[
+            "grammar/language",
+            "grammar/collocation_max_length",
+            "grammar/collocation_min_length",
+            "grammar/collocation_penalty",
+            "grammar/non_collocation_penalty",
+            "grammar/weak_collocation_penalty",
+            "grammar/rear_penalty",
+            "translator/contextual_suggestions",
+            "translator/max_homophones",
+            "translator/max_homographs",
+        ];
+        for key in SYNC_KEYS {
+            let k = Value::String((*key).into());
+            if let Some(val) = ice_patch.get(&k) {
+                dp_patch.insert(k, val.clone());
+            } else {
+                dp_patch.remove(&k);
+            }
+        }
+        write_patch_yaml_atomic(&dp_path, dp_patch)?;
+    }
     Ok(())
 }
 
@@ -612,10 +809,25 @@ mod tests {
             page_comma_period: true,
             trad_toggle_hotkey: "ctrl+shift+f".into(),
             punct_toggle_hotkey: "ctrl+period".into(),
+            input_schema: "double_pinyin_flypy".into(),
+            fuzzy_zh_ch_sh: true,
+            fuzzy_l_n: true,
+            fuzzy_f_h: false,
+            fuzzy_r_l: false,
+            fuzzy_an_ang: true,
+            fuzzy_en_eng: false,
+            fuzzy_in_ing: false,
+            fuzzy_ian_iang: false,
+            fuzzy_uan_uang: false,
+            enable_correction: true,
         };
         save_weasel_config(&dir, &cfg).unwrap();
 
         assert!(dir.join("default.custom.yaml.bak").is_file());
+        assert!(dir.join("double_pinyin_flypy.custom.yaml").is_file());
+        let dp_raw = fs::read_to_string(dir.join("double_pinyin_flypy.custom.yaml")).unwrap();
+        assert!(dp_raw.contains("translator/enable_correction: true"));
+        assert!(dp_raw.contains("speller/algebra/+"));
         let loaded = load_weasel_config(&dir);
         assert_eq!(loaded.color_scheme, "echo_dark");
         assert!(!loaded.horizontal);

@@ -123,10 +123,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config_path: PathBuf, config: AppConfig) -> Arc<Self> {
+        let initial_paused = config.offline_privacy_mode;
         Arc::new(Self {
             config_path,
             config: RwLock::new(config),
-            paused: AtomicBool::new(false),
+            paused: AtomicBool::new(initial_paused),
             shutdown: AtomicBool::new(false),
             sc_healthy: AtomicBool::new(false),
             webdav_healthy: AtomicBool::new(false),

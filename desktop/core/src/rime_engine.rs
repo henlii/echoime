@@ -30,6 +30,7 @@ pub trait ImeBackend {
     fn commit_composition(&mut self, session_id: u64) -> KeyProcessOutput;
     fn clear_composition(&mut self, session_id: u64) -> KeyProcessOutput;
     fn select_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput;
+    fn delete_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput;
     fn highlight_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput;
     fn change_page(&mut self, session_id: u64, backward: bool) -> KeyProcessOutput;
     fn set_option(&mut self, session_id: u64, option: &str, value: bool) -> (ImeContext, ImeStatus);
@@ -55,6 +56,46 @@ pub struct IpcRouter<B: ImeBackend> {
     last_status: HashMap<u64, ImeStatus>,
     fallback_ascii_mode: bool,
     fallback_simplified: bool,
+    emoji_enabled: bool,
+    auto_space_cn_en: bool,
+    last_committed_char: HashMap<u64, char>,
+    remember_app_mode: bool,
+    per_app_ascii: HashMap<String, bool>,
+    current_app_key: Option<String>,
+}
+
+const DEFAULT_ASCII_APPS: &[&str] = &[
+    "windowsterminal.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "code.exe",
+    "idea64.exe",
+    "pycharm64.exe",
+    "clion64.exe",
+    "devenv.exe",
+    "alacritty.exe",
+    "wezterm-gui.exe",
+];
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
+pub fn maybe_insert_cn_en_space(prev: Option<char>, commit: &str) -> String {
+    let Some(p) = prev else {
+        return commit.to_string();
+    };
+    let Some(first) = commit.chars().next() else {
+        return String::new();
+    };
+    let need_space = (is_cjk_char(p) && first.is_ascii_alphanumeric())
+        || (p.is_ascii_alphanumeric() && is_cjk_char(first));
+    if need_space {
+        format!(" {commit}")
+    } else {
+        commit.to_string()
+    }
 }
 
 impl<B: ImeBackend> IpcRouter<B> {
@@ -66,7 +107,114 @@ impl<B: ImeBackend> IpcRouter<B> {
             last_status: HashMap::new(),
             fallback_ascii_mode: false,
             fallback_simplified: true,
+            emoji_enabled: true,
+            auto_space_cn_en: false,
+            last_committed_char: HashMap::new(),
+            remember_app_mode: true,
+            per_app_ascii: HashMap::new(),
+            current_app_key: None,
         }
+    }
+
+    pub fn set_remember_app_mode(&mut self, enabled: bool) {
+        self.remember_app_mode = enabled;
+    }
+
+    pub fn record_current_app_ascii(&mut self, is_ascii: bool) {
+        if !self.remember_app_mode {
+            return;
+        }
+        if let Some(ref app) = self.current_app_key {
+            self.per_app_ascii.insert(app.clone(), is_ascii);
+        }
+    }
+
+    /// 切换前台应用时按应用名恢复上次记忆的中英文状态；终端/IDE 首次进入默认英文。
+    pub fn sync_foreground_app(&mut self, session_id: u64, app_key: &str) -> Option<UiRenderEvent> {
+        let key = app_key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        self.current_app_key = Some(key.clone());
+        if !self.remember_app_mode {
+            return None;
+        }
+        let target_ascii = if let Some(&saved) = self.per_app_ascii.get(&key) {
+            saved
+        } else if DEFAULT_ASCII_APPS.contains(&key.as_str()) {
+            self.per_app_ascii.insert(key, true);
+            true
+        } else {
+            let cur = self
+                .last_status
+                .get(&session_id)
+                .map(|s| s.is_ascii_mode)
+                .unwrap_or(self.fallback_ascii_mode);
+            self.per_app_ascii.insert(key, cur);
+            return None;
+        };
+        let (context, status) = self.backend.set_option(session_id, "ascii_mode", target_ascii);
+        self.last_status.insert(session_id, status.clone());
+        self.fallback_ascii_mode = status.is_ascii_mode;
+        let caret = self.carets.get(&session_id).copied().unwrap_or_default();
+        Some(UiRenderEvent {
+            session_id,
+            visible: status.is_composing && !context.candidates.is_empty(),
+            ime_active: self.focused_session.is_some(),
+            caret,
+            context,
+            status,
+            mode_badge: None,
+        })
+    }
+
+    /// 删除当前候选页第 `index` 项的用户自造词/调频记录，并刷新候选列表。
+    pub fn delete_candidate_on_current_page(
+        &mut self,
+        session_id: u64,
+        index: usize,
+    ) -> Option<UiRenderEvent> {
+        let out = self.backend.delete_candidate(session_id, index);
+        self.last_status.insert(session_id, out.status.clone());
+        let caret = self.carets.get(&session_id).copied().unwrap_or_default();
+        Some(UiRenderEvent {
+            session_id,
+            visible: out.status.is_composing && !out.context.candidates.is_empty(),
+            ime_active: self.focused_session.is_some(),
+            caret,
+            context: out.context,
+            status: out.status,
+            mode_badge: None,
+        })
+    }
+
+    pub fn set_input_behavior(&mut self, emoji_enabled: bool, auto_space_cn_en: bool) {
+        self.emoji_enabled = emoji_enabled;
+        self.auto_space_cn_en = auto_space_cn_en;
+        let sids: Vec<u64> = self.last_status.keys().copied().collect();
+        for sid in sids {
+            let _ = self.backend.set_option(sid, "emoji", emoji_enabled);
+        }
+        if let Some(sid) = self.focused_session {
+            let _ = self.backend.set_option(sid, "emoji", emoji_enabled);
+        }
+    }
+
+    fn apply_commit_spacing(&mut self, session_id: u64, commit: Option<String>) -> Option<String> {
+        let text = commit?;
+        if text.is_empty() {
+            return Some(text);
+        }
+        let out = if self.auto_space_cn_en {
+            let prev = self.last_committed_char.get(&session_id).copied();
+            maybe_insert_cn_en_space(prev, &text)
+        } else {
+            text
+        };
+        if let Some(last) = out.chars().last() {
+            self.last_committed_char.insert(session_id, last);
+        }
+        Some(out)
     }
 
     pub fn backend(&self) -> &B {
@@ -154,8 +302,10 @@ impl<B: ImeBackend> IpcRouter<B> {
         match req {
             IpcRequest::StartSession { app_name } => match self.backend.create_session(&app_name) {
                 Ok((session_id, status)) => {
+                    let _ = self.backend.set_option(session_id, "emoji", self.emoji_enabled);
                     self.focused_session = Some(session_id);
                     self.last_status.insert(session_id, status.clone());
+                    self.last_committed_char.remove(&session_id);
                     self.fallback_ascii_mode = status.is_ascii_mode;
                     self.fallback_simplified = status.is_simplified;
                     (IpcResponse::Session { session_id, status }, None)
@@ -166,6 +316,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 self.backend.destroy_session(session_id);
                 self.carets.remove(&session_id);
                 self.last_status.remove(&session_id);
+                self.last_committed_char.remove(&session_id);
                 let ev = if self.focused_session == Some(session_id) {
                     self.focused_session = None;
                     Some(UiRenderEvent {
@@ -194,6 +345,19 @@ impl<B: ImeBackend> IpcRouter<B> {
             } => {
                 self.focused_session = Some(session_id);
                 let out = self.backend.process_key(session_id, keycode, mask);
+                let commit = self.apply_commit_spacing(session_id, out.commit);
+                if !out.eaten && (mask & 0x4000_0000) == 0 {
+                    // 含 Ctrl/Alt/Super 的组合快捷键（如 Ctrl+C/V/A）或导航/删除/回车键均重置自动空格记忆
+                    if (mask & (0x04 | 0x08 | 0x40)) != 0 {
+                        self.last_committed_char.remove(&session_id);
+                    } else if (0x20..=0x7E).contains(&keycode) {
+                        if let Some(ch) = char::from_u32(keycode as u32) {
+                            self.last_committed_char.insert(session_id, ch);
+                        }
+                    } else if matches!(keycode, 0xff08 | 0xff09 | 0xff0d | 0xff1b | 0xff50..=0xff57 | 0xffff) {
+                        self.last_committed_char.remove(&session_id);
+                    }
+                }
                 let mode_badge = self.detect_mode_badge(session_id, &out.status);
                 let caret = self.carets.get(&session_id).copied().unwrap_or_default();
                 let visible = out.status.is_composing
@@ -210,7 +374,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 (
                     IpcResponse::KeyResult {
                         eaten: out.eaten,
-                        commit: out.commit,
+                        commit,
                         context: out.context,
                         status: out.status,
                     },
@@ -219,6 +383,7 @@ impl<B: ImeBackend> IpcRouter<B> {
             }
             IpcRequest::CommitComposition { session_id } => {
                 let out = self.backend.commit_composition(session_id);
+                let commit = self.apply_commit_spacing(session_id, out.commit);
                 let caret = self.carets.get(&session_id).copied().unwrap_or_default();
                 let ev = UiRenderEvent {
                     session_id,
@@ -232,7 +397,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 (
                     IpcResponse::KeyResult {
                         eaten: out.eaten,
-                        commit: out.commit,
+                        commit,
                         context: out.context,
                         status: out.status,
                     },
@@ -263,6 +428,7 @@ impl<B: ImeBackend> IpcRouter<B> {
             }
             IpcRequest::SelectCandidate { session_id, index } => {
                 let out = self.backend.select_candidate(session_id, index);
+                let commit = self.apply_commit_spacing(session_id, out.commit);
                 let caret = self.carets.get(&session_id).copied().unwrap_or_default();
                 let visible = out.status.is_composing && !out.context.candidates.is_empty();
                 let ev = UiRenderEvent {
@@ -277,7 +443,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 (
                     IpcResponse::KeyResult {
                         eaten: out.eaten,
-                        commit: out.commit,
+                        commit,
                         context: out.context,
                         status: out.status,
                     },
@@ -335,6 +501,7 @@ impl<B: ImeBackend> IpcRouter<B> {
             }
             IpcRequest::FocusIn { session_id, .. } => {
                 self.focused_session = Some(session_id);
+                self.last_committed_char.remove(&session_id);
                 let (context, status) = self.backend.get_state(session_id);
                 self.last_status.insert(session_id, status.clone());
                 self.fallback_ascii_mode = status.is_ascii_mode;
@@ -352,6 +519,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 (IpcResponse::State { context, status }, Some(ev))
             }
             IpcRequest::FocusOut { session_id } => {
+                self.last_committed_char.remove(&session_id);
                 let ev = if self.focused_session == Some(session_id) {
                     self.focused_session = None;
                     Some(UiRenderEvent {
@@ -834,6 +1002,26 @@ impl ImeBackend for EchoRimeEngine {
         }
     }
 
+    fn delete_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput {
+        let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
+            return KeyProcessOutput::default();
+        };
+        let eaten = self
+            .lib
+            .api()
+            .delete_candidate_on_current_page
+            .map(|f| unsafe { f(sid, index) == RIME_TRUE })
+            .unwrap_or(false);
+        let context = self.read_context(sid);
+        let status = self.read_status(sid);
+        KeyProcessOutput {
+            eaten,
+            commit: None,
+            context,
+            status,
+        }
+    }
+
     fn highlight_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput {
         let Some(sid) = self.resolve_or_create_rime_session(session_id) else {
             return KeyProcessOutput::default();
@@ -1018,6 +1206,15 @@ mod tests {
             KeyProcessOutput {
                 eaten: chosen.is_some(),
                 commit: chosen,
+                context,
+                status,
+            }
+        }
+        fn delete_candidate(&mut self, _session_id: u64, _index: usize) -> KeyProcessOutput {
+            let (context, status) = self.make_state();
+            KeyProcessOutput {
+                eaten: true,
+                commit: None,
                 context,
                 status,
             }

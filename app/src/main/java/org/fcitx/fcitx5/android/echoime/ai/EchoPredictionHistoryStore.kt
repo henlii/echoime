@@ -78,17 +78,14 @@ object EchoPredictionHistoryLogic {
             val (nextClause, _) = segments[i + 1]
             if (punct == TrailingPunctuation.NONE) continue
             if (!isValidPhrase(prevClause) || !isValidPhrase(nextClause)) continue
+            if (prevClause.trim() == nextClause.trim()) continue
             val group = punctGroupName(punct)
             transitions.add(ExtractedTransition(prevClause, group, nextClause))
-            // 较长前句额外记录 3 字和 2 字尾键，提升泛化命中率
+            // 较长前句额外记录 3 字尾键，避免 2 字泛化尾键（如“一下”“这个”）误命中
             if (prevClause.length > 4) {
                 val tail3 = prevClause.takeLast(3)
                 if (EchoPredictionContextParser.containsCjk(tail3)) {
                     transitions.add(ExtractedTransition(tail3, group, nextClause))
-                }
-                val tail2 = prevClause.takeLast(2)
-                if (EchoPredictionContextParser.containsCjk(tail2)) {
-                    transitions.add(ExtractedTransition(tail2, group, nextClause))
                 }
             }
         }
@@ -147,9 +144,6 @@ object EchoPredictionHistoryLogic {
         }
         if (trimmed.length > 3) {
             keys.putIfAbsent(trimmed.takeLast(3), 0.72)
-        }
-        if (trimmed.length > 2) {
-            keys.putIfAbsent(trimmed.takeLast(2), 0.55)
         }
         return keys.entries.map { it.key to it.value }
     }
@@ -258,12 +252,12 @@ class EchoPredictionHistoryStore private constructor(context: Context) :
                     val prev = ctx.previousClause.trim()
                     val group = EchoPredictionHistoryLogic.punctGroupName(ctx.trailingPunctuation)
                     if (EchoPredictionHistoryLogic.isValidPhrase(prev) &&
-                        EchoPredictionHistoryLogic.isValidPhrase(cleanSelected)
+                        EchoPredictionHistoryLogic.isValidPhrase(cleanSelected) &&
+                        prev != cleanSelected
                     ) {
                         upsertTransition(db, prev, group, cleanSelected, 2, nowMs, safeApp)
                         if (prev.length > 4) {
                             upsertTransition(db, prev.takeLast(3), group, cleanSelected, 1, nowMs, safeApp)
-                            upsertTransition(db, prev.takeLast(2), group, cleanSelected, 1, nowMs, safeApp)
                         }
                     }
                 } else if (ctx.currentClause.isNotEmpty()) {
@@ -302,7 +296,7 @@ class EchoPredictionHistoryStore private constructor(context: Context) :
                     baseWeight = 1.0,
                     out = scoredMap
                 )
-            } else if (ctx.currentClause.isNotEmpty()) {
+            } else if (ctx.currentClause.length >= 2) {
                 queryPhraseCompletions(
                     db = db,
                     currentClause = ctx.currentClause,
@@ -310,23 +304,16 @@ class EchoPredictionHistoryStore private constructor(context: Context) :
                     nowMs = nowMs,
                     out = scoredMap
                 )
-                queryTransitions(
-                    db = db,
-                    previousClause = ctx.currentClause,
-                    punctGroup = null,
-                    currentApp = ctx.appPackage,
-                    nowMs = nowMs,
-                    baseWeight = 0.6,
-                    out = scoredMap
-                )
             }
         }.onFailure {
             Timber.w(it, "EchoPredictionHistoryStore.query failed")
         }
+        val prevTrimmed = ctx.previousClause.trim()
         return scoredMap.entries
             .asSequence()
             .filter { (text, _) ->
                 text.isNotEmpty() &&
+                    (prevTrimmed.isEmpty() || text != prevTrimmed) &&
                     (ctx.afterPrefix.isEmpty() || !ctx.afterPrefix.startsWith(text))
             }
             .sortedByDescending { it.value }
@@ -495,13 +482,7 @@ class EchoPredictionHistoryStore private constructor(context: Context) :
         nowMs: Long,
         out: MutableMap<String, Double>
     ) {
-        val prefixes = mutableListOf(currentClause to 1.0)
-        if (currentClause.length > 3) {
-            prefixes.add(currentClause.takeLast(3) to 0.72)
-        }
-        if (currentClause.length > 2) {
-            prefixes.add(currentClause.takeLast(2) to 0.58)
-        }
+        val prefixes = listOf(currentClause to 1.0)
         for ((prefix, weight) in prefixes) {
             val escaped = EchoPredictionHistoryLogic.escapeLikePrefix(prefix) + "%"
             db.rawQuery(

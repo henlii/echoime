@@ -100,6 +100,59 @@ object RimeWebDavSyncEngine {
         }
     }
 
+    internal fun mergeCustomPhraseFile(target: File, incoming: File): Boolean {
+        if (!incoming.isFile) return false
+        val incText = runCatching { incoming.readText(Charsets.UTF_8) }.getOrNull() ?: return false
+        val baseText = if (target.isFile) {
+            runCatching { target.readText(Charsets.UTF_8) }.getOrDefault("")
+        } else {
+            "# Rime table\n# coding: utf-8\n#@/db_name\tcustom_phrase.txt\n#@/db_type\ttabledb\n# 此行之后不能写注释\n"
+        }
+        val seen = HashSet<Pair<String, String>>()
+        for (line in baseText.lines()) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            val parts = t.split('\t')
+            if (parts.size >= 2) {
+                seen.add(parts[0].trim() to parts[1].trim())
+            }
+        }
+        val toAppend = StringBuilder()
+        var added = false
+        for (line in incText.lines()) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            val parts = t.split('\t')
+            if (parts.size < 2) continue
+            val text = parts[0].trim()
+            val code = parts[1].trim()
+            if (text.isEmpty() || code.isEmpty()) continue
+            if (seen.add(text to code)) {
+                toAppend.append(t).append('\n')
+                added = true
+            }
+        }
+        if (!added) return false
+        val finalText = buildString {
+            append(baseText)
+            if (baseText.isNotEmpty() && !baseText.endsWith('\n')) append('\n')
+            append(toAppend)
+        }
+        target.parentFile?.let { if (!it.exists()) it.mkdirs() }
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        return runCatching {
+            tmp.writeText(finalText, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            true
+        }.getOrElse {
+            tmp.delete()
+            false
+        }
+    }
+
     private val echoPrefs get() = AppPrefs.getInstance().echoSync
 
     suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
@@ -146,6 +199,10 @@ object RimeWebDavSyncEngine {
                     // 第 1 步：触发本地 Rime sync 并等待后台维护线程导出稳定
                     RimeSyncController.triggerSync().getOrThrow()
                     waitForLocalExportStable(selfSyncDir, beforeSnapshot)
+                    val localCustomPhrase = File(RimeBootstrap.rimeUserDir(extDataDir), "custom_phrase.txt")
+                    if (localCustomPhrase.isFile) {
+                        runCatching { localCustomPhrase.copyTo(File(selfSyncDir, "custom_phrase.txt"), overwrite = true) }
+                    }
 
                     // 第 2 步：确保远端 <selfId>/ 目录存在并仅上传本机目录文件
                     val mkcolMeta = client.mkcol(selfId).getOrThrow()
@@ -204,6 +261,7 @@ object RimeWebDavSyncEngine {
 
                     var downloadedFiles = 0
                     var skippedDownloads = 0
+                    var customPhraseMerged = false
 
                     for (dirEntry in otherDeviceDirs) {
                         val otherId = dirEntry.name
@@ -233,6 +291,12 @@ object RimeWebDavSyncEngine {
                             }
 
                             val getMeta = client.getFile("$otherId/$fileName", localTarget).getOrThrow()
+                            if (fileName.equals("custom_phrase.txt", ignoreCase = true)) {
+                                val targetCp = File(RimeBootstrap.rimeUserDir(extDataDir), "custom_phrase.txt")
+                                if (mergeCustomPhraseFile(targetCp, localTarget)) {
+                                    customPhraseMerged = true
+                                }
+                            }
                             lastEndpoint = getMeta.endpoint
                             lastUsedBackup = getMeta.usedBackup
                             stateCache.downloaded[stateKey] = DownloadedFileRecord(
@@ -250,6 +314,9 @@ object RimeWebDavSyncEngine {
                         val beforeMergeSnapshot = captureDirSnapshot(selfSyncDir)
                         RimeSyncController.triggerSync().getOrThrow()
                         waitForLocalExportStable(selfSyncDir, beforeMergeSnapshot, maxWaitMs = MERGE_SETTLE_DELAY_MS * 3)
+                    }
+                    if (customPhraseMerged) {
+                        runCatching { RimeSyncController.triggerDeploy() }
                     }
 
                     val summary = SyncSummary(

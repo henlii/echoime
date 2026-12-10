@@ -160,6 +160,16 @@ pub struct AppConfig {
     pub ime_floating_bar_y: i32,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub ime_emoji_enabled: bool,
+    #[serde(default)]
+    pub ime_auto_space_cn_en: bool,
+    #[serde(default = "default_true")]
+    pub ime_remember_app_mode: bool,
+    #[serde(default)]
+    pub offline_privacy_mode: bool,
+    #[serde(default)]
+    pub custom_phrases: Vec<crate::custom_phrases::CustomPhrase>,
 
     // 自动更新设置（每 10 分钟固定检查，开关仅控制是否自动更新）
     #[serde(default = "default_true")]
@@ -294,6 +304,11 @@ impl Default for AppConfig {
             ime_floating_bar_x: -1,
             ime_floating_bar_y: -1,
             onboarding_completed: false,
+            ime_emoji_enabled: true,
+            ime_auto_space_cn_en: false,
+            ime_remember_app_mode: true,
+            offline_privacy_mode: false,
+            custom_phrases: Vec::new(),
             auto_update: true,
             update_manifest_url: String::new(),
             skipped_update_version: String::new(),

@@ -2,7 +2,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
 
 export type WindowMode = "settings" | "wizard";
-export type TabId = "appearance" | "models" | "voice" | "ai" | "sync" | "about";
+export type TabId = "appearance" | "input" | "models" | "voice" | "ai" | "sync" | "about";
+
+export interface CustomPhraseItem {
+  id: string;
+  code: string;
+  text: string;
+  weight: number;
+}
 
 export type ModelKind = "llm" | "asr";
 
@@ -132,6 +139,10 @@ export interface DesktopConfig {
   imeShowFloatingBar: boolean;
   imeShowModePill: boolean;
   onboardingCompleted: boolean;
+  imeEmojiEnabled: boolean;
+  imeAutoSpaceCnEn: boolean;
+  imeRememberAppMode: boolean;
+  offlinePrivacyMode: boolean;
   autoUpdate: boolean;
   updateManifestUrl: string;
   skippedUpdateVersion: string;
@@ -147,6 +158,17 @@ export interface DesktopConfig {
   pageCommaPeriod: boolean;
   tradToggleHotkey: string;
   punctToggleHotkey: string;
+  inputSchema: string;
+  enableCorrection: boolean;
+  fuzzyZhChSh: boolean;
+  fuzzyLN: boolean;
+  fuzzyFH: boolean;
+  fuzzyRL: boolean;
+  fuzzyAnAng: boolean;
+  fuzzyEnEng: boolean;
+  fuzzyInIng: boolean;
+  fuzzyIanIang: boolean;
+  fuzzyUanUang: boolean;
 }
 
 export interface AppSnapshot {
@@ -184,6 +206,7 @@ export interface AppSnapshot {
   updateStatus: string;
   updateDownload: DownloadProgress | null;
   providers: ModelProvider[];
+  customPhrases: CustomPhraseItem[];
   configuredModels: ConfiguredModelItem[];
   providerTemplates: ProviderTemplate[];
   selectedLlmModelId: string;

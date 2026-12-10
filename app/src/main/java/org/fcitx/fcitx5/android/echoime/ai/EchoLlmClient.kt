@@ -227,8 +227,9 @@ class EchoLlmClient(
                         val content = parsed.choices.firstOrNull()?.message?.content.orEmpty()
                         parsePredictionLines(
                             raw = content,
-                            beforeText = ctx.rawBefore,
+                            beforeText = maskedBefore,
                             afterPrefix = ctx.afterPrefix,
+                            previousClause = EchoPredictionContextParser.maskSensitiveForCloud(ctx.previousClause),
                             maxResults = maxResults
                         )
                     }
@@ -440,16 +441,26 @@ class EchoLlmClient(
 
         private val LEADING_BULLET_REGEX = Regex("""^\s*(?:\d+[.、)）]\s*|[-*•·]\s*)+""")
 
+        private val THINK_BLOCK_REGEX = Regex("""<think>[\s\S]*?(?:</think>|$)""", RegexOption.IGNORE_CASE)
+        private val TRAILING_PUNCT_TRIM = charArrayOf('，', ',', '。', '.', '！', '!', '？', '?', '；', ';', '：', ':', '、', ' ')
+
         fun parsePredictionLines(
             raw: String,
             beforeText: String,
             afterPrefix: String = "",
+            previousClause: String = "",
             maxResults: Int = 4
         ): List<String> {
             if (raw.isBlank() || maxResults <= 0) return emptyList()
+            val cleanedRaw = THINK_BLOCK_REGEX.replace(raw, "").trim()
+            if (cleanedRaw.isEmpty()) return emptyList()
+
             val results = LinkedHashSet<String>()
-            val pieces = raw.split('\n', '\r', '|', '；')
-            val tailWindow = beforeText.takeLast(12)
+            val pieces = cleanedRaw.split('\n', '\r', '|')
+            val trimmedBefore = beforeText.trim()
+            val strippedBefore = trimmedBefore.trimEnd(*TRAILING_PUNCT_TRIM)
+            val strippedPrev = previousClause.trim().trimEnd(*TRAILING_PUNCT_TRIM)
+            val tailWindow = strippedBefore.takeLast(24)
 
             for (piece in pieces) {
                 if (results.size >= maxResults) break
@@ -457,19 +468,26 @@ class EchoLlmClient(
                 line = line.trim('"', '\'', '“', '”', '‘', '’', '「', '」', '`', ' ')
                 if (line.isEmpty()) continue
 
-                // 去除模型偶然复读的上文末尾
-                if (tailWindow.isNotEmpty()) {
-                    var stripped = false
+                // 整句/前句等长复读直接丢弃
+                val lineNoPunct = line.trim(*TRAILING_PUNCT_TRIM)
+                if (lineNoPunct.isEmpty()) continue
+                if (strippedPrev.isNotEmpty() && lineNoPunct == strippedPrev) continue
+                if (strippedBefore.isNotEmpty() && lineNoPunct == strippedBefore) continue
+
+                // 去除模型偶然复读的上文末尾（含标点变体）
+                if (trimmedBefore.isNotEmpty() && line.startsWith(trimmedBefore)) {
+                    line = line.substring(trimmedBefore.length).trimStart(*TRAILING_PUNCT_TRIM).trim()
+                } else if (strippedBefore.isNotEmpty() && line.startsWith(strippedBefore)) {
+                    line = line.substring(strippedBefore.length).trimStart(*TRAILING_PUNCT_TRIM).trim()
+                } else if (strippedPrev.length >= 2 && line.startsWith(strippedPrev)) {
+                    line = line.substring(strippedPrev.length).trimStart(*TRAILING_PUNCT_TRIM).trim()
+                } else if (tailWindow.isNotEmpty()) {
                     for (len in tailWindow.length downTo 2) {
                         val suffix = tailWindow.takeLast(len)
-                        if (line.startsWith(suffix) && line.length > suffix.length) {
-                            line = line.substring(suffix.length).trim()
-                            stripped = true
+                        if (line.startsWith(suffix)) {
+                            line = line.substring(suffix.length).trimStart(*TRAILING_PUNCT_TRIM).trim()
                             break
                         }
-                    }
-                    if (!stripped && beforeText.isNotEmpty() && line.startsWith(beforeText) && line.length > beforeText.length) {
-                        line = line.substring(beforeText.length).trim()
                     }
                 }
 

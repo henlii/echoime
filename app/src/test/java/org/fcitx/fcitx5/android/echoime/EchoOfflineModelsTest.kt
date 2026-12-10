@@ -88,6 +88,17 @@ class EchoOfflineModelsTest {
         val fresh = RimeGrammarManager.buildPatchedYaml(null, "wanxiang-lts-zh-hans")
         assertTrue(fresh.contains("patch:"))
         assertTrue(fresh.contains("grammar/language: wanxiang-lts-zh-hans"))
+        assertTrue(fresh.contains("grammar/collocation_max_length: 6"))
+        assertTrue(fresh.contains("grammar/collocation_penalty: -14"))
+        assertTrue(fresh.contains("translator/max_homophones: 8"))
+
+        val withComment = "patch: # user custom\n  menu/page_size: 7\n"
+        val corrEnabled = RimeGrammarManager.buildPatchedSpellingCorrectionYaml(withComment, true)
+        assertTrue(corrEnabled.contains("menu/page_size: 7"))
+        assertTrue(corrEnabled.contains("translator/enable_correction: true"))
+        val corrDisabled = RimeGrammarManager.buildPatchedSpellingCorrectionYaml(corrEnabled, false)
+        assertFalse(corrDisabled.contains("translator/enable_correction: true"))
+        assertTrue(corrDisabled.contains("translator/enable_correction: false"))
 
         val withUser = """
             patch:

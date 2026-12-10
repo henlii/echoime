@@ -82,6 +82,11 @@ else
     echo "提示：未找到 app/src/main/assets/echoime/rime-ice.zip，便携包将不包含预置雾凇词库（可先运行 scripts/fetch-rime-ice.sh）。"
 fi
 
+if [ -d "$ROOT_DIR/app/src/main/assets/usr/share/opencc" ]; then
+    mkdir -p "$STAGE_DIR/rime-data/opencc"
+    cp -r "$ROOT_DIR/app/src/main/assets/usr/share/opencc/." "$STAGE_DIR/rime-data/opencc/"
+fi
+
 cat > "$STAGE_DIR/register-ime.bat" << 'EOF'
 @echo off
 cd /d "%~dp0"

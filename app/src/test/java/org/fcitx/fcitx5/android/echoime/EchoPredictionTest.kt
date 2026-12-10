@@ -209,4 +209,53 @@ class EchoPredictionTest {
             srv.stop(0)
         }
     }
+
+    @Test
+    fun mergerAndParserBlockClauseCopyAndThinkTags() {
+        val merged = EchoPredictionMerger.mergeLocal(
+            clipboard = emptyList(),
+            history = listOf("今天下雨了", "今天下雨了。", "记得带伞"),
+            colloquial = listOf("今天下雨了，", "出门小心"),
+            libime = listOf("下雨了", "早点回家"),
+            previousClause = "今天下雨了",
+            currentClause = "",
+            rawBefore = "今天下雨了，",
+            maxResults = 6
+        )
+        assertFalse(merged.contains("今天下雨了"))
+        assertFalse(merged.contains("今天下雨了。"))
+        assertFalse(merged.contains("今天下雨了，"))
+        assertFalse(merged.contains("下雨了"))
+        assertTrue(merged.contains("记得带伞"))
+        assertTrue(merged.contains("出门小心"))
+
+        val parsed = EchoLlmClient.parsePredictionLines(
+            raw = "<think>思考过程\n忽略</think>\n今天去公园。\n明天去公园；顺便散步\n<think>未闭合思考",
+            beforeText = "今天去公园，",
+            previousClause = "今天去公园",
+            maxResults = 4
+        )
+        assertFalse(parsed.any { it.contains("思考") })
+        assertFalse(parsed.contains("今天去公园。"))
+        assertEquals(listOf("明天去公园；顺便散步"), parsed)
+    }
+
+    @Test
+    fun colloquialBankAvoidsFalseSubstringMatchAndCapsResults() {
+        val bankCtx = EchoPredictionContextParser.parse("我去银行，")
+        assertTrue(EchoColloquialPhraseBank.predict(bankCtx).isEmpty())
+
+        val okCtx = EchoPredictionContextParser.parse("没问题，")
+        val okPreds = EchoColloquialPhraseBank.predict(okCtx)
+        assertFalse(okPreds.contains("没问题"))
+        assertTrue(okPreds.size <= 2)
+
+        val searchQ = EchoPredictionContextParser.parse("今天是什么日子？", scene = InputScene.SEARCH)
+        assertTrue(EchoColloquialPhraseBank.predict(searchQ).isEmpty())
+
+        val selfLoop = EchoPredictionHistoryLogic.extractRecords("今天下雨了，今天下雨了")
+        assertTrue(selfLoop.transitions.isEmpty())
+        val keys = EchoPredictionHistoryLogic.buildTransitionQueryKeys("今天天气真不错")
+        assertFalse(keys.any { it.first.length <= 2 })
+    }
 }

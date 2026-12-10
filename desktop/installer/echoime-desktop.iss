@@ -3,7 +3,7 @@
 
 #define MyAppName "EchoIME 输入法"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.4"
+  #define MyAppVersion "0.4.5"
 #endif
 #ifndef TsfSrcSha
   #define TsfSrcSha ""
@@ -47,6 +47,7 @@ Source: "..\dist\EchoIME-Windows-x64\{#MyAppExeName}"; DestDir: "{app}"; Flags: 
 Source: "..\dist\EchoIME-Windows-x64\rime.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\EchoIME-Windows-x64\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\EchoIME-Windows-x64\rime-ice.zip"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\dist\EchoIME-Windows-x64\rime-data\opencc\*"; DestDir: "{app}\rime-data\opencc"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "..\dist\EchoIME-Windows-x64\echoime-tsf-x64.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: NeedCopyTsf64
 Source: "..\dist\EchoIME-Windows-x64\echoime-tsf-x86.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: NeedCopyTsf86
 Source: "..\dist\EchoIME-Windows-x64\tsf.sha256"; DestDir: "{app}"; Flags: ignoreversion; Check: NeedWriteTsfSha

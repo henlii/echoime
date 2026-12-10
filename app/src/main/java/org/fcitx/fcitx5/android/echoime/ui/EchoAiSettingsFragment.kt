@@ -41,6 +41,7 @@ import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelManager
 import org.fcitx.fcitx5.android.echoime.ai.EchoOnlineEndpointKind
 import org.fcitx.fcitx5.android.echoime.ai.EchoOnlinePresetStore
 import org.fcitx.fcitx5.android.echoime.ai.EchoPredictionHistoryStore
+import org.fcitx.fcitx5.android.echoime.rime.RimeGrammarManager
 import org.fcitx.fcitx5.android.echoime.voice.EchoOfflineAsrClient
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
 import org.fcitx.fcitx5.android.ui.main.modified.MySwitchPreference
@@ -246,6 +247,99 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
             }
 
             addHelpCategory(R.string.echo_pred_category, EchoHelpCatalog.SMART_PREDICTION) {
+                Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "拼音方案"
+                    val currentId = RimeGrammarManager.readActiveSchema()
+                    summary = RimeGrammarManager.SUPPORTED_SCHEMAS.firstOrNull { it.id == currentId }?.label ?: "全拼（雾凇拼音）"
+                    setOnPreferenceClickListener { pref ->
+                        val options = RimeGrammarManager.SUPPORTED_SCHEMAS
+                        val labels = options.map { it.label }.toTypedArray()
+                        val cur = RimeGrammarManager.readActiveSchema()
+                        val checkedIdx = options.indexOfFirst { it.id == cur }.coerceAtLeast(0)
+                        AlertDialog.Builder(ctx)
+                            .setTitle("选择拼音方案")
+                            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                                val chosen = options[which]
+                                dialog.dismiss()
+                                pref.summary = chosen.label
+                                viewLifecycleOwner.lifecycleScope.launch {
+                                    val fuzzy = withContext(Dispatchers.IO) { RimeGrammarManager.readFuzzyFlags() }
+                                    val res = withContext(Dispatchers.IO) {
+                                        RimeGrammarManager.applySchemaAndFuzzyAndDeploy(chosen.id, fuzzy)
+                                    }
+                                    if (res.isSuccess) {
+                                        ctx.toast("已切换为 ${chosen.label}")
+                                    } else {
+                                        ctx.toast("切换方案失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                                    }
+                                }
+                            }
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .show()
+                        true
+                    }
+                }.also { addPreference(it) }
+
+                Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "模糊音设置"
+                    val initCount = RimeGrammarManager.readFuzzyFlags().size
+                    summary = if (initCount == 0) "未开启" else "已开启 $initCount 组模糊音"
+                    setOnPreferenceClickListener { pref ->
+                        val pairs = RimeGrammarManager.FUZZY_PAIRS
+                        val labels = pairs.map { it.label }.toTypedArray()
+                        val curSet = RimeGrammarManager.readFuzzyFlags().toMutableSet()
+                        val checked = BooleanArray(pairs.size) { pairs[it].key in curSet }
+                        AlertDialog.Builder(ctx)
+                            .setTitle("模糊音设置")
+                            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                                if (isChecked) curSet.add(pairs[which].key) else curSet.remove(pairs[which].key)
+                            }
+                            .setPositiveButton(android.R.string.ok) { _, _ ->
+                                pref.summary = if (curSet.isEmpty()) "未开启" else "已开启 ${curSet.size} 组模糊音"
+                                viewLifecycleOwner.lifecycleScope.launch {
+                                    val schema = withContext(Dispatchers.IO) { RimeGrammarManager.readActiveSchema() }
+                                    val res = withContext(Dispatchers.IO) {
+                                        RimeGrammarManager.applySchemaAndFuzzyAndDeploy(schema, curSet)
+                                    }
+                                    if (res.isSuccess) {
+                                        ctx.toast("模糊音设置已生效")
+                                    } else {
+                                        ctx.toast("保存模糊音失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                                    }
+                                }
+                            }
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .show()
+                        true
+                    }
+                }.also { addPreference(it) }
+
+                MySwitchPreference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "智能拼写纠错"
+                    summary = "自动纠正拼音相邻误触键与字母错序（写入 Rime 配置并重新部署）"
+                    isChecked = voicePrefs.spellingCorrectionEnabled.getValue()
+                    setOnPreferenceChangeListener { _, newValue ->
+                        val enabled = newValue as? Boolean ?: return@setOnPreferenceChangeListener false
+                        voicePrefs.spellingCorrectionEnabled.setValue(enabled)
+                        viewLifecycleOwner.lifecycleScope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                RimeGrammarManager.setSpellingCorrectionAndDeploy(enabled)
+                            }
+                            if (res.isSuccess) {
+                                ctx.toast(if (enabled) "已开启智能拼写纠错" else "已关闭智能拼写纠错")
+                            } else {
+                                ctx.toast("更新拼写纠错失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                            }
+                        }
+                        true
+                    }
+                }.also { addPreference(it) }
                 addSwitchPref(
                     title = R.string.echo_local_prediction,
                     summary = R.string.echo_local_prediction_summary,

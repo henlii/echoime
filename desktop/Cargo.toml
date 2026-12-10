@@ -3,7 +3,7 @@ members = ["core"]
 
 [package]
 name = "echoime-companion"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "EchoIME desktop app with native Slint UI, Weasel appearance & Wanxiang grammar, online/offline ASR & LLM AI assistant, Rime WebDAV sync, SyncClipboard, and file transfer"

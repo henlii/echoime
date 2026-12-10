@@ -17,6 +17,10 @@ pub enum ImeUiCommand {
         index: usize,
         label: String,
     },
+    DeleteCandidate {
+        session_id: u64,
+        index: usize,
+    },
     ChangePage {
         session_id: u64,
         backward: bool,
@@ -1586,6 +1590,24 @@ mod win_impl {
                                 });
                             }
                             _ => {}
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                let px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                UI_STATE.with(|cell| {
+                    if let Some(ref st) = *cell.borrow() {
+                        let Some(ref ev) = st.last_event else {
+                            return;
+                        };
+                        if let CandHit::Candidate(idx) = hit_test_cand(st, px, py) {
+                            send_cmd(ImeUiCommand::DeleteCandidate {
+                                session_id: ev.session_id,
+                                index: idx,
+                            });
                         }
                     }
                 });

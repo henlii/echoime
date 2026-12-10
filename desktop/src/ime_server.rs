@@ -122,6 +122,18 @@ impl BuiltinImeHandle {
             .map(|g| g.current_ascii_mode())
             .unwrap_or(false)
     }
+
+    pub fn apply_input_behavior(
+        &self,
+        emoji_enabled: bool,
+        auto_space_cn_en: bool,
+        remember_app_mode: bool,
+    ) {
+        if let Ok(mut guard) = self.router.lock() {
+            guard.set_input_behavior(emoji_enabled, auto_space_cn_en);
+            guard.set_remember_app_mode(remember_app_mode);
+        }
+    }
 }
 
 /// 从当前应用状态构造 IME 浮窗偏好快照。
@@ -208,7 +220,13 @@ pub fn try_start_builtin_ime(
         }
     };
 
-    let router = Arc::new(Mutex::new(IpcRouter::new(engine)));
+    let mut ipc_router = IpcRouter::new(engine);
+    {
+        let cfg = state.config.read().unwrap();
+        ipc_router.set_input_behavior(cfg.ime_emoji_enabled, cfg.ime_auto_space_cn_en);
+        ipc_router.set_remember_app_mode(cfg.ime_remember_app_mode);
+    }
+    let router = Arc::new(Mutex::new(ipc_router));
     let busy_maint = Arc::new(AtomicBool::new(false));
     let last_input_ms = Arc::new(AtomicU64::new(0));
     let is_composing = Arc::new(AtomicBool::new(false));
@@ -276,6 +294,13 @@ fn handle_ime_ui_commands(
                     platform::send_single_vk(vk);
                 }
             }
+            ImeUiCommand::DeleteCandidate { session_id, index } => {
+                if let Ok(mut guard) = router.lock() {
+                    if let Some(ev) = guard.delete_candidate_on_current_page(session_id, index) {
+                        candidate_window::push_render_event(ev);
+                    }
+                }
+            }
             ImeUiCommand::ChangePage {
                 session_id,
                 backward,
@@ -293,6 +318,7 @@ fn handle_ime_ui_commands(
             ImeUiCommand::ToggleAsciiMode => {
                 if let Ok(mut guard) = router.lock() {
                     let ev = guard.toggle_option_focused("ascii_mode");
+                    guard.record_current_app_ascii(ev.status.is_ascii_mode);
                     candidate_window::push_render_event(ev);
                 }
             }
@@ -418,6 +444,45 @@ fn nonblocking_maint_response(req: &IpcRequest) -> IpcResponse {
         | IpcRequest::FocusOut { .. }
         | IpcRequest::UpdateCaret { .. }
         | IpcRequest::ShowContextMenu { .. } => IpcResponse::Ok,
+    }
+}
+
+#[cfg(windows)]
+fn foreground_process_name() -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if hproc.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(hproc);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
     }
 }
 
@@ -583,7 +648,11 @@ fn run_windows_pipe_server(
                         | IpcRequest::ClearComposition { .. }
                         | IpcRequest::CommitComposition { .. }
                 );
-                let (resp, ui_ev) = if busy.load(Ordering::Acquire) {
+                let focus_in_sid = match req {
+                    IpcRequest::FocusIn { session_id, .. } => Some(session_id),
+                    _ => None,
+                };
+                let (mut resp, mut ui_ev) = if busy.load(Ordering::Acquire) {
                     match r.try_lock() {
                         Ok(mut guard) => guard.handle(req),
                         Err(TryLockError::WouldBlock) => (nonblocking_maint_response(&req), None),
@@ -605,6 +674,25 @@ fn run_windows_pipe_server(
                         ),
                     }
                 };
+                if !busy.load(Ordering::Acquire) {
+                    if let Some(sid) = focus_in_sid {
+                        if let Some(app_name) = foreground_process_name() {
+                            if let Ok(mut guard) = r.try_lock() {
+                                if let Some(app_ev) = guard.sync_foreground_app(sid, &app_name) {
+                                    resp = IpcResponse::State {
+                                        context: app_ev.context.clone(),
+                                        status: app_ev.status.clone(),
+                                    };
+                                    ui_ev = Some(app_ev);
+                                }
+                            }
+                        }
+                    } else if let Some(ref ev) = ui_ev {
+                        if let Ok(mut guard) = r.try_lock() {
+                            guard.record_current_app_ascii(ev.status.is_ascii_mode);
+                        }
+                    }
+                }
                 if clear_comp {
                     comp.store(false, Ordering::Release);
                 } else if let Some(ref ev) = ui_ev {

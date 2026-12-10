@@ -161,6 +161,9 @@ export default function App() {
   const [wizardStep, setWizardStep] = useState(0);
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
   const toastIdRef = useRef(0);
+  const [phraseCode, setPhraseCode] = useState("");
+  const [phraseText, setPhraseText] = useState("");
+  const [phraseWeight, setPhraseWeight] = useState("100");
   const [aiInput, setAiInput] = useState("");
   const [aiOutput, setAiOutput] = useState("");
   const [aiStyle, setAiStyle] = useState("auto");
@@ -248,6 +251,29 @@ export default function App() {
       pageCommaPeriod: merged.pageCommaPeriod,
       tradToggleHotkey: merged.tradToggleHotkey,
       punctToggleHotkey: merged.punctToggleHotkey,
+    });
+  };
+
+  const saveInputSettings = async (override?: Partial<DesktopConfig>) => {
+    if (!cfg) return;
+    const merged = { ...cfg, ...(override ?? {}) };
+    setCfg(merged);
+    await invoke("save_input_settings", {
+      inputSchema: merged.inputSchema,
+      enableCorrection: merged.enableCorrection,
+      imeEmojiEnabled: merged.imeEmojiEnabled,
+      imeAutoSpaceCnEn: merged.imeAutoSpaceCnEn,
+      imeRememberAppMode: merged.imeRememberAppMode,
+      offlinePrivacyMode: merged.offlinePrivacyMode,
+      fuzzyZhChSh: merged.fuzzyZhChSh,
+      fuzzyLN: merged.fuzzyLN,
+      fuzzyFH: merged.fuzzyFH,
+      fuzzyRL: merged.fuzzyRL,
+      fuzzyAnAng: merged.fuzzyAnAng,
+      fuzzyEnEng: merged.fuzzyEnEng,
+      fuzzyInIng: merged.fuzzyInIng,
+      fuzzyIanIang: merged.fuzzyIanIang,
+      fuzzyUanUang: merged.fuzzyUanUang,
     });
   };
 
@@ -388,7 +414,7 @@ export default function App() {
                 <div className="rounded-lg bg-[#F8FAFC] dark:bg-[#242832] p-3.5 text-[12.5px] text-[#4B5563] dark:text-[#D1D5DB] space-y-1.5 leading-relaxed">
                   <div>1. 按 <kbd className="px-1.5 py-0.5 rounded bg-white dark:bg-[#1E2128] border border-[#E5E7EB] dark:border-[#343946] text-[11.5px]">Win + Space</kbd> 切换到「EchoIME 输入法」。</div>
                   <div>2. 任务栏右下角会显示钴蓝「中」或石板灰「英」图标：左键切中英，右键打开全部菜单。</div>
-                  <div>3. 悬浮工具条上的每个按钮都支持悬停提示，点击右侧「…」也可快速展开菜单。</div>
+                  <div>3. 右键候选词可直接删除误学错词；已默认开启智能拼写纠错与按应用记住中英文状态。</div>
                 </div>
                 <div className="flex gap-2">
                   <PillButton
@@ -447,6 +473,52 @@ export default function App() {
                   />
                 </SettingRow>
               </SettingCard>
+              {(() => {
+                const hans = snap.grammarModels.find((m) => m.id === "rime_wanxiang_lts_zh_hans");
+                if (!hans) return null;
+                const dl = snap.modelDownload;
+                return (
+                  <SettingCard
+                    title="推荐增强：万象简体语法模型"
+                    subtitle="显著提升长句首选准确度（约 364 MB，下载后自动启用）"
+                  >
+                    <SettingRow
+                      label={hans.name}
+                      desc={
+                        dl
+                          ? `${dl.stage} (${Math.round((dl.downloadedBytes / Math.max(dl.totalBytes, 1)) * 100)}%)`
+                          : hans.active
+                            ? "已启用，长句语境重排生效中"
+                            : hans.installed
+                              ? "已下载，点击即可启用"
+                              : "未安装 · 已默认开启智能拼写纠错"
+                      }
+                    >
+                      {dl ? (
+                        <PillButton onClick={() => invoke("cancel_model_download")}>
+                          取消下载
+                        </PillButton>
+                      ) : hans.active ? (
+                        <StatusBadge ok label="已启用" />
+                      ) : hans.installed ? (
+                        <PillButton
+                          variant="primary"
+                          onClick={() => invoke("activate_model", { id: hans.id })}
+                        >
+                          立即启用
+                        </PillButton>
+                      ) : (
+                        <PillButton
+                          variant="primary"
+                          onClick={() => invoke("download_model", { id: hans.id })}
+                        >
+                          一键下载并启用
+                        </PillButton>
+                      )}
+                    </SettingRow>
+                  </SettingCard>
+                );
+              })()}
             </div>
           )}
 
@@ -576,6 +648,7 @@ export default function App() {
     badge?: boolean;
   }[] = [
     { id: "appearance", label: "常用与外观", icon: Palette },
+    { id: "input", label: "输入与常用语", icon: Sparkles },
     { id: "models", label: "模型配置", icon: Cpu },
     { id: "voice", label: "语音与快捷键", icon: Mic },
     { id: "ai", label: "AI 助手", icon: Wand2 },
@@ -869,7 +942,190 @@ export default function App() {
             </>
           )}
 
-          {/* Tab 2: 模型与服务商（独立 Provider 配置页） */}
+          {/* Tab 2: 输入与常用语（参考微信输入法） */}
+          {tab === "input" && (
+            <>
+              <SettingCard
+                title="输入方案与智能辅助"
+                subtitle="支持全拼与主流双拼方案，修改方案后趁空闲自动静默生效"
+              >
+                <SettingRow label="拼音输入方案" desc="切换全拼或双拼方案（雾凇拼音词库）">
+                  <SelectInput
+                    value={cfg.inputSchema || "rime_ice"}
+                    onChange={(v) => saveInputSettings({ inputSchema: v })}
+                    options={[
+                      { value: "rime_ice", label: "雾凇全拼（默认）" },
+                      { value: "double_pinyin_flypy", label: "小鹤双拼" },
+                      { value: "double_pinyin", label: "自然码双拼" },
+                      { value: "double_pinyin_mspy", label: "微软双拼" },
+                      { value: "double_pinyin_sogou", label: "搜狗双拼" },
+                      { value: "double_pinyin_abc", label: "智能 ABC 双拼" },
+                      { value: "double_pinyin_jiajia", label: "拼音加加双拼" },
+                      { value: "double_pinyin_ziguang", label: "紫光双拼" },
+                    ]}
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="Emoji 表情联想候选"
+                  desc="打「哈哈」「加油」等词汇时在候选中提示对应 Emoji"
+                >
+                  <ToggleSwitch
+                    checked={cfg.imeEmojiEnabled}
+                    onChange={(v) => saveInputSettings({ imeEmojiEnabled: v })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="中英文之间自动加空格"
+                  desc="连续输入中文与英文/数字时自动补一个半角空格"
+                >
+                  <ToggleSwitch
+                    checked={cfg.imeAutoSpaceCnEn}
+                    onChange={(v) => saveInputSettings({ imeAutoSpaceCnEn: v })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="单机纯离线隐私模式"
+                  desc="开启后暂停云同步与后台联网检查，仅保留本地打字与离线语音"
+                >
+                  <ToggleSwitch
+                    checked={cfg.offlinePrivacyMode}
+                    onChange={(v) => saveInputSettings({ offlinePrivacyMode: v })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="智能拼写纠错"
+                  desc="自动纠正全拼/双拼中的相邻误触键与字母错序（开启后静默生效）"
+                >
+                  <ToggleSwitch
+                    checked={cfg.enableCorrection !== false}
+                    onChange={(v) => saveInputSettings({ enableCorrection: v })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="按应用记住中英文状态"
+                  desc="终端与代码编辑器首次默认英文，手动切换后按程序自动记忆"
+                >
+                  <ToggleSwitch
+                    checked={cfg.imeRememberAppMode !== false}
+                    onChange={(v) => saveInputSettings({ imeRememberAppMode: v })}
+                  />
+                </SettingRow>
+              </SettingCard>
+
+              <CollapsibleSection
+                title="模糊音设置"
+                subtitle="勾选易混淆的声母/韵母对，开启后自动写入雾凇拼音规则"
+              >
+                <div className="p-5 grid grid-cols-3 gap-2.5 text-[13px]">
+                  {(
+                    [
+                      ["fuzzyZhChSh", "z/c/s ↔ zh/ch/sh"],
+                      ["fuzzyLN", "l ↔ n"],
+                      ["fuzzyFH", "f ↔ h"],
+                      ["fuzzyRL", "r ↔ l"],
+                      ["fuzzyAnAng", "an ↔ ang"],
+                      ["fuzzyEnEng", "en ↔ eng"],
+                      ["fuzzyInIng", "in ↔ ing"],
+                      ["fuzzyIanIang", "ian ↔ iang"],
+                      ["fuzzyUanUang", "uan ↔ uang"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <label
+                      key={key}
+                      className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#F8FAFC] dark:bg-[#242832] border border-[#ECEEF2] dark:border-[#2E3340] cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={!!cfg[key]}
+                        onChange={(e) => saveInputSettings({ [key]: e.target.checked })}
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
+              </CollapsibleSection>
+
+              <SettingCard
+                title="自定义常用语"
+                subtitle="为邮箱、地址、常用回复设置简码，打简码直接置顶出候选（全拼与双拼通用）"
+              >
+                <div className="p-5 space-y-3">
+                  <div className="grid grid-cols-[120px_1fr_84px_auto] gap-2 items-center">
+                    <TextInput
+                      value={phraseCode}
+                      onChange={setPhraseCode}
+                      placeholder="简码（如 yx）"
+                    />
+                    <TextInput
+                      value={phraseText}
+                      onChange={setPhraseText}
+                      placeholder="常用语内容（如 user@example.com）"
+                    />
+                    <TextInput
+                      value={phraseWeight}
+                      onChange={setPhraseWeight}
+                      placeholder="权重 100"
+                    />
+                    <PillButton
+                      variant="primary"
+                      disabled={!phraseCode.trim() || !phraseText.trim()}
+                      onClick={async () => {
+                        const next = [
+                          ...(snap.customPhrases ?? []),
+                          {
+                            id: `p_${Date.now()}`,
+                            code: phraseCode.trim().toLowerCase(),
+                            text: phraseText.trim(),
+                            weight: Math.max(1, Number(phraseWeight) || 100),
+                          },
+                        ];
+                        await invoke("save_custom_phrases", { phrases: next });
+                        setPhraseCode("");
+                        setPhraseText("");
+                      }}
+                    >
+                      添加
+                    </PillButton>
+                  </div>
+
+                  {(snap.customPhrases ?? []).length === 0 ? (
+                    <div className="text-[12.5px] text-[#9CA3AF] py-3 text-center">
+                      暂无自定义常用语，填写上方简码与内容即可添加
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[#F1F3F6] dark:divide-[#262A34] rounded-lg border border-[#ECEEF2] dark:border-[#2B2F3A]">
+                      {(snap.customPhrases ?? []).map((p) => (
+                        <div
+                          key={p.id}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-[13px]"
+                        >
+                          <div className="min-w-0 flex-1 flex items-center gap-2.5">
+                            <span className="shrink-0 px-2 py-0.5 rounded bg-[#EFF6FF] dark:bg-[#1E293B] text-[#2563EB] dark:text-[#60A5FA] font-mono text-[12px]">
+                              {p.code}
+                            </span>
+                            <span className="truncate">{p.text}</span>
+                          </div>
+                          <PillButton
+                            variant="danger"
+                            onClick={async () => {
+                              const next = (snap.customPhrases ?? []).filter(
+                                (item) => item.id !== p.id
+                              );
+                              await invoke("save_custom_phrases", { phrases: next });
+                            }}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </PillButton>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </SettingCard>
+            </>
+          )}
+
+          {/* Tab 3: 模型配置 */}
           {tab === "models" && (
             <ModelsView
               snap={snap}

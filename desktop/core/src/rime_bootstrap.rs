@@ -67,6 +67,28 @@ patch:
         report.created_default_custom = true;
     }
 
+    let ice_custom = user_dir.join("rime_ice.custom.yaml");
+    if !ice_custom.is_file() {
+        let yaml = "patch:\n  \"translator/enable_correction\": true\n";
+        fs::write(&ice_custom, yaml.as_bytes())
+            .map_err(|e| format!("写入 rime_ice.custom.yaml 失败：{e}"))?;
+    } else if let Ok(existing) = fs::read_to_string(&ice_custom) {
+        if !existing.contains("translator/enable_correction") {
+            let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+            if let Some(idx) = lines.iter().position(|l| {
+                let t = l.trim();
+                t == "patch:" || t.starts_with("patch: #") || t.starts_with("patch:#")
+            }) {
+                lines.insert(idx + 1, "  \"translator/enable_correction\": true".to_string());
+            } else {
+                lines.push("patch:".to_string());
+                lines.push("  \"translator/enable_correction\": true".to_string());
+            }
+            let updated = format!("{}\n", lines.join("\n").trim_end());
+            let _ = fs::write(&ice_custom, updated.as_bytes());
+        }
+    }
+
     let installation_yaml = user_dir.join("installation.yaml");
     if !installation_yaml.is_file() {
         let safe_id = if device_id.trim().is_empty() {
@@ -158,6 +180,21 @@ mod tests {
         assert!(fs::read_to_string(user_dir.join("installation.yaml"))
             .unwrap()
             .contains("pc-echo-01"));
+
+        assert!(fs::read_to_string(user_dir.join("rime_ice.custom.yaml"))
+            .unwrap()
+            .contains("translator/enable_correction"));
+
+        // 老用户已有 rime_ice.custom.yaml 且无 enable_correction 时自动补齐
+        fs::write(
+            user_dir.join("rime_ice.custom.yaml"),
+            "patch:\n  grammar/language: wanxiang-lts-zh-hans\n",
+        )
+        .unwrap();
+        bootstrap_rime_user_dir(&user_dir, &sync_dir, "pc-echo-01", Some(&good_zip)).unwrap();
+        let migrated = fs::read_to_string(user_dir.join("rime_ice.custom.yaml")).unwrap();
+        assert!(migrated.contains("grammar/language: wanxiang-lts-zh-hans"));
+        assert!(migrated.contains("translator/enable_correction"));
 
         // 二次引导幂等不重复解压
         let report2 =

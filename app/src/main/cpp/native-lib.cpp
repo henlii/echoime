@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 
 #include <cmath>
+#include <deque>
 #include <memory>
 #include <future>
 #include <fstream>
@@ -1342,20 +1343,11 @@ public:
             }
         };
 
+        if (afterPunctuation) {
+            return results;
+        }
         try {
-            appendCandidates(predictBeamPhrasesLocked(tokens, afterPunctuation, maxResults));
-            if (results.size() < 4 && chars.size() >= 2) {
-                std::string suffix2 = chars[chars.size() - 2] + chars[chars.size() - 1];
-                if (suffix2 != lastToken) {
-                    appendCandidates(predictBeamPhrasesLocked({suffix2}, afterPunctuation, maxResults));
-                }
-            }
-            if (results.size() < 4) {
-                const std::string &suffix1 = chars.back();
-                if (suffix1 != lastToken) {
-                    appendCandidates(predictBeamPhrasesLocked({suffix1}, afterPunctuation, maxResults));
-                }
-            }
+            appendCandidates(predictBeamPhrasesLocked(tokens, false, maxResults));
         } catch (const std::exception &e) {
             FCITX_WARN() << "EchoLocalPredictor predict failed: " << e.what();
         }
@@ -1507,11 +1499,16 @@ private:
             const std::vector<std::string> &tokens,
             bool afterPunctuation,
             size_t maxResults) {
-        libime::State baseState = afterPunctuation ? model_->beginState() : model_->nullState();
+        if (afterPunctuation || tokens.empty()) {
+            return {};
+        }
+        // std::deque 保证引用/指针地址稳定，避免 libime::State 持有已析构栈上 WordNode 的悬空指针（UAF）
+        std::deque<libime::WordNode> nodePool;
+        libime::State baseState = model_->nullState();
         for (const auto &tok : tokens) {
             libime::State nextState;
-            libime::WordNode node(tok, model_->index(tok));
-            model_->score(baseState, node, nextState);
+            nodePool.emplace_back(tok, model_->index(tok));
+            model_->score(baseState, nodePool.back(), nextState);
             baseState = nextState;
         }
 
@@ -1525,7 +1522,7 @@ private:
         std::vector<BeamHyp> beam1;
 
         for (const auto &[w1, s1Score] : step1Raw) {
-            if (isInvalidToken(w1) || w1 == lastInputToken) {
+            if (isInvalidToken(w1) || w1 == lastInputToken || isNoiseStandaloneParticle(w1)) {
                 continue;
             }
             const size_t c1 = countUtf8Chars(w1);
@@ -1533,12 +1530,11 @@ private:
                 continue;
             }
             libime::State nextState;
-            libime::WordNode node(w1, model_->index(w1));
-            model_->score(baseState, node, nextState);
+            nodePool.emplace_back(w1, model_->index(w1));
+            model_->score(baseState, nodePool.back(), nextState);
 
-            if (!isNoiseStandaloneParticle(w1) && !isBadEndingParticle(w1)) {
-                float bonus = (c1 >= 2 && c1 <= 6) ? 0.35f : 0.0f;
-                rankedOut.emplace_back(w1, s1Score + bonus);
+            if (!isBadEndingParticle(w1)) {
+                rankedOut.emplace_back(w1, s1Score);
             }
             if (beam1.size() < 5 && c1 <= 4) {
                 beam1.push_back(BeamHyp{w1, w1, nextState, s1Score, 1, c1});
@@ -1559,14 +1555,15 @@ private:
                     continue;
                 }
                 libime::State nextState;
-                libime::WordNode node(w2, model_->index(w2));
-                model_->score(h1.state, node, nextState);
+                nodePool.emplace_back(w2, model_->index(w2));
+                model_->score(h1.state, nodePool.back(), nextState);
 
                 std::string phrase = h1.text + w2;
                 float total = h1.totalScore + s2Score;
                 if (!isBadEndingParticle(w2)) {
-                    float norm = total / std::pow(2.0f, 0.72f) + 0.35f;
-                    rankedOut.emplace_back(phrase, norm);
+                    float avgScore = total / 2.0f;
+                    float bonus = (avgScore >= -3.0f) ? 0.08f : 0.0f;
+                    rankedOut.emplace_back(phrase, avgScore + bonus);
                 }
                 if (c2 <= 4 && beam2.size() < 4) {
                     beam2.push_back(BeamHyp{std::move(phrase), w2, nextState, total, 2, c2});
@@ -1591,8 +1588,8 @@ private:
                 }
                 std::string phrase = h2.text + w3;
                 float total = h2.totalScore + s3Score;
-                float norm = total / std::pow(3.0f, 0.72f) + 0.35f;
-                rankedOut.emplace_back(std::move(phrase), norm);
+                float avgScore = total / 3.0f;
+                rankedOut.emplace_back(std::move(phrase), avgScore);
                 if (++expanded >= 2) {
                     break;
                 }

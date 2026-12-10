@@ -183,7 +183,9 @@ pub(crate) fn compute_local_rime_fingerprint(rime_user_dir: &Path) -> Option<Str
                 }
             }
         } else if path.is_file()
-            && (lower_name.ends_with(".custom.yaml") || lower_name.ends_with(".dict.yaml"))
+            && (lower_name.ends_with(".custom.yaml")
+                || lower_name.ends_with(".dict.yaml")
+                || lower_name == "custom_phrase.txt")
         {
             let Ok(meta) = fs::metadata(&path) else {
                 continue;
@@ -247,6 +249,67 @@ pub fn run_weasel_sync(deployer_path: &str) -> Result<bool, String> {
         return Err(format!("WeaselDeployer /sync 退出码异常：{status}"));
     }
     thread::sleep(Duration::from_millis(1500));
+    Ok(true)
+}
+
+/// 合并他机同步来的 `custom_phrase.txt` 到本机目标文件（按 `(text, code)` 去重，保留本机表头与已有条目）。
+pub fn merge_custom_phrase_file(target: &Path, incoming: &Path) -> Result<bool, String> {
+    if !incoming.is_file() {
+        return Ok(false);
+    }
+    let inc_raw = fs::read_to_string(incoming)
+        .map_err(|e| format!("读取远端常用语失败：{e}"))?;
+    let mut existing_raw = if target.is_file() {
+        fs::read_to_string(target).unwrap_or_default()
+    } else {
+        "# Rime table\n# coding: utf-8\n#@/db_name\tcustom_phrase.txt\n#@/db_type\ttabledb\n# 此行之后不能写注释\n".to_string()
+    };
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    for line in existing_raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let mut parts = t.split('\t');
+        if let (Some(text), Some(code)) = (parts.next(), parts.next()) {
+            seen.insert((text.trim().to_string(), code.trim().to_string()));
+        }
+    }
+    let mut added = false;
+    let mut append_buf = String::new();
+    for line in inc_raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let mut parts = t.split('\t');
+        let (Some(text), Some(code)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let key = (text.trim().to_string(), code.trim().to_string());
+        if key.0.is_empty() || key.1.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        append_buf.push_str(t);
+        append_buf.push('\n');
+        added = true;
+    }
+    if !added {
+        return Ok(false);
+    }
+    if !existing_raw.ends_with('\n') && !existing_raw.is_empty() {
+        existing_raw.push('\n');
+    }
+    existing_raw.push_str(&append_buf);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 Rime 目录失败：{e}"))?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", target.to_string_lossy()));
+    fs::write(&tmp, existing_raw.as_bytes()).map_err(|e| format!("写入常用语临时文件失败：{e}"))?;
+    if target.exists() {
+        let _ = fs::remove_file(target);
+    }
+    fs::rename(&tmp, target).map_err(|e| format!("替换常用语文件失败：{e}"))?;
     Ok(true)
 }
 
@@ -324,6 +387,11 @@ pub fn sync_rime_webdav_with_hook(
                 continue;
             }
             let (_, _meta) = client.download_to_file(&cache_key, &local_target, MAX_RIME_FILE_BYTES)?;
+            if entry.name.eq_ignore_ascii_case("custom_phrase.txt") {
+                if let Some(ref rdir) = resolve_rime_user_dir(sync_root) {
+                    let _ = merge_custom_phrase_file(&rdir.join("custom_phrase.txt"), &local_target);
+                }
+            }
             state.downloaded.insert(
                 cache_key,
                 DownloadedRecord {
@@ -388,7 +456,13 @@ pub fn sync_rime_webdav_with_hook(
         }
     }
 
-    // 3. MKCOL <selfId>/ 并增量上传本机导出文件
+    // 3. MKCOL <selfId>/ 并增量上传本机导出文件（附带同步 custom_phrase.txt）
+    if let Some(ref rdir) = rime_user_dir {
+        let local_cp = rdir.join("custom_phrase.txt");
+        if local_cp.is_file() {
+            let _ = fs::copy(&local_cp, self_dir.join("custom_phrase.txt"));
+        }
+    }
     let mk_meta = client.mkcol(self_id)?;
     let mut last_endpoint = mk_meta.endpoint;
     let mut last_used_backup = mk_meta.used_backup;

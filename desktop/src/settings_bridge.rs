@@ -382,6 +382,10 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "imeShowFloatingBar": cfg.ime_show_floating_bar,
         "imeShowModePill": cfg.ime_show_mode_pill,
         "onboardingCompleted": cfg.onboarding_completed,
+        "imeEmojiEnabled": cfg.ime_emoji_enabled,
+        "imeAutoSpaceCnEn": cfg.ime_auto_space_cn_en,
+        "imeRememberAppMode": cfg.ime_remember_app_mode,
+        "offlinePrivacyMode": cfg.offline_privacy_mode,
         "autoUpdate": cfg.auto_update,
         "updateManifestUrl": cfg.update_manifest_url,
         "skippedUpdateVersion": cfg.skipped_update_version,
@@ -396,6 +400,17 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "pageCommaPeriod": wcfg.page_comma_period,
         "tradToggleHotkey": wcfg.trad_toggle_hotkey,
         "punctToggleHotkey": wcfg.punct_toggle_hotkey,
+        "inputSchema": wcfg.input_schema,
+        "fuzzyZhChSh": wcfg.fuzzy_zh_ch_sh,
+        "fuzzyLN": wcfg.fuzzy_l_n,
+        "fuzzyFH": wcfg.fuzzy_f_h,
+        "fuzzyRL": wcfg.fuzzy_r_l,
+        "fuzzyAnAng": wcfg.fuzzy_an_ang,
+        "fuzzyEnEng": wcfg.fuzzy_en_eng,
+        "fuzzyInIng": wcfg.fuzzy_in_ing,
+        "fuzzyIanIang": wcfg.fuzzy_ian_iang,
+        "fuzzyUanUang": wcfg.fuzzy_uan_uang,
+        "enableCorrection": wcfg.enable_correction,
     });
 
     json!({
@@ -436,6 +451,7 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "updateStatus": update_status,
         "updateDownload": update_dl,
         "providers": providers_json,
+        "customPhrases": cfg.custom_phrases,
         "configuredModels": configured_models_json,
         "providerTemplates": provider_templates_json,
         "selectedLlmModelId": cfg.selected_llm_model_id,
@@ -701,6 +717,132 @@ pub fn handle_command(
                 });
             }
             push_toast("外观设置已保存并立即生效");
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "save_input_settings" => {
+            let rime_dir = active_rime_user_dir(&state);
+            let old_wcfg = load_weasel_config(&rime_dir);
+            let mut wcfg = old_wcfg.clone();
+            if let Some(v) = str_field(&payload, "inputSchema") {
+                wcfg.input_schema = v;
+            }
+            if let Some(v) = bool_field(&payload, "fuzzyZhChSh") {
+                wcfg.fuzzy_zh_ch_sh = v;
+            }
+            if let Some(v) = bool_field(&payload, "fuzzyLN") {
+                wcfg.fuzzy_l_n = v;
+            }
+            if let Some(v) = bool_field(&payload, "fuzzyFH") {
+                wcfg.fuzzy_f_h = v;
+            }
+            if let Some(v) = bool_field(&payload, "fuzzyRL") {
+                wcfg.fuzzy_r_l = v;
+            }
+            if let Some(v) = bool_field(&payload, "fuzzyAnAng") {
+                wcfg.fuzzy_an_ang = v;
+            }
+            if let Some(v) = bool_field(&payload, "fuzzyEnEng") {
+                wcfg.fuzzy_en_eng = v;
+            }
+            if let Some(v) = bool_field(&payload, "fuzzyInIng") {
+                wcfg.fuzzy_in_ing = v;
+            }
+            if let Some(v) = bool_field(&payload, "fuzzyIanIang") {
+                wcfg.fuzzy_ian_iang = v;
+            }
+            if let Some(v) = bool_field(&payload, "fuzzyUanUang") {
+                wcfg.fuzzy_uan_uang = v;
+            }
+            if let Some(v) = bool_field(&payload, "enableCorrection") {
+                wcfg.enable_correction = v;
+            }
+            let (emoji_on, auto_space, remember_app, offline_on) = {
+                let mut cfg = state.config.write().unwrap();
+                if let Some(v) = bool_field(&payload, "imeEmojiEnabled") {
+                    cfg.ime_emoji_enabled = v;
+                }
+                if let Some(v) = bool_field(&payload, "imeAutoSpaceCnEn") {
+                    cfg.ime_auto_space_cn_en = v;
+                }
+                if let Some(v) = bool_field(&payload, "imeRememberAppMode") {
+                    cfg.ime_remember_app_mode = v;
+                }
+                if let Some(v) = bool_field(&payload, "offlinePrivacyMode") {
+                    cfg.offline_privacy_mode = v;
+                }
+                cfg.save_atomic(&state.config_path)?;
+                (
+                    cfg.ime_emoji_enabled,
+                    cfg.ime_auto_space_cn_en,
+                    cfg.ime_remember_app_mode,
+                    cfg.offline_privacy_mode,
+                )
+            };
+            if offline_on {
+                state.paused.store(true, Ordering::Relaxed);
+            }
+            if let Some(ref handle) = *state.builtin_ime.read().unwrap() {
+                handle.apply_input_behavior(emoji_on, auto_space, remember_app);
+            }
+            let need_deploy = wcfg.input_schema != old_wcfg.input_schema
+                || wcfg.fuzzy_zh_ch_sh != old_wcfg.fuzzy_zh_ch_sh
+                || wcfg.fuzzy_l_n != old_wcfg.fuzzy_l_n
+                || wcfg.fuzzy_f_h != old_wcfg.fuzzy_f_h
+                || wcfg.fuzzy_r_l != old_wcfg.fuzzy_r_l
+                || wcfg.fuzzy_an_ang != old_wcfg.fuzzy_an_ang
+                || wcfg.fuzzy_en_eng != old_wcfg.fuzzy_en_eng
+                || wcfg.fuzzy_in_ing != old_wcfg.fuzzy_in_ing
+                || wcfg.fuzzy_ian_iang != old_wcfg.fuzzy_ian_iang
+                || wcfg.fuzzy_uan_uang != old_wcfg.fuzzy_uan_uang
+                || wcfg.enable_correction != old_wcfg.enable_correction;
+            if need_deploy {
+                save_weasel_config(&rime_dir, &wcfg)?;
+                let gen = DEPLOY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                let st = state.clone();
+                thread::spawn(move || {
+                    thread::sleep(std::time::Duration::from_millis(250));
+                    if DEPLOY_GEN.load(Ordering::Acquire) != gen {
+                        return;
+                    }
+                    if let Some(ref handle) = *st.builtin_ime.read().unwrap() {
+                        handle.wait_until_idle(1_500, std::time::Duration::from_secs(3));
+                        let _ = handle.deploy_silent();
+                    }
+                });
+            }
+            push_toast("输入设置已保存");
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "save_custom_phrases" => {
+            let raw_phrases = payload
+                .get("phrases")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let phrases: Vec<crate::custom_phrases::CustomPhrase> =
+                serde_json::from_value(raw_phrases)
+                    .map_err(|e| format!("解析常用语失败：{e}"))?;
+            let rime_dir = active_rime_user_dir(&state);
+            {
+                let mut cfg = state.config.write().unwrap();
+                cfg.custom_phrases = phrases.clone();
+                cfg.save_atomic(&state.config_path)?;
+            }
+            crate::custom_phrases::sync_custom_phrases_to_rime(&rime_dir, &phrases)?;
+            let gen = DEPLOY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            let st = state.clone();
+            thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(250));
+                if DEPLOY_GEN.load(Ordering::Acquire) != gen {
+                    return;
+                }
+                if let Some(ref handle) = *st.builtin_ime.read().unwrap() {
+                    handle.wait_until_idle(1_500, std::time::Duration::from_secs(3));
+                    let _ = handle.deploy_silent();
+                }
+            });
+            push_toast("常用语已保存，空闲时自动生效");
             push_snapshot(&state);
             Ok(json!({}))
         }
@@ -1389,8 +1531,8 @@ pub fn handle_command(
                 let res = download_model(
                     spec,
                     &mirror,
-                    &mroot,
                     &rime_dir,
+                    &mroot,
                     &st.download_cancel,
                     |done, total, stage| {
                         let stage_changed = stage != last_stage;
@@ -1416,7 +1558,31 @@ pub fn handle_command(
                 match res {
                     Ok(_) => {
                         st.log(format!("模型下载完成：{}", spec.display_name));
-                        push_toast(format!("下载完成：{}", spec.display_name));
+                        if spec.grammar_language.is_some() {
+                            let has_builtin = st.builtin_ime.read().unwrap().is_some();
+                            let deployer = if has_builtin {
+                                String::new()
+                            } else {
+                                st.config.read().unwrap().weasel_deployer_path.clone()
+                            };
+                            match apply_grammar_and_deploy(&rime_dir, &deployer, spec.grammar_language) {
+                                Ok(()) => {
+                                    if let Some(ref handle) = *st.builtin_ime.read().unwrap() {
+                                        handle.wait_until_idle(1_500, std::time::Duration::from_secs(3));
+                                        let _ = handle.deploy_silent();
+                                    }
+                                    let mut cfg = st.config.write().unwrap();
+                                    cfg.active_grammar_id = spec.id.to_string();
+                                    let _ = cfg.save_atomic(&st.config_path);
+                                    push_toast(format!("下载并已启用：{}", spec.display_name));
+                                }
+                                Err(e) => {
+                                    push_toast(format!("下载完成，但启用失败：{e}"));
+                                }
+                            }
+                        } else {
+                            push_toast(format!("下载完成：{}", spec.display_name));
+                        }
                     }
                     Err(e) => push_toast(format!("下载失败：{e}")),
                 }
@@ -1436,7 +1602,12 @@ pub fn handle_command(
             };
             if spec.grammar_language.is_some() {
                 let rime_dir = active_rime_user_dir(&state);
-                let deployer = state.config.read().unwrap().weasel_deployer_path.clone();
+                let has_builtin = state.builtin_ime.read().unwrap().is_some();
+                let deployer = if has_builtin {
+                    String::new()
+                } else {
+                    state.config.read().unwrap().weasel_deployer_path.clone()
+                };
                 let st = state.clone();
                 thread::spawn(move || {
                     let res = apply_grammar_and_deploy(&rime_dir, &deployer, spec.grammar_language);
@@ -1470,9 +1641,30 @@ pub fn handle_command(
                 return Err("未找到模型".to_string());
             };
             let rime_dir = active_rime_user_dir(&state);
-            let deployer = state.config.read().unwrap().weasel_deployer_path.clone();
+            let has_builtin = state.builtin_ime.read().unwrap().is_some();
+            let deployer = if has_builtin {
+                String::new()
+            } else {
+                state.config.read().unwrap().weasel_deployer_path.clone()
+            };
             let mroot = models_dir();
             delete_model(spec, &rime_dir, &deployer, &mroot)?;
+            if spec.grammar_language.is_some() {
+                {
+                    let mut cfg = state.config.write().unwrap();
+                    if cfg.active_grammar_id == spec.id {
+                        cfg.active_grammar_id.clear();
+                        let _ = cfg.save_atomic(&state.config_path);
+                    }
+                }
+                let st = state.clone();
+                thread::spawn(move || {
+                    if let Some(ref handle) = *st.builtin_ime.read().unwrap() {
+                        handle.wait_until_idle(1_500, std::time::Duration::from_secs(3));
+                        let _ = handle.deploy_silent();
+                    }
+                });
+            }
             push_toast(format!("已删除模型：{}", spec.display_name));
             push_snapshot(&state);
             Ok(json!({}))
@@ -1812,6 +2004,9 @@ pub fn handle_command(
             Ok(json!({}))
         }
         "check_update_now" => {
+            if state.config.read().unwrap().offline_privacy_mode {
+                return Err("已开启单机纯离线模式，已拦截联网检查更新".to_string());
+            }
             let st = state.clone();
             push_toast("正在检查更新…");
             thread::spawn(move || {

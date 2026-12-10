@@ -12,8 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const CUSTOM_YAML_NAME: &str = "rime_ice.custom.yaml";
-const BLOCK_BEGIN: &str = "# echoime-grammar:begin";
-const BLOCK_END: &str = "# echoime-grammar:end";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelCategory {
@@ -180,117 +178,110 @@ pub fn resolve_download_url(raw_url: &str, mirror_prefix: &str) -> String {
     }
 }
 
-fn is_patch_header_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if let Some(rest) = trimmed.strip_prefix("patch:") {
-        let rest = rest.trim();
-        return rest.is_empty() || rest.starts_with('#');
-    }
-    false
-}
+const GRAMMAR_MANAGED_KEYS: &[&str] = &[
+    "grammar/language",
+    "grammar/collocation_max_length",
+    "grammar/collocation_min_length",
+    "grammar/collocation_penalty",
+    "grammar/non_collocation_penalty",
+    "grammar/weak_collocation_penalty",
+    "grammar/rear_penalty",
+    "translator/contextual_suggestions",
+    "translator/max_homophones",
+    "translator/max_homographs",
+];
 
-/// 构造更新后的 `rime_ice.custom.yaml` 内容；若移除托管块后无其他有效配置则返回空串。
+/// 构造更新后的 `*.custom.yaml` 内容；基于结构化 YAML 读写，不依赖注释标记。
+/// 若移除语法键后 `patch` 为空则返回空串。
 pub fn build_patched_grammar_yaml(
     existing_content: Option<&str>,
     grammar_language: Option<&str>,
 ) -> String {
-    let cleaned = strip_managed_block(existing_content.unwrap_or(""));
+    use serde_yaml::{Mapping, Value};
+
+    let mut patch = existing_content
+        .and_then(|s| serde_yaml::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("patch").and_then(|p| p.as_mapping()).cloned())
+        .unwrap_or_default();
+
+    for key in GRAMMAR_MANAGED_KEYS {
+        patch.remove(Value::String((*key).to_string()));
+    }
+
     let lang = grammar_language.unwrap_or("").trim();
-    if lang.is_empty() {
-        let non_empty: Vec<&String> = cleaned.iter().filter(|l| !l.trim().is_empty()).collect();
-        if non_empty.is_empty() || (non_empty.len() == 1 && is_patch_header_line(non_empty[0])) {
-            return String::new();
-        }
-        return format!("{}\n", cleaned.join("\n").trim_end());
+    if !lang.is_empty() {
+        patch.insert(
+            Value::String("grammar/language".into()),
+            Value::String(lang.to_string()),
+        );
+        patch.insert(
+            Value::String("grammar/collocation_max_length".into()),
+            Value::Number(6.into()),
+        );
+        patch.insert(
+            Value::String("grammar/collocation_min_length".into()),
+            Value::Number(2.into()),
+        );
+        patch.insert(
+            Value::String("grammar/collocation_penalty".into()),
+            Value::Number((-14).into()),
+        );
+        patch.insert(
+            Value::String("grammar/non_collocation_penalty".into()),
+            Value::Number((-6).into()),
+        );
+        patch.insert(
+            Value::String("grammar/weak_collocation_penalty".into()),
+            Value::Number((-100).into()),
+        );
+        patch.insert(
+            Value::String("grammar/rear_penalty".into()),
+            Value::Number((-18).into()),
+        );
+        patch.insert(
+            Value::String("translator/contextual_suggestions".into()),
+            Value::Bool(true),
+        );
+        patch.insert(
+            Value::String("translator/max_homophones".into()),
+            Value::Number(8.into()),
+        );
+        patch.insert(
+            Value::String("translator/max_homographs".into()),
+            Value::Number(8.into()),
+        );
     }
 
-    let block_lines = vec![
-        format!("  {BLOCK_BEGIN}"),
-        format!("  grammar/language: {lang}"),
-        "  grammar/collocation_max_length: 5".to_string(),
-        "  grammar/collocation_min_length: 2".to_string(),
-        "  translator/contextual_suggestions: true".to_string(),
-        "  translator/max_homophones: 7".to_string(),
-        "  translator/max_homographs: 7".to_string(),
-        format!("  {BLOCK_END}"),
-    ];
+    if patch.is_empty() {
+        return String::new();
+    }
 
-    let patch_idx = cleaned.iter().position(|l| is_patch_header_line(l));
-    let mut out = cleaned;
-    if let Some(idx) = patch_idx {
-        for (offset, line) in block_lines.into_iter().enumerate() {
-            out.insert(idx + 1 + offset, line);
-        }
-    } else {
-        if !out.is_empty() && !out.last().unwrap().trim().is_empty() {
-            out.push(String::new());
-        }
-        out.push("patch:".to_string());
-        out.extend(block_lines);
-    }
-    format!("{}\n", out.join("\n").trim_end())
-}
-
-fn strip_managed_block(content: &str) -> Vec<String> {
-    if content.trim().is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut skipping = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == BLOCK_BEGIN {
-            skipping = true;
-            continue;
-        }
-        if skipping {
-            if trimmed == BLOCK_END {
-                skipping = false;
-            }
-            continue;
-        }
-        out.push(line.to_string());
-    }
-    while out.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
-        out.pop();
-    }
-    out
+    let mut root = Mapping::new();
+    root.insert(Value::String("patch".into()), Value::Mapping(patch));
+    serde_yaml::to_string(&Value::Mapping(root)).unwrap_or_default()
 }
 
 pub fn detect_active_grammar_language(rime_dir: &Path) -> Option<String> {
     let path = rime_dir.join(CUSTOM_YAML_NAME);
     let content = fs::read_to_string(path).ok()?;
-    let mut inside = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == BLOCK_BEGIN {
-            inside = true;
-            continue;
-        }
-        if trimmed == BLOCK_END {
-            break;
-        }
-        if inside {
-            if let Some(rest) = trimmed.strip_prefix("grammar/language:") {
-                let lang = rest.trim().trim_matches('"').trim_matches('\'').trim();
-                if !lang.is_empty() {
-                    return Some(lang.to_string());
-                }
-            }
-        }
+    let doc: serde_yaml::Value = serde_yaml::from_str(&content).ok()?;
+    let lang = doc
+        .get("patch")
+        .and_then(|p| p.as_mapping())
+        .and_then(|m| m.get(serde_yaml::Value::String("grammar/language".into())))
+        .and_then(|v| v.as_str())?
+        .trim();
+    if lang.is_empty() {
+        None
+    } else {
+        Some(lang.to_string())
     }
-    None
 }
 
-pub fn apply_grammar_and_deploy(
-    rime_dir: &Path,
-    deployer_path: &str,
-    grammar_language: Option<&str>,
-) -> Result<(), String> {
-    let file = rime_dir.join(CUSTOM_YAML_NAME);
+fn write_grammar_patch_to_file(file: &Path, grammar_language: Option<&str>) -> Result<(), String> {
     let existing = if file.is_file() {
         Some(
-            fs::read_to_string(&file)
+            fs::read_to_string(file)
                 .map_err(|e| format!("读取 {} 失败：{e}", file.display()))?,
         )
     } else {
@@ -299,11 +290,11 @@ pub fn apply_grammar_and_deploy(
     let updated = build_patched_grammar_yaml(existing.as_deref(), grammar_language);
     if file.is_file() {
         let bak = PathBuf::from(format!("{}.bak", file.to_string_lossy()));
-        let _ = fs::copy(&file, &bak);
+        let _ = fs::copy(file, &bak);
     }
     if updated.is_empty() {
         if file.is_file() {
-            fs::remove_file(&file).map_err(|e| format!("移除 {} 失败：{e}", file.display()))?;
+            fs::remove_file(file).map_err(|e| format!("移除 {} 失败：{e}", file.display()))?;
         }
     } else {
         if let Some(parent) = file.parent() {
@@ -312,15 +303,89 @@ pub fn apply_grammar_and_deploy(
         let tmp = PathBuf::from(format!("{}.tmp", file.to_string_lossy()));
         fs::write(&tmp, updated.as_bytes()).map_err(|e| format!("写入临时配置失败：{e}"))?;
         if file.exists() {
-            let _ = fs::remove_file(&file);
+            let _ = fs::remove_file(file);
         }
-        fs::rename(&tmp, &file).map_err(|e| format!("替换配置文件失败：{e}"))?;
+        fs::rename(&tmp, file).map_err(|e| format!("替换配置文件失败：{e}"))?;
+    }
+    Ok(())
+}
+
+fn detect_active_double_pinyin_schema(rime_dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(rime_dir.join("default.custom.yaml")).ok()?;
+    let doc: serde_yaml::Value = serde_yaml::from_str(&content).ok()?;
+    let schemas = doc
+        .get("patch")
+        .and_then(|p| p.as_mapping())
+        .and_then(|m| m.get(serde_yaml::Value::String("schema_list".into())))
+        .and_then(|v| v.as_sequence())?;
+    let first = schemas
+        .first()
+        .and_then(|v| v.as_mapping())
+        .and_then(|m| m.get(serde_yaml::Value::String("schema".into())))
+        .and_then(|v| v.as_str())?;
+    if first.starts_with("double_pinyin") {
+        Some(first.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn apply_grammar_and_deploy(
+    rime_dir: &Path,
+    deployer_path: &str,
+    grammar_language: Option<&str>,
+) -> Result<(), String> {
+    write_grammar_patch_to_file(&rime_dir.join(CUSTOM_YAML_NAME), grammar_language)?;
+    if let Some(schema) = detect_active_double_pinyin_schema(rime_dir) {
+        let dp_file = rime_dir.join(format!("{schema}.custom.yaml"));
+        write_grammar_patch_to_file(&dp_file, grammar_language)?;
     }
 
     if !deployer_path.trim().is_empty() && Path::new(deployer_path.trim()).is_file() {
         trigger_weasel_deploy(deployer_path)?;
     }
     Ok(())
+}
+
+/// 启动自愈：将旧版参数写反导致落错目录的语法模型（models/ -> Rime/）和离线语音模型（Rime/ -> models/）迁回正确位置。
+pub fn heal_misplaced_downloads(rime_dir: &Path, models_root: &Path) -> Vec<String> {
+    let mut healed = Vec::new();
+    for spec in OFFLINE_MODELS {
+        match spec.category {
+            ModelCategory::RimeGrammar => {
+                if let Some(file_name) = spec.grammar_file_name {
+                    let wrong = models_root.join(file_name);
+                    let right = rime_dir.join(file_name);
+                    let wrong_ok = fs::metadata(&wrong)
+                        .map(|m| m.is_file() && m.len() > 1024 * 1024)
+                        .unwrap_or(false);
+                    if wrong_ok && !right.is_file() {
+                        if let Some(parent) = right.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if fs::rename(&wrong, &right).is_ok()
+                            || (fs::copy(&wrong, &right).is_ok() && fs::remove_file(&wrong).is_ok())
+                        {
+                            healed.push(format!("迁移语法模型 {file_name} 至 Rime 目录"));
+                        }
+                    }
+                }
+            }
+            ModelCategory::Asr => {
+                let wrong = rime_dir.join(spec.id);
+                let right = models_root.join(spec.id);
+                if wrong.is_dir() && !right.is_dir() {
+                    if let Some(parent) = right.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if fs::rename(&wrong, &right).is_ok() {
+                        healed.push(format!("迁移语音模型 {} 至 models 目录", spec.id));
+                    }
+                }
+            }
+        }
+    }
+    healed
 }
 
 pub fn is_model_installed(
@@ -749,9 +814,10 @@ mod tests {
         let initial = "patch:\n  switches/@0/reset: 0\n";
         let hans = build_patched_grammar_yaml(Some(initial), Some("wanxiang-lts-zh-hans"));
         assert!(hans.contains("switches/@0/reset: 0"));
-        assert!(hans.contains("# echoime-grammar:begin"));
         assert!(hans.contains("grammar/language: wanxiang-lts-zh-hans"));
-        assert!(hans.contains("# echoime-grammar:end"));
+        assert!(hans.contains("grammar/collocation_max_length: 6"));
+        assert!(hans.contains("grammar/collocation_penalty: -14"));
+        assert!(hans.contains("translator/max_homophones: 8"));
 
         let hant = build_patched_grammar_yaml(Some(&hans), Some("wanxiang-lts-zh-hant"));
         assert!(!hant.contains("wanxiang-lts-zh-hans"));
@@ -759,12 +825,41 @@ mod tests {
         assert!(hant.contains("switches/@0/reset: 0"));
 
         let removed = build_patched_grammar_yaml(Some(&hant), None);
-        assert!(!removed.contains("# echoime-grammar:begin"));
+        assert!(!removed.contains("grammar/language"));
         assert!(removed.contains("switches/@0/reset: 0"));
 
         let fresh = build_patched_grammar_yaml(None, Some("wanxiang-lts-zh-hans"));
         let empty = build_patched_grammar_yaml(Some(&fresh), None);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn detect_grammar_without_comment_markers_and_heal_misplaced() {
+        let base = std::env::temp_dir().join(format!(
+            "echoime_models_heal_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let rime_dir = base.join("Rime");
+        let models_root = base.join("models");
+        fs::create_dir_all(&rime_dir).unwrap();
+        fs::create_dir_all(&models_root).unwrap();
+
+        let patched = build_patched_grammar_yaml(None, Some("wanxiang-lts-zh-hans"));
+        fs::write(rime_dir.join(CUSTOM_YAML_NAME), patched).unwrap();
+        assert_eq!(
+            detect_active_grammar_language(&rime_dir).as_deref(),
+            Some("wanxiang-lts-zh-hans")
+        );
+
+        let wrong_gram = models_root.join("wanxiang-lts-zh-hans.gram");
+        fs::write(&wrong_gram, vec![0u8; 1024 * 1024 + 16]).unwrap();
+        let healed = heal_misplaced_downloads(&rime_dir, &models_root);
+        assert_eq!(healed.len(), 1);
+        assert!(rime_dir.join("wanxiang-lts-zh-hans.gram").is_file());
+        assert!(!wrong_gram.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

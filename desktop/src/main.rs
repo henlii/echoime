@@ -9,6 +9,7 @@ mod ai_client;
 mod candidate_window;
 mod clipboard_history;
 mod config;
+mod custom_phrases;
 mod d2d_layered;
 mod failover;
 mod hash;
@@ -165,6 +166,10 @@ fn main() {
         let st = state.clone();
         let tx = action_tx.clone();
         thread::spawn(move || {
+            let rime_dir = echoime_core::rime_bootstrap::default_echoime_rime_dir();
+            for msg in models::heal_misplaced_downloads(&rime_dir, &config::models_dir()) {
+                st.log(format!("启动自愈：{msg}"));
+            }
             if let Some(ime_handle) = ime_server::try_start_builtin_ime(&st, tx) {
                 *st.builtin_ime.write().unwrap() = Some(ime_handle);
             }
@@ -273,6 +278,15 @@ fn auto_update_loop(state: Arc<AppState>) {
             return;
         }
         let cfg = state.config.read().unwrap().clone();
+        if cfg.offline_privacy_mode {
+            for _ in 0..60 {
+                if state.shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+            continue;
+        }
         let now = now_ms();
         let due = cfg.last_update_check_ms == 0
             || now.saturating_sub(cfg.last_update_check_ms) >= updater::UPDATE_CHECK_INTERVAL_MS;

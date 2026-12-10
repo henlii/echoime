@@ -23,6 +23,7 @@ import org.fcitx.fcitx5.android.daemon.FcitxDaemon
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.echoime.sync.EchoTransferHubClient
 import org.fcitx.fcitx5.android.echoime.sync.RimeSyncWorker
 import org.fcitx.fcitx5.android.echoime.sync.SyncClipboardCoordinator
 import org.fcitx.fcitx5.android.ui.main.LogActivity
@@ -169,6 +170,7 @@ class FcitxApplication : Application(), WorkConfiguration.Provider {
         }
         if (!isDirectBootMode) {
             SyncClipboardCoordinator.init(this)
+            EchoTransferHubClient.init(this)
             RimeSyncWorker.syncScheduleFromPrefs(this)
         }
         ContextCompat.registerReceiver(

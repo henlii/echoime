@@ -95,6 +95,41 @@ object EchoFileTransferEngine {
     @Volatile
     private var directServer: EchoDirectTransferServer? = null
     private val directLock = Any()
+    private val latestDiscoveredNodes = java.util.concurrent.ConcurrentHashMap<String, SyncNetworkNode>()
+    private val nodesListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
+    fun addNodesListener(listener: () -> Unit) {
+        nodesListeners.addIfAbsent(listener)
+    }
+
+    fun removeNodesListener(listener: () -> Unit) {
+        nodesListeners.remove(listener)
+    }
+
+    fun getCachedOnlineNodes(): List<SyncNetworkNode> {
+        val selfId = resolveSelfNodeId()
+        return latestDiscoveredNodes.values
+            .filter { !it.nodeId.equals(selfId, ignoreCase = true) }
+            .sortedBy { it.displayName.lowercase(Locale.ROOT) }
+    }
+
+    internal fun updateLiveOnlineNodes(nodes: List<SyncNetworkNode>) {
+        val selfId = resolveSelfNodeId()
+        val filtered = nodes.filter { !it.nodeId.equals(selfId, ignoreCase = true) }
+        val onlineKeys = filtered.map { it.nodeId.lowercase(Locale.ROOT) }.toSet()
+        latestDiscoveredNodes.clear()
+        filtered.forEach { latestDiscoveredNodes[it.nodeId] = it }
+        // 清理已下线对端的连接状态
+        for (peerId in EchoTransferChatStore.allKnownPeerIds()) {
+            if (peerId.lowercase(Locale.ROOT) !in onlineKeys && isPeerConnected(peerId)) {
+                EchoTransferChatStore.setPeerState(
+                    peerId,
+                    PeerConnectionState(connected = false, transport = "offline", activeEndpoint = "", lastConnectedMs = 0L)
+                )
+            }
+        }
+        nodesListeners.forEach { runCatching { it() } }
+    }
 
     fun ensureDirectServerStarted(context: Context): EchoDirectTransferServer {
         val appCtx = context.applicationContext
@@ -148,9 +183,16 @@ object EchoFileTransferEngine {
 
     private fun directHttpClient(readTimeoutSec: Long = 10L): okhttp3.OkHttpClient =
         EchoHttpClients.shared.newBuilder()
+            .proxy(java.net.Proxy.NO_PROXY)
             .connectTimeout(1500L, java.util.concurrent.TimeUnit.MILLISECONDS)
             .readTimeout(readTimeoutSec, java.util.concurrent.TimeUnit.SECONDS)
             .writeTimeout(readTimeoutSec, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+
+    private fun webDavRelayUploadClient(): okhttp3.OkHttpClient =
+        EchoHttpClients.transfer.newBuilder()
+            .readTimeout(180L, java.util.concurrent.TimeUnit.SECONDS)
+            .writeTimeout(180L, java.util.concurrent.TimeUnit.SECONDS)
             .build()
 
     fun sessionPairKey(a: String, b: String): String = if (a <= b) "${a}__${b}" else "${b}__${a}"
@@ -176,18 +218,37 @@ object EchoFileTransferEngine {
 
     suspend fun connectToPeer(context: Context, peer: SyncNetworkNode): PeerConnectionState =
         withContext(Dispatchers.IO) {
+            EchoTransferHubClient.ensureStarted(context)
             val srv = ensureDirectServerStarted(context)
             val now = System.currentTimeMillis()
-            val refreshedPeer = runCatching {
-                if (isWebDavConfigured()) {
-                    discoverNodes(forceAnnounce = false).getOrNull()
-                        ?.firstOrNull { it.nodeId == peer.nodeId }
-                } else null
-            }.getOrNull() ?: peer
+            val hubCfg = currentTransferHubConfig()
+            val selfId = resolveSelfNodeId()
+            val refreshedList = if (hubCfg.isConfigured()) {
+                EchoTransferHubClient.fetchOnlinePeers(hubCfg, selfId).getOrNull()
+            } else {
+                null
+            }
+            if (refreshedList != null) {
+                updateLiveOnlineNodes(refreshedList)
+            }
+            val refreshedPeer = refreshedList
+                ?.firstOrNull { it.nodeId.equals(peer.nodeId, ignoreCase = true) }
+                ?: latestDiscoveredNodes.values.firstOrNull { it.nodeId.equals(peer.nodeId, ignoreCase = true) }
+
+            if (refreshedPeer == null) {
+                val offline = PeerConnectionState(
+                    connected = false,
+                    transport = "none",
+                    activeEndpoint = "",
+                    lastConnectedMs = 0L
+                )
+                EchoTransferChatStore.setPeerState(peer.nodeId, offline)
+                return@withContext offline
+            }
 
             if (refreshedPeer.directToken.isNotBlank() && refreshedPeer.directEndpoints.isNotEmpty()) {
                 val payload = DirectConnectPayload(
-                    fromNodeId = resolveSelfNodeId(),
+                    fromNodeId = selfId,
                     fromDisplayName = getSelfDisplayName(),
                     fromPlatform = "android",
                     fromEndpoints = srv.endpoints(),
@@ -218,7 +279,7 @@ object EchoFileTransferEngine {
                             TransferChatMessage(
                                 id = "sys_out_${refreshedPeer.nodeId}_$now",
                                 peerNodeId = refreshedPeer.nodeId,
-                                senderNodeId = resolveSelfNodeId(),
+                                senderNodeId = selfId,
                                 senderName = getSelfDisplayName(),
                                 direction = "system",
                                 kind = "system",
@@ -234,36 +295,27 @@ object EchoFileTransferEngine {
                 }
             }
 
-            // 直连不可达：仅在对端在线时通过 WebDAV 中转保底握手，绝不做离线留言
-            val davCfg = currentWebDavConfig()
-            if (isNodeOnline(refreshedPeer, now) && davCfg.isConfigured()) {
-                val selfId = resolveSelfNodeId()
+            // 直连不可达：通过自建同步服务端实时信令建立中转连接（0 落盘、对端离线直接拒绝）
+            if (hubCfg.isConfigured()) {
                 val selfName = getSelfDisplayName()
-                val helloOk = runCatching {
-                    val client = WebDavClient(davCfg, EchoHttpClients.shared)
-                    val pair = sessionPairKey(selfId, refreshedPeer.nodeId)
-                    val sessDir = "$SESSIONS_ROOT_SUBDIR/$pair"
-                    ensureWebDavDirChain(client, listOf(WEBDAV_TRANSFER_DIR, SESSIONS_ROOT_SUBDIR, sessDir))
-                    val helloMsg = TransferChatMessage(
+                val sigRes = EchoTransferHubClient.sendSignal(
+                    hubCfg,
+                    HubSignalPayload(
+                        fromNodeId = selfId,
+                        fromDisplayName = selfName,
+                        fromPlatform = "android",
+                        fromEndpoints = srv.endpoints(),
+                        fromToken = srv.token,
+                        toNodeId = refreshedPeer.nodeId,
+                        kind = "connect",
                         id = "hello_$now",
-                        peerNodeId = refreshedPeer.nodeId,
-                        senderNodeId = selfId,
-                        senderName = selfName,
-                        direction = "system",
-                        kind = "connect_hello",
-                        text = "$selfName 已通过中转建立连接",
-                        transport = "webdav",
-                        status = "sent",
                         timestampMs = now
                     )
-                    val bytes = nodeJson.encodeToString(helloMsg).toByteArray(Charsets.UTF_8)
-                    putBytesWithMkcolRetry(client, sessDir, "msg_${now}_${helloMsg.id}.json", bytes)
-                    true
-                }.getOrDefault(false)
-                if (helloOk) {
+                )
+                if (sigRes.isSuccess) {
                     val relaySt = PeerConnectionState(
                         connected = true,
-                        transport = "webdav",
+                        transport = "relay",
                         activeEndpoint = "",
                         lastConnectedMs = now
                     )
@@ -276,8 +328,8 @@ object EchoFileTransferEngine {
                             senderName = selfName,
                             direction = "system",
                             kind = "system",
-                            text = "直连不可达，已通过 WebDAV 中转与 ${refreshedPeer.displayName} 建立连接",
-                            transport = "webdav",
+                            text = "直连不可达，已通过服务端实时中转与 ${refreshedPeer.displayName} 建立连接",
+                            transport = "relay",
                             status = "sent",
                             timestampMs = now
                         ),
@@ -299,9 +351,10 @@ object EchoFileTransferEngine {
 
     suspend fun sendTextToPeer(context: Context, peer: SyncNetworkNode, rawText: String): Result<String> =
         withContext(Dispatchers.IO) {
+            val effectivePeer = latestDiscoveredNodes[peer.nodeId] ?: peer
             val text = rawText.trim()
             if (text.isEmpty()) return@withContext Result.failure(IllegalArgumentException("消息不能为空"))
-            if (!isPeerConnected(peer.nodeId)) {
+            if (!isPeerConnected(effectivePeer.nodeId)) {
                 return@withContext Result.failure(IllegalStateException("请先与目标设备建立连接后再发送"))
             }
             ensureDirectServerStarted(context)
@@ -311,7 +364,7 @@ object EchoFileTransferEngine {
             val msgId = "txt_$now"
             val msg = TransferChatMessage(
                 id = msgId,
-                peerNodeId = peer.nodeId,
+                peerNodeId = effectivePeer.nodeId,
                 senderNodeId = selfId,
                 senderName = selfName,
                 direction = "out",
@@ -324,12 +377,12 @@ object EchoFileTransferEngine {
             EchoTransferChatStore.appendMessage(msg, markUnread = false)
 
             val candidates = LinkedHashSet<String>().apply {
-                val active = EchoTransferChatStore.getPeerState(peer.nodeId).activeEndpoint
+                val active = EchoTransferChatStore.getPeerState(effectivePeer.nodeId).activeEndpoint
                 if (active.isNotBlank()) add(active)
-                peer.directEndpoints.forEach { if (it.isNotBlank()) add(it) }
+                effectivePeer.directEndpoints.forEach { if (it.isNotBlank()) add(it) }
             }
             var directOk = false
-            if (candidates.isNotEmpty() && peer.directToken.isNotBlank()) {
+            if (candidates.isNotEmpty() && effectivePeer.directToken.isNotBlank()) {
                 val body = nodeJson.encodeToString(msg).toByteArray(Charsets.UTF_8)
                 val jsonMt = "application/json; charset=utf-8".toMediaType()
                 val client = directHttpClient(10L)
@@ -337,13 +390,13 @@ object EchoFileTransferEngine {
                     val base = ep.trimEnd('/')
                     val req = okhttp3.Request.Builder()
                         .url("$base/echoime/v1/message")
-                        .header("Authorization", "Bearer ${peer.directToken}")
+                        .header("Authorization", "Bearer ${effectivePeer.directToken}")
                         .post(body.toRequestBody(jsonMt))
                         .build()
                     if (runCatching { client.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)) {
                         directOk = true
                         EchoTransferChatStore.setPeerState(
-                            peer.nodeId,
+                            effectivePeer.nodeId,
                             PeerConnectionState(true, "direct", base, now)
                         )
                         break
@@ -351,60 +404,77 @@ object EchoFileTransferEngine {
                 }
             }
             if (directOk) {
-                EchoTransferChatStore.updateMessageStatus(peer.nodeId, msgId, "sent", "direct")
+                EchoTransferChatStore.updateMessageStatus(effectivePeer.nodeId, msgId, "sent", "direct")
                 return@withContext Result.success("direct")
             }
 
-            // 自动降级 WebDAV 会话中转
-            val davCfg = currentWebDavConfig()
-            if (!davCfg.isConfigured()) {
-                EchoTransferChatStore.updateMessageStatus(peer.nodeId, msgId, "failed", null)
-                return@withContext Result.failure(IllegalStateException("直连不可达且未配置 WebDAV"))
+            // 自动降级服务端实时中转（0 落盘）
+            val hubCfg = currentTransferHubConfig()
+            if (!hubCfg.isConfigured()) {
+                EchoTransferChatStore.updateMessageStatus(effectivePeer.nodeId, msgId, "failed", null)
+                return@withContext Result.failure(IllegalStateException("直连不可达且未配置同步服务端"))
             }
-            runCatching {
-                val client = WebDavClient(davCfg, EchoHttpClients.shared)
-                val pair = sessionPairKey(selfId, peer.nodeId)
-                val sessDir = "$SESSIONS_ROOT_SUBDIR/$pair"
-                ensureWebDavDirChain(client, listOf(WEBDAV_TRANSFER_DIR, SESSIONS_ROOT_SUBDIR, sessDir))
-                val outMsg = msg.copy(transport = "webdav", status = "sent")
-                val bytes = nodeJson.encodeToString(outMsg).toByteArray(Charsets.UTF_8)
-                putBytesWithMkcolRetry(client, sessDir, "msg_${now}_$msgId.json", bytes)
-                EchoTransferChatStore.setPeerState(
-                    peer.nodeId,
-                    PeerConnectionState(true, "webdav", "", now)
+            val sigRes = EchoTransferHubClient.sendSignal(
+                hubCfg,
+                HubSignalPayload(
+                    fromNodeId = selfId,
+                    fromDisplayName = selfName,
+                    fromPlatform = "android",
+                    toNodeId = effectivePeer.nodeId,
+                    kind = "text",
+                    id = msgId,
+                    text = text,
+                    timestampMs = now
                 )
-                EchoTransferChatStore.updateMessageStatus(peer.nodeId, msgId, "sent", "webdav")
-                "webdav"
-            }.onFailure {
-                EchoTransferChatStore.updateMessageStatus(peer.nodeId, msgId, "failed", null)
-            }
+            )
+            sigRes.fold(
+                onSuccess = {
+                    EchoTransferChatStore.setPeerState(
+                        effectivePeer.nodeId,
+                        PeerConnectionState(true, "relay", "", now)
+                    )
+                    EchoTransferChatStore.updateMessageStatus(effectivePeer.nodeId, msgId, "sent", "relay")
+                    Result.success("relay")
+                },
+                onFailure = { err ->
+                    EchoTransferChatStore.updateMessageStatus(effectivePeer.nodeId, msgId, "failed", null)
+                    Result.failure(err)
+                }
+            )
         }
 
     suspend fun sendUrisToPeerChat(context: Context, peer: SyncNetworkNode, uris: List<Uri>): Result<Int> =
         withContext(Dispatchers.IO) {
             if (uris.isEmpty()) return@withContext Result.success(0)
-            if (!isPeerConnected(peer.nodeId)) {
+            val effectivePeer = latestDiscoveredNodes[peer.nodeId] ?: peer
+            if (!isPeerConnected(effectivePeer.nodeId)) {
                 return@withContext Result.failure(IllegalStateException("请先与目标设备建立连接后再发送"))
             }
             ensureDirectServerStarted(context)
             val selfId = resolveSelfNodeId()
             val selfName = getSelfDisplayName()
             var okCount = 0
-            val epToUse = EchoTransferChatStore.getPeerState(peer.nodeId).activeEndpoint
-                .ifBlank { peer.directEndpoints.firstOrNull().orEmpty() }
-            val outDir = File(context.cacheDir, "echoime_transfer_out").apply { mkdirs() }
+            var lastError: Throwable? = null
+            val outDir = File(context.applicationContext.cacheDir, "echoime_transfer_out").apply { mkdirs() }
             val usedNames = mutableSetOf<String>()
 
             for ((idx, uri) in uris.withIndex()) {
-                val staged = runCatching {
+                val stagedRes = runCatching {
                     stageUriToTempFile(context, outDir, uri, idx, usedNames, maxBytes = MAX_TRANSFER_FILE_BYTES)
-                }.getOrNull() ?: continue
+                }
+                val staged = stagedRes.getOrElse { err ->
+                    Timber.w(err, "sendUrisToPeerChat stageUriToTempFile failed for uri=$uri")
+                    lastError = err
+                    continue
+                }
                 val now = System.currentTimeMillis()
-                val msgId = "f_${now}_$okCount"
+                val msgId = "f_${now}_$idx"
+                val namedDest = File(outDir, "${now}_${idx}_${staged.safeName}")
+                val finalLocalFile = if (staged.file.renameTo(namedDest)) namedDest else staged.file
                 val kind = if (staged.isImage) "image" else "file"
                 val msg = TransferChatMessage(
                     id = msgId,
-                    peerNodeId = peer.nodeId,
+                    peerNodeId = effectivePeer.nodeId,
                     senderNodeId = selfId,
                     senderName = selfName,
                     direction = "out",
@@ -412,7 +482,7 @@ object EchoFileTransferEngine {
                     fileName = staged.safeName,
                     fileSize = staged.size,
                     mimeType = staged.mimeType,
-                    localPath = staged.file.absolutePath,
+                    localPath = finalLocalFile.absolutePath,
                     transport = "direct",
                     status = "sending",
                     timestampMs = now
@@ -420,12 +490,12 @@ object EchoFileTransferEngine {
                 EchoTransferChatStore.appendMessage(msg, markUnread = false)
 
                 val candidates = LinkedHashSet<String>().apply {
-                    val active = EchoTransferChatStore.getPeerState(peer.nodeId).activeEndpoint
+                    val active = EchoTransferChatStore.getPeerState(effectivePeer.nodeId).activeEndpoint
                     if (active.isNotBlank()) add(active)
-                    peer.directEndpoints.forEach { if (it.isNotBlank()) add(it) }
+                    effectivePeer.directEndpoints.forEach { if (it.isNotBlank()) add(it) }
                 }
                 var directOk = false
-                if (candidates.isNotEmpty() && peer.directToken.isNotBlank()) {
+                if (candidates.isNotEmpty() && effectivePeer.directToken.isNotBlank()) {
                     val meta = DirectFileMeta(
                         id = msgId,
                         fromNodeId = selfId,
@@ -442,56 +512,79 @@ object EchoFileTransferEngine {
                         val base = ep.trimEnd('/')
                         val req = okhttp3.Request.Builder()
                             .url("$base/echoime/v1/file")
-                            .header("Authorization", "Bearer ${peer.directToken}")
+                            .header("Authorization", "Bearer ${effectivePeer.directToken}")
                             .header("X-Echo-Meta", metaB64)
-                            .post(staged.file.asRequestBody(binMt))
+                            .post(finalLocalFile.asRequestBody(binMt))
                             .build()
-                        if (runCatching { client.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)) {
+                        val directRes = runCatching {
+                            client.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) {
+                                    throw IOException("直连上传返回 HTTP ${resp.code}")
+                                }
+                                true
+                            }
+                        }
+                        if (directRes.getOrDefault(false)) {
                             directOk = true
                             EchoTransferChatStore.setPeerState(
-                                peer.nodeId,
+                                effectivePeer.nodeId,
                                 PeerConnectionState(true, "direct", base, now)
                             )
                             break
+                        } else {
+                            lastError = directRes.exceptionOrNull()
                         }
                     }
                 }
 
                 if (directOk) {
-                    EchoTransferChatStore.updateMessageStatus(peer.nodeId, msgId, "sent", "direct")
+                    EchoTransferChatStore.updateMessageStatus(effectivePeer.nodeId, msgId, "sent", "direct")
                     okCount++
                 } else {
-                    val davCfg = currentWebDavConfig()
-                    if (davCfg.isConfigured()) {
-                        val ok = runCatching {
-                            val client = WebDavClient(davCfg, EchoHttpClients.shared)
-                            val pair = sessionPairKey(selfId, peer.nodeId)
-                            val sessDir = "$SESSIONS_ROOT_SUBDIR/$pair"
-                            val filesDir = "$sessDir/files"
-                            ensureWebDavDirChain(client, listOf(WEBDAV_TRANSFER_DIR, SESSIONS_ROOT_SUBDIR, sessDir, filesDir))
-                            val remoteFile = "$filesDir/${msgId}_${staged.safeName}"
-                            client.putFile(remoteFile, staged.file).getOrThrow()
-                            val outMsg = msg.copy(transport = "webdav", status = "sent", remotePath = remoteFile)
-                            val bytes = nodeJson.encodeToString(outMsg).toByteArray(Charsets.UTF_8)
-                            putBytesWithMkcolRetry(client, sessDir, "msg_${now}_$msgId.json", bytes)
-                            true
-                        }.getOrDefault(false)
-                        if (ok) {
+                    val hubCfg = currentTransferHubConfig()
+                    if (hubCfg.isConfigured()) {
+                        val meta = DirectFileMeta(
+                            id = msgId,
+                            fromNodeId = selfId,
+                            fromDisplayName = selfName,
+                            kind = kind,
+                            fileName = staged.safeName,
+                            mimeType = staged.mimeType,
+                            timestampMs = now
+                        )
+                        val relayRes = EchoTransferHubClient.sendFileRelay(
+                            config = hubCfg,
+                            fromNodeId = selfId,
+                            toNodeId = effectivePeer.nodeId,
+                            localFile = finalLocalFile,
+                            meta = meta
+                        )
+                        if (relayRes.isSuccess) {
                             EchoTransferChatStore.setPeerState(
-                                peer.nodeId,
-                                PeerConnectionState(true, "webdav", "", now)
+                                effectivePeer.nodeId,
+                                PeerConnectionState(true, "relay", "", now)
                             )
-                            EchoTransferChatStore.updateMessageStatus(peer.nodeId, msgId, "sent", "webdav")
+                            EchoTransferChatStore.updateMessageStatus(effectivePeer.nodeId, msgId, "sent", "relay")
                             okCount++
                         } else {
-                            EchoTransferChatStore.updateMessageStatus(peer.nodeId, msgId, "failed", null)
+                            val err = relayRes.exceptionOrNull()
+                            Timber.w(err, "sendUrisToPeerChat live relay failed for ${staged.safeName}")
+                            if (err != null) lastError = err
+                            EchoTransferChatStore.updateMessageStatus(effectivePeer.nodeId, msgId, "failed", null)
                         }
                     } else {
-                        EchoTransferChatStore.updateMessageStatus(peer.nodeId, msgId, "failed", null)
+                        if (lastError == null) {
+                            lastError = IllegalStateException("直连不可达且未配置同步服务端")
+                        }
+                        EchoTransferChatStore.updateMessageStatus(effectivePeer.nodeId, msgId, "failed", null)
                     }
                 }
             }
-            Result.success(okCount)
+            if (okCount == 0) {
+                Result.failure(lastError ?: IllegalStateException("文件发送失败"))
+            } else {
+                Result.success(okCount)
+            }
         }
 
     suspend fun pollSessionMessages(context: Context): Int = withContext(Dispatchers.IO) {
@@ -614,6 +707,16 @@ object EchoFileTransferEngine {
     fun isSyncClipboardConfigured(): Boolean = currentSyncClipboardConfig().isConfigured()
 
     fun isWebDavConfigured(): Boolean = currentWebDavConfig().isConfigured()
+
+    fun isTransferHubConfigured(): Boolean = currentTransferHubConfig().isConfigured()
+
+    internal fun currentTransferHubConfig(): EndpointConfig {
+        val unified = EchoSyncEndpoints.resolveUnifiedConfig(echoPrefs)
+        if (unified.isConfigured()) return unified
+        val dav = EchoSyncEndpoints.resolveWebDavConfig(echoPrefs)
+        if (dav.isConfigured()) return dav
+        return EchoSyncEndpoints.resolveClipboardConfig(echoPrefs)
+    }
 
     fun resolveSelfNodeId(): String {
         val extDataDir = RimeBootstrap.resolveExtDataDir()
@@ -808,52 +911,20 @@ object EchoFileTransferEngine {
     }
 
     /**
-     * 发现同步网络内除本机外的所有设备节点（合并 _nodes/<nodeId>.json 注册节点与 WebDAV 根下既有 Rime 同步设备目录）。
+     * 从自建同步服务端获取当前真实在线的其他设备（严格排除本机，不再混入 Rime 目录或离线僵尸节点）。
      */
     suspend fun discoverNodes(forceAnnounce: Boolean = false): Result<List<SyncNetworkNode>> =
         withContext(Dispatchers.IO) {
-            val webDavConfig = currentWebDavConfig()
-            if (!webDavConfig.isConfigured()) {
-                return@withContext Result.failure(IllegalStateException("请先在「云同步」中配置 WebDAV 服务器"))
+            val hubCfg = currentTransferHubConfig()
+            if (!hubCfg.isConfigured()) {
+                return@withContext Result.failure(IllegalStateException("请先在「云同步」中配置同步服务端"))
+            }
+            if (forceAnnounce) {
+                EchoTransferHubClient.notifySelfInfoChanged()
             }
             val selfId = resolveSelfNodeId()
-            // 复用同一 WebDavClient 与故障转移状态，避免主端点超时时重复探测
-            val client = WebDavClient(webDavConfig, EchoHttpClients.shared)
-            announceSelfNodeInternal(client, force = forceAnnounce)
-
-            runCatching {
-                val registeredNodes = mutableListOf<SyncNetworkNode>()
-                val nodesPropfind = client.propfind(NODES_SUBDIR, depth = "1").getOrThrow()
-                if (nodesPropfind.httpCode != 404) {
-                    val jsonEntries = nodesPropfind.entries
-                        .filter { !it.isDirectory && it.name.endsWith(".json", ignoreCase = true) && it.contentLength <= MAX_NODE_JSON_BYTES }
-                        .take(MAX_DISCOVERED_NODE_FILES)
-                    for (entry in jsonEntries) {
-                        val validName = runCatching { validateWebDavEntryName(entry.name) }.getOrNull() ?: continue
-                        val expectedNodeId = validName.dropLast(".json".length)
-                        if (!isValidNodeId(expectedNodeId) || expectedNodeId == selfId) continue
-                        val rawBytes = client.getBytes("$NODES_SUBDIR/$validName", MAX_NODE_JSON_BYTES).getOrNull()
-                            ?: continue
-                        val parsed = runCatching {
-                            nodeJson.decodeFromString<SyncNetworkNode>(rawBytes.toString(Charsets.UTF_8))
-                        }.getOrNull() ?: continue
-                        // 文件名必须与 JSON 内 nodeId 严格一致，防冒充他机节点
-                        if (parsed.nodeId != expectedNodeId) continue
-                        registeredNodes.add(sanitizeDiscoveredNode(parsed))
-                    }
-                }
-
-                val rootEntries = client.propfind("", depth = "1")
-                    .getOrNull()
-                    ?.takeIf { it.httpCode != 404 }
-                    ?.entries
-                    ?: emptyList()
-
-                mergeDiscoveredNodes(
-                    selfId = selfId,
-                    registeredNodes = registeredNodes,
-                    rimeRootEntries = rootEntries
-                )
+            EchoTransferHubClient.fetchOnlinePeers(hubCfg, selfId).onSuccess { list ->
+                updateLiveOnlineNodes(list)
             }
         }
 
@@ -1098,7 +1169,14 @@ object EchoFileTransferEngine {
         val err = first.exceptionOrNull()
         val msg = err?.message.orEmpty()
         if (msg.contains("HTTP 404") || msg.contains("HTTP 409")) {
-            ensureWebDavDirChain(client, listOf(WEBDAV_TRANSFER_DIR, targetDir))
+            val parts = targetDir.trim('/').split('/').filter { it.isNotEmpty() }
+            val chain = mutableListOf<String>()
+            var acc = ""
+            for (part in parts) {
+                acc = if (acc.isEmpty()) part else "$acc/$part"
+                chain.add(acc)
+            }
+            ensureWebDavDirChain(client, chain)
             return client.putBytes(remotePath, bytes).getOrThrow()
         }
         throw err ?: IOException("WebDAV 写入失败：$fileName")

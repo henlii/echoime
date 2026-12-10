@@ -162,10 +162,8 @@ object SyncClipboardCoordinator {
 
     fun onImeWindowShown() {
         imeWindowVisible = true
-        if (EchoFileTransferEngine.isWebDavConfigured()) {
-            scope.launch {
-                EchoFileTransferEngine.announceSelfNode(force = false)
-            }
+        if (EchoFileTransferEngine.isTransferHubConfigured()) {
+            EchoTransferHubClient.ensureStarted(appContext)
         }
         if (!echoPrefs.scEnabled.getValue()) return
         scope.launch {

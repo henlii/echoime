@@ -232,6 +232,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             }
         }
         super.onCreate()
+        org.fcitx.fcitx5.android.echoime.sync.EchoTransferHubClient.ensureStarted(applicationContext)
         decorView = window.window!!.decorView
         contentView = decorView.findViewById(android.R.id.content)
         lastKnownConfig = resources.configuration

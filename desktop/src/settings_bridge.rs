@@ -183,9 +183,11 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         });
 
     let now_for_nodes = now_ms();
-    let mut nodes: Vec<Value> = snap
+    let self_id_for_filter = cfg.device_id.clone();
+    let nodes: Vec<Value> = snap
         .nodes
         .iter()
+        .filter(|n| !n.node_id.eq_ignore_ascii_case(&self_id_for_filter))
         .map(|n| {
             let online = n.last_seen_ms > 0
                 && now_for_nodes.saturating_sub(n.last_seen_ms) <= PEER_ONLINE_WINDOW_MS;
@@ -198,7 +200,6 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
             })
         })
         .collect();
-    nodes.push(json!({ "nodeId": "__shared__", "label": "公共中转目录" }));
 
     let incoming: Vec<Value> = snap
         .incoming
@@ -2011,7 +2012,7 @@ pub fn handle_command(
             let st = state.clone();
             thread::spawn(move || {
                 let cfg = st.config.read().unwrap().clone();
-                let ep = st.webdav_endpoint();
+                let ep = st.transfer_hub_endpoint();
                 if !ep.is_configured() {
                     push_toast("请先在「同步」页配置统一后端地址");
                     return;
@@ -2023,37 +2024,22 @@ pub fn handle_command(
                     .as_ref()
                     .map(|d| (d.endpoints.clone(), d.token.clone()))
                     .unwrap_or_default();
-                let _ = TransferEngine::announce_self_node_with_direct(
+                crate::transfer_hub::update_live_node(
                     &ep,
                     &cfg.device_id,
                     &cfg.display_name,
-                    d_eps,
-                    d_tok,
+                    &d_eps,
+                    &d_tok,
                 );
-                if let Ok(nodes) = TransferEngine::discover_nodes(&ep, &cfg.device_id) {
-                    *st.nodes.write().unwrap() = nodes;
-                }
-                let dl_dir = PathBuf::from(&cfg.downloads_dir);
-                if let Ok(relayed) = TransferEngine::poll_session_messages_webdav(
-                    &ep,
-                    &cfg.device_id,
-                    &dl_dir,
-                    |msg_id| {
-                        st.transfer_chat
-                            .lock()
-                            .map(|c| c.is_webdav_consumed(msg_id))
-                            .unwrap_or(false)
-                    },
-                ) {
-                    for msg in relayed {
-                        let msg_id = msg.id.clone();
-                        if let Ok(mut chat) = st.transfer_chat.lock() {
-                            chat.mark_webdav_consumed(&msg_id);
-                            chat.append_message(msg, false);
-                        }
+                match crate::transfer_hub::fetch_online_peers(&ep, &cfg.device_id) {
+                    Ok(nodes) => {
+                        *st.nodes.write().unwrap() = nodes;
+                        push_toast("已刷新在线设备列表");
+                    }
+                    Err(e) => {
+                        push_toast(format!("刷新失败：{e}"));
                     }
                 }
-                push_toast("已刷新设备列表");
                 push_snapshot(&st);
             });
             Ok(json!({}))
@@ -2117,9 +2103,9 @@ pub fn handle_command(
             let st = state.clone();
             thread::spawn(move || {
                 let cfg = st.config.read().unwrap().clone();
-                let dav_ep = st.webdav_endpoint();
-                if dav_ep.is_configured() {
-                    if let Ok(nodes) = TransferEngine::discover_nodes(&dav_ep, &cfg.device_id) {
+                let hub_ep = st.transfer_hub_endpoint();
+                if hub_ep.is_configured() {
+                    if let Ok(nodes) = crate::transfer_hub::fetch_online_peers(&hub_ep, &cfg.device_id) {
                         *st.nodes.write().unwrap() = nodes;
                     }
                 }
@@ -2128,10 +2114,20 @@ pub fn handle_command(
                     .read()
                     .unwrap()
                     .iter()
-                    .find(|n| n.node_id == peer_id)
+                    .find(|n| n.node_id.eq_ignore_ascii_case(&peer_id))
                     .cloned();
                 let Some(peer) = peer_opt else {
-                    push_toast("未找到目标设备，请先刷新设备列表");
+                    st.peer_states.write().unwrap().insert(
+                        peer_id.clone(),
+                        crate::transfer_chat::PeerConnectionState {
+                            connected: false,
+                            transport: "none".to_string(),
+                            active_endpoint: String::new(),
+                            last_connected_ms: 0,
+                        },
+                    );
+                    push_toast("对方当前未在线，无法建立连接");
+                    push_snapshot(&st);
                     return;
                 };
                 let (d_eps, d_tok) = st
@@ -2145,14 +2141,14 @@ pub fn handle_command(
                     from_node_id: cfg.device_id.clone(),
                     from_display_name: cfg.display_name.clone(),
                     from_platform: if cfg!(windows) { "windows" } else { "linux" }.to_string(),
-                    from_endpoints: d_eps,
-                    from_token: d_tok,
+                    from_endpoints: d_eps.clone(),
+                    from_token: d_tok.clone(),
                 };
                 let now = now_ms();
                 match crate::direct_transfer::probe_and_connect_peer(&peer, &hello) {
                     Ok(ep) => {
                         st.peer_states.write().unwrap().insert(
-                            peer_id.clone(),
+                            peer.node_id.clone(),
                             crate::transfer_chat::PeerConnectionState {
                                 connected: true,
                                 transport: "direct".to_string(),
@@ -2161,8 +2157,8 @@ pub fn handle_command(
                             },
                         );
                         let sys = crate::transfer_chat::TransferChatMessage {
-                            id: format!("sys_out_{peer_id}_{now}"),
-                            peer_node_id: peer_id.clone(),
+                            id: format!("sys_out_{}_{now}", peer.node_id),
+                            peer_node_id: peer.node_id.clone(),
                             sender_node_id: cfg.device_id,
                             sender_name: cfg.display_name,
                             direction: "system".to_string(),
@@ -2183,68 +2179,54 @@ pub fn handle_command(
                         push_toast(format!("已直连：{}", peer.display_name));
                     }
                     Err(_) => {
-                        let peer_online = peer.last_seen_ms > 0
-                            && now.saturating_sub(peer.last_seen_ms) <= PEER_ONLINE_WINDOW_MS;
-                        if peer_online && dav_ep.is_configured() {
-                            let hello_msg = crate::transfer_chat::TransferChatMessage {
-                                id: format!("hello_{now}"),
-                                peer_node_id: peer_id.clone(),
-                                sender_node_id: cfg.device_id.clone(),
-                                sender_name: cfg.display_name.clone(),
-                                direction: "system".to_string(),
-                                kind: "connect_hello".to_string(),
-                                text: format!("{} 已通过中转建立连接", cfg.display_name),
-                                file_name: String::new(),
-                                file_size: 0,
-                                mime_type: String::new(),
-                                local_path: String::new(),
-                                remote_path: String::new(),
-                                transport: "webdav".to_string(),
-                                status: "sent".to_string(),
-                                timestamp_ms: now,
-                            };
-                            if TransferEngine::send_session_message_webdav(
-                                &dav_ep,
-                                &cfg.device_id,
-                                &peer_id,
-                                &hello_msg,
-                                None,
-                            )
-                            .is_ok()
-                            {
+                        let sig = crate::transfer_hub::HubSignalRequest {
+                            from_node_id: cfg.device_id.clone(),
+                            from_display_name: cfg.display_name.clone(),
+                            from_platform: if cfg!(windows) { "windows" } else { "linux" }.to_string(),
+                            from_endpoints: d_eps,
+                            from_token: d_tok,
+                            to_node_id: peer.node_id.clone(),
+                            kind: "connect".to_string(),
+                            id: format!("hello_{now}"),
+                            text: String::new(),
+                            timestamp_ms: now,
+                        };
+                        match crate::transfer_hub::send_signal(&hub_ep, &sig) {
+                            Ok(()) => {
                                 st.peer_states.write().unwrap().insert(
-                                    peer_id.clone(),
+                                    peer.node_id.clone(),
                                     crate::transfer_chat::PeerConnectionState {
                                         connected: true,
-                                        transport: "webdav".to_string(),
+                                        transport: "relay".to_string(),
                                         active_endpoint: String::new(),
                                         last_connected_ms: now,
                                     },
                                 );
                                 let sys = crate::transfer_chat::TransferChatMessage {
-                                    id: format!("sys_relay_{peer_id}_{now}"),
-                                    peer_node_id: peer_id.clone(),
+                                    id: format!("sys_relay_{}_{now}", peer.node_id),
+                                    peer_node_id: peer.node_id.clone(),
                                     sender_node_id: cfg.device_id,
                                     sender_name: cfg.display_name,
                                     direction: "system".to_string(),
                                     kind: "system".to_string(),
-                                    text: format!("直连不可达，已通过 WebDAV 中转与 {} 建立连接", peer.display_name),
+                                    text: format!("直连不可达，已通过服务端实时中转与 {} 建立连接", peer.display_name),
                                     file_name: String::new(),
                                     file_size: 0,
                                     mime_type: String::new(),
                                     local_path: String::new(),
                                     remote_path: String::new(),
-                                    transport: "webdav".to_string(),
+                                    transport: "relay".to_string(),
                                     status: "sent".to_string(),
                                     timestamp_ms: now,
                                 };
                                 if let Ok(mut chat) = st.transfer_chat.lock() {
                                     chat.append_message(sys, false);
                                 }
-                                push_toast(format!("无法直连，已通过中转连接：{}", peer.display_name));
-                            } else {
+                                push_toast(format!("已通过实时中转连接：{}", peer.display_name));
+                            }
+                            Err(e) => {
                                 st.peer_states.write().unwrap().insert(
-                                    peer_id.clone(),
+                                    peer.node_id.clone(),
                                     crate::transfer_chat::PeerConnectionState {
                                         connected: false,
                                         transport: "none".to_string(),
@@ -2252,22 +2234,8 @@ pub fn handle_command(
                                         last_connected_ms: 0,
                                     },
                                 );
-                                push_toast(format!("连接 {} 失败：中转服务不可用", peer.display_name));
+                                push_toast(format!("连接 {} 失败：{e}", peer.display_name));
                             }
-                        } else {
-                            st.peer_states.write().unwrap().insert(
-                                peer_id.clone(),
-                                crate::transfer_chat::PeerConnectionState {
-                                    connected: false,
-                                    transport: "none".to_string(),
-                                    active_endpoint: String::new(),
-                                    last_connected_ms: 0,
-                                },
-                            );
-                            push_toast(format!(
-                                "{} 当前未在线，无法建立连接，请先在对方设备上启动 EchoIME",
-                                peer.display_name
-                            ));
                         }
                     }
                 }
@@ -2349,11 +2317,23 @@ pub fn handle_command(
                         chat.update_message_status(&peer_id, &msg_id, "sent", Some("direct"));
                     }
                 } else {
-                    let ep = st.webdav_endpoint();
-                    match TransferEngine::send_session_message_webdav(&ep, &cfg.device_id, &peer_id, &msg, None) {
-                        Ok(_) => {
+                    let hub_ep = st.transfer_hub_endpoint();
+                    let sig = crate::transfer_hub::HubSignalRequest {
+                        from_node_id: cfg.device_id.clone(),
+                        from_display_name: cfg.display_name.clone(),
+                        from_platform: if cfg!(windows) { "windows" } else { "linux" }.to_string(),
+                        from_endpoints: Vec::new(),
+                        from_token: String::new(),
+                        to_node_id: peer_id.clone(),
+                        kind: "text".to_string(),
+                        id: msg_id.clone(),
+                        text: msg.text.clone(),
+                        timestamp_ms: now,
+                    };
+                    match crate::transfer_hub::send_signal(&hub_ep, &sig) {
+                        Ok(()) => {
                             if let Ok(mut chat) = st.transfer_chat.lock() {
-                                chat.update_message_status(&peer_id, &msg_id, "sent", Some("webdav"));
+                                chat.update_message_status(&peer_id, &msg_id, "sent", Some("relay"));
                             }
                         }
                         Err(e) => {
@@ -2881,17 +2861,26 @@ fn send_paths_to_peer(state: &Arc<AppState>, peer_id: &str, files: Vec<String>) 
             }
             sent_ok += 1;
         } else {
-            let ep = state.webdav_endpoint();
-            match TransferEngine::send_session_message_webdav(
-                &ep,
+            let hub_ep = state.transfer_hub_endpoint();
+            let meta = crate::direct_transfer::DirectFileMeta {
+                id: msg_id.clone(),
+                from_node_id: cfg.device_id.clone(),
+                from_display_name: cfg.display_name.clone(),
+                kind: msg.kind.clone(),
+                file_name: fname.clone(),
+                mime_type: mime.clone(),
+                timestamp_ms: now,
+            };
+            match crate::transfer_hub::send_file_relay(
+                &hub_ep,
                 &cfg.device_id,
                 peer_id,
-                &msg,
-                Some(p),
+                p,
+                &meta,
             ) {
-                Ok(_) => {
+                Ok(()) => {
                     if let Ok(mut chat) = state.transfer_chat.lock() {
-                        chat.update_message_status(peer_id, &msg_id, "sent", Some("webdav"));
+                        chat.update_message_status(peer_id, &msg_id, "sent", Some("relay"));
                     }
                     sent_ok += 1;
                 }

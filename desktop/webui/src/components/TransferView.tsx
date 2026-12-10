@@ -307,7 +307,7 @@ export function TransferView({ snap, initialPeerId, toastText }: Props) {
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium ${
                     peerState?.connected && peerState.transport === "direct"
                       ? "bg-[#07C160]/15 text-[#07C160]"
-                      : peerState?.connected && peerState.transport === "webdav"
+                      : peerState?.connected && (peerState.transport === "relay" || peerState.transport === "webdav")
                         ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
                         : "bg-black/5 dark:bg-white/10 text-[#6B7280]"
                   }`}
@@ -315,8 +315,8 @@ export function TransferView({ snap, initialPeerId, toastText }: Props) {
                   <Wifi className="w-3 h-3" />
                   {peerState?.connected && peerState.transport === "direct"
                     ? "已直连"
-                    : peerState?.connected && peerState.transport === "webdav"
-                      ? "已连接 · 中转保底"
+                    : peerState?.connected && (peerState.transport === "relay" || peerState.transport === "webdav")
+                      ? "已连接 · 实时中转"
                       : "未连接"}
                 </span>
               </div>

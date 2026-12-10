@@ -379,3 +379,223 @@ async fn webdav_lifecycle_isolation_and_transfer_sse() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn transfer_hub_online_presence_signal_and_zero_disk_relay() {
+    use futures_util::StreamExt;
+
+    let dir = temp_data_dir("transfer_hub");
+    let state = make_state(dir.clone());
+    let app = build_router(state);
+    let auth = basic_hdr("alice", "secret123");
+
+    // 1. PeerA & PeerB connect to /api/v1/transfer/stream
+    let resp_a = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/transfer/stream?nodeId=PeerA&displayName=PhoneA&platform=android&directToken=tokA")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    let _stream_a = resp_a.into_body().into_data_stream();
+
+    let resp_b = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/transfer/stream?nodeId=PeerB&displayName=DesktopB&platform=windows&directToken=tokB")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::OK);
+    let mut stream_b = resp_b.into_body().into_data_stream();
+
+    // 2. GET /api/v1/transfer/peers?exclude=peera (case-insensitive self exclusion)
+    let r_peers = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/transfer/peers?exclude=peera")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_peers.status(), StatusCode::OK);
+    let body_peers = r_peers.into_body().collect().await.unwrap().to_bytes();
+    let v_peers: serde_json::Value = serde_json::from_slice(&body_peers).unwrap();
+    let peers = v_peers["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0]["nodeId"], "PeerB");
+
+    // 3. Signal self-to-self rejected (400), offline peer rejected (404), online peer delivered (200)
+    let r_self = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/transfer/signal")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "fromNodeId": "PeerA",
+                        "toNodeId": "peera",
+                        "kind": "text",
+                        "text": "self"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_self.status(), StatusCode::BAD_REQUEST);
+
+    let r_off = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/transfer/signal")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "fromNodeId": "PeerA",
+                        "toNodeId": "OfflinePeer",
+                        "kind": "connect"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_off.status(), StatusCode::NOT_FOUND);
+
+    let r_sig = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/transfer/signal")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "fromNodeId": "PeerA",
+                        "fromDisplayName": "PhoneA",
+                        "toNodeId": "PeerB",
+                        "kind": "text",
+                        "id": "txt_1",
+                        "text": "hello live hub"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sig.status(), StatusCode::OK);
+
+    // 4. Zero-disk streaming file relay (256 KB binary payload)
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    let meta_json = serde_json::json!({
+        "id": "f_relay_1",
+        "fromNodeId": "PeerA",
+        "fromDisplayName": "PhoneA",
+        "kind": "file",
+        "fileName": "sample.bin",
+        "mimeType": "application/octet-stream",
+        "timestampMs": 123456
+    })
+    .to_string();
+    let meta_b64 = STANDARD.encode(meta_json.as_bytes());
+
+    let app_send = app.clone();
+    let auth_send = auth.clone();
+    let payload_send = payload.clone();
+    let send_task = tokio::spawn(async move {
+        app_send
+            .oneshot(
+                Request::post("/api/v1/transfer/relay/send")
+                    .header(header::AUTHORIZATION, auth_send)
+                    .header("X-Echo-From", "PeerA")
+                    .header("X-Echo-To", "PeerB")
+                    .header("X-Echo-Meta", meta_b64)
+                    .header(header::CONTENT_LENGTH, payload_send.len().to_string())
+                    .body(Body::from(payload_send))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+
+    // Read PeerB's SSE stream until we get relay_offer
+    let mut stream_id = String::new();
+    let mut sse_buf = String::new();
+    for _ in 0..64 {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), stream_b.next())
+            .await
+            .expect("timeout waiting for relay_offer")
+            .expect("stream_b ended")
+            .expect("stream_b error");
+        sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+        if let Some(pos) = sse_buf.find("relay_offer") {
+            let tail = &sse_buf[pos..];
+            if let Some(dpos) = tail.find("data:") {
+                let rest = &tail[dpos + 5..];
+                if let Some(nl) = rest.find('\n') {
+                    let line = rest[..nl].trim();
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        if let Some(sid) = v["streamId"].as_str() {
+                            stream_id = sid.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(!stream_id.is_empty(), "expected relay_offer streamId, got: {sse_buf}");
+
+    // PeerB connects to recv endpoint
+    let r_recv = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/transfer/relay/recv/{stream_id}"))
+                .header(header::AUTHORIZATION, &auth)
+                .header("X-Echo-Node-Id", "PeerB")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_recv.status(), StatusCode::OK);
+    let received_bytes = r_recv.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&received_bytes[..], &payload[..]);
+
+    let r_send = send_task.await.unwrap();
+    assert_eq!(r_send.status(), StatusCode::OK);
+
+    // Assert zero files were written inside dav_dir or clipboard_dir
+    assert_eq!(std::fs::read_dir(dir.join("dav")).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(dir.join("clipboard/file")).unwrap().count(), 0);
+
+    // 5. Dropping PeerA & PeerB SSE streams removes them from online peers
+    drop(stream_b);
+    drop(_stream_a);
+    let r_after = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/transfer/peers")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let v_after: serde_json::Value =
+        serde_json::from_slice(&r_after.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v_after["peers"].as_array().unwrap().len(), 0);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

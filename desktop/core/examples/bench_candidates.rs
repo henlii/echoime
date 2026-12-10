@@ -135,6 +135,26 @@ fn run_suite(
         jiucuo_top
     );
 
+    // 回归验证：简拼 konggej 必须显示「空格键」、get_state 一致、按空格上屏「空格键」
+    for (py, expected) in [("konggej", "空格键"), ("shuruf", "输入法"), ("jiucup", "纠错")] {
+        let _ = engine.clear_composition(sid);
+        let mut shown = String::new();
+        for b in py.bytes() {
+            let out = engine.process_key(sid, b as i32, 0);
+            shown = out.context.candidates.first().map(|c| c.text.clone()).unwrap_or_default();
+        }
+        let (state_ctx, _) = engine.get_state(sid);
+        let state_top = state_ctx.candidates.first().map(|c| c.text.clone()).unwrap_or_default();
+        let commit_out = engine.process_key(sid, 0x20, 0);
+        let committed = commit_out.commit.unwrap_or_default();
+        println!(
+            "  [regression] {py}: shown={shown:?} | get_state={state_top:?} | space_commit={committed:?} (expect={expected:?})"
+        );
+        assert_eq!(shown, state_top, "display and get_state diverged for {py}");
+        assert_eq!(shown, committed, "display and Space commit diverged for {py}");
+        assert_eq!(committed, expected, "unexpected commit for {py}");
+    }
+
     drop(engine);
     let _ = fs::remove_dir_all(&tmp);
 }

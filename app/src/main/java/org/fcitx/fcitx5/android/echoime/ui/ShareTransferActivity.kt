@@ -30,6 +30,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.echoime.sync.EchoFileTransferEngine
+import org.fcitx.fcitx5.android.echoime.sync.EchoTransferChatStore
+import org.fcitx.fcitx5.android.echoime.sync.EchoTransferHubClient
 import org.fcitx.fcitx5.android.echoime.sync.SyncNetworkNode
 import splitties.dimensions.dp
 
@@ -49,6 +51,8 @@ class ShareTransferActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        EchoTransferChatStore.init(applicationContext)
+        EchoTransferHubClient.ensureStarted(applicationContext)
         setFinishOnTouchOutside(false)
         setTitle(R.string.echo_share_transfer_label)
 
@@ -136,6 +140,10 @@ class ShareTransferActivity : ComponentActivity() {
             )
         )
         setContentView(root)
+        window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.90).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
 
         if (savedInstanceState != null) {
             finish()
@@ -167,9 +175,12 @@ class ShareTransferActivity : ComponentActivity() {
             .getOrDefault(emptyList())
             .filter { EchoFileTransferEngine.isSafeExternalShareUri(this, it) }
         val sharedText = if (action == Intent.ACTION_SEND && uris.isEmpty()) {
-            runCatching { incoming.getStringExtra(Intent.EXTRA_TEXT) }
-                .getOrNull()
-                ?.takeIf { it.isNotEmpty() }
+            val fromExtra = runCatching {
+                incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            }.getOrNull()?.takeIf { it.isNotEmpty() }
+            fromExtra ?: runCatching {
+                incoming.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+            }.getOrNull()?.takeIf { it.isNotEmpty() }
         } else {
             null
         }
@@ -184,10 +195,10 @@ class ShareTransferActivity : ComponentActivity() {
     }
 
     private fun loadAndShowDevicePicker(uris: List<Uri>, sharedText: String?) {
-        if (!EchoFileTransferEngine.isWebDavConfigured()) {
+        if (!EchoFileTransferEngine.isTransferHubConfigured()) {
             Toast.makeText(
                 applicationContext,
-                "请先在 EchoIME 同步设置中配置 WebDAV 以发现目标设备",
+                "请先在 EchoIME 云同步设置中配置同步服务端",
                 Toast.LENGTH_LONG
             ).show()
             finish()
@@ -210,7 +221,7 @@ class ShareTransferActivity : ComponentActivity() {
             if (nodes.isEmpty()) {
                 Toast.makeText(
                     applicationContext,
-                    "未发现其他在线设备，请确认对端已启动 EchoIME 并配置同一 WebDAV",
+                    "当前没有其他在线设备，请确认对端已运行 EchoIME 并连接同一同步服务端",
                     Toast.LENGTH_LONG
                 ).show()
                 finish()
@@ -232,11 +243,20 @@ class ShareTransferActivity : ComponentActivity() {
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                     val v = super.getView(position, convertView, parent)
                     val node = nodes[position]
-                    val onlineTag = if (System.currentTimeMillis() - node.lastSeenMs <= 10 * 60 * 1000L) "在线" else "离线"
+                    val onlineTag = if (EchoFileTransferEngine.isNodeOnline(node)) "在线" else "离线"
                     val title = node.displayName.ifBlank { node.nodeId }
-                    v.findViewById<TextView>(android.R.id.text1).text =
-                        "$title · $onlineTag"
-                    v.findViewById<TextView>(android.R.id.text2).text = node.formatSubtitle()
+                    v.setPadding(dp(8), dp(10), dp(8), dp(10))
+                    v.findViewById<TextView>(android.R.id.text1).apply {
+                        text = "$title · $onlineTag"
+                        textSize = 15f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(ContextCompat.getColor(this@ShareTransferActivity, R.color.echo_text_primary))
+                    }
+                    v.findViewById<TextView>(android.R.id.text2).apply {
+                        text = node.formatSubtitle()
+                        textSize = 12.5f
+                        setTextColor(ContextCompat.getColor(this@ShareTransferActivity, R.color.echo_text_secondary))
+                    }
                     return v
                 }
             }
@@ -270,13 +290,18 @@ class ShareTransferActivity : ComponentActivity() {
                     "$peerTitle 当前未在线，无法建立连接",
                     Toast.LENGTH_LONG
                 ).show()
-                if (!isFinishing) finish()
+                if (!isFinishing && !isDestroyed) {
+                    transferStarted = false
+                    progressContainer.visibility = View.GONE
+                    pickerContainer.visibility = View.VISIBLE
+                    setFinishOnTouchOutside(true)
+                }
                 return@launch
             }
             showProgress("正在发送到 $peerTitle…")
             val result = EchoFileTransferEngine.sendTextToPeer(appCtx, peer, text)
             result.onSuccess { channel ->
-                val via = if (channel == "direct") "局域网直连" else "云端中转"
+                val via = if (channel == "direct") "局域网直连" else "实时中转"
                 Toast.makeText(
                     appCtx,
                     "已发送文本到 $peerTitle（$via）",
@@ -307,11 +332,16 @@ class ShareTransferActivity : ComponentActivity() {
                     "$peerTitle 当前未在线，无法建立连接",
                     Toast.LENGTH_LONG
                 ).show()
-                if (!isFinishing) finish()
+                if (!isFinishing && !isDestroyed) {
+                    transferStarted = false
+                    progressContainer.visibility = View.GONE
+                    pickerContainer.visibility = View.VISIBLE
+                    setFinishOnTouchOutside(true)
+                }
                 return@launch
             }
             showProgress(getString(R.string.echo_transfer_uploading_to, uris.size, peerTitle))
-            val result = EchoFileTransferEngine.sendUrisToPeerChat(appCtx, peer, uris)
+            val result = EchoFileTransferEngine.sendUrisToPeerChat(this@ShareTransferActivity, peer, uris)
             result.onSuccess { sentCount ->
                 Toast.makeText(
                     appCtx,
@@ -349,7 +379,7 @@ class ShareTransferActivity : ComponentActivity() {
             }
         }
         val clip = incoming.clipData
-        if (result.isEmpty() && clip != null) {
+        if (clip != null) {
             for (i in 0 until clip.itemCount) {
                 clip.getItemAt(i)?.uri?.let { result.add(it) }
             }

@@ -221,4 +221,8 @@ object EchoTransferChatStore {
     fun getPeerState(peerNodeId: String): PeerConnectionState = synchronized(lock) {
         peerStates[peerNodeId] ?: PeerConnectionState()
     }
+
+    fun allKnownPeerIds(): Set<String> = synchronized(lock) {
+        peerStates.keys.toSet()
+    }
 }

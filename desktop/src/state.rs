@@ -125,6 +125,7 @@ pub struct AppState {
     pub transfer_chat: Mutex<TransferChatStore>,
     pub direct_server: RwLock<Option<crate::direct_transfer::DirectTransferInfo>>,
     pub peer_states: RwLock<HashMap<String, PeerConnectionState>>,
+    pub transfer_hub_reconnect: AtomicBool,
 }
 
 impl AppState {
@@ -173,6 +174,7 @@ impl AppState {
             )),
             direct_server: RwLock::new(None),
             peer_states: RwLock::new(HashMap::new()),
+            transfer_hub_reconnect: AtomicBool::new(false),
         })
     }
 
@@ -186,6 +188,19 @@ impl AppState {
 
     pub fn webdav_endpoint(&self) -> EndpointConfig {
         self.config.read().unwrap().effective_webdav_endpoint()
+    }
+
+    pub fn transfer_hub_endpoint(&self) -> EndpointConfig {
+        let cfg = self.config.read().unwrap();
+        let unified = cfg.unified_endpoint();
+        if unified.is_configured() {
+            return unified;
+        }
+        let dav = cfg.effective_webdav_endpoint();
+        if dav.is_configured() {
+            return dav;
+        }
+        cfg.effective_clipboard_endpoint()
     }
 
     pub fn sc_cache_dir(&self) -> PathBuf {

@@ -23,6 +23,7 @@ mod state;
 mod sync_clipboard;
 mod transfer;
 mod transfer_chat;
+mod transfer_hub;
 mod updater;
 mod weasel_config;
 mod webdav;
@@ -283,7 +284,13 @@ fn main() {
         }
     }
 
-    // 3. WebDAV node heartbeat + inbox watcher + periodic Rime sync
+    // 2b. 文件传输实时在线与零落盘流式中转通道（SSE 长连接）
+    {
+        let st = state.clone();
+        thread::spawn(move || transfer_hub::transfer_hub_loop(st));
+    }
+
+    // 3. Periodic Rime WebDAV sync
     {
         let st = state.clone();
         thread::spawn(move || webdav_and_rime_loop(st));
@@ -1562,129 +1569,13 @@ pub(crate) fn trigger_rime_sync(state: &Arc<AppState>, force_weasel_sync: bool) 
 }
 
 fn webdav_and_rime_loop(state: Arc<AppState>) {
-    let mut last_announce = Instant::now() - Duration::from_secs(600);
     let mut last_rime_sync = Instant::now() - Duration::from_secs(7200);
-    let mut first_inbox_scan = true;
 
     while !state.shutdown.load(Ordering::Relaxed) {
         let cfg = state.config.read().unwrap().clone();
         let ep = state.webdav_endpoint();
 
         if !state.paused.load(Ordering::Relaxed) && ep.is_configured() {
-            // Announce self node (with direct endpoints & token) & refresh node list every 4 minutes
-            if last_announce.elapsed() >= Duration::from_secs(240) {
-                let (d_eps, d_tok) = state
-                    .direct_server
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .map(|d| (d.endpoints.clone(), d.token.clone()))
-                    .unwrap_or_default();
-                if TransferEngine::announce_self_node_with_direct(
-                    &ep,
-                    &cfg.device_id,
-                    &cfg.display_name,
-                    d_eps,
-                    d_tok,
-                )
-                .is_ok()
-                {
-                    state.webdav_healthy.store(true, Ordering::Relaxed);
-                    last_announce = Instant::now();
-                }
-                if let Ok(nodes) = TransferEngine::discover_nodes(&ep, &cfg.device_id) {
-                    *state.nodes.write().unwrap() = nodes;
-                }
-            }
-
-            // Poll WebDAV session relay messages (fallback when direct transfer was offline)
-            let dl_dir = std::path::PathBuf::from(&cfg.downloads_dir);
-            if let Ok(relayed) = TransferEngine::poll_session_messages_webdav(
-                &ep,
-                &cfg.device_id,
-                &dl_dir,
-                |msg_id| {
-                    state
-                        .transfer_chat
-                        .lock()
-                        .map(|c| c.is_webdav_consumed(msg_id))
-                        .unwrap_or(false)
-                },
-            ) {
-                for mut msg in relayed {
-                    let msg_id = msg.id.clone();
-                    let now = crate::sync_clipboard::now_ms();
-                    if msg.kind == "connect_hello" {
-                        {
-                            let mut ps = state.peer_states.write().unwrap();
-                            ps.insert(
-                                msg.sender_node_id.clone(),
-                                transfer_chat::PeerConnectionState {
-                                    connected: true,
-                                    transport: "webdav".to_string(),
-                                    active_endpoint: String::new(),
-                                    last_connected_ms: now,
-                                },
-                            );
-                        }
-                        let sender_name = msg.sender_name.clone();
-                        msg.direction = "system".to_string();
-                        msg.kind = "system".to_string();
-                        msg.text = format!("{sender_name} 已通过中转与本机建立连接");
-                        let inserted = if let Ok(mut chat) = state.transfer_chat.lock() {
-                            chat.mark_webdav_consumed(&msg_id);
-                            chat.append_message(msg, false)
-                        } else {
-                            false
-                        };
-                        if inserted {
-                            platform::show_balloon(
-                                "EchoIME 文件传输已连接",
-                                &format!("{sender_name} 已通过中转与本机建立连接"),
-                            );
-                            settings_bridge::push_snapshot(&state);
-                        }
-                        continue;
-                    }
-                    let title = format!("收到来自 {} 的中转消息", msg.sender_name);
-                    let body = if msg.kind == "text" {
-                        msg.text.chars().take(60).collect::<String>()
-                    } else {
-                        format!("文件：{}", msg.file_name)
-                    };
-                    let inserted = if let Ok(mut chat) = state.transfer_chat.lock() {
-                        chat.mark_webdav_consumed(&msg_id);
-                        chat.append_message(msg, !webview_window::is_transfer_open())
-                    } else {
-                        false
-                    };
-                    if inserted {
-                        platform::show_balloon(&title, &body);
-                        settings_bridge::push_snapshot(&state);
-                    }
-                }
-            }
-
-            // Poll inbox & shared folder
-            if let Ok(list) = TransferEngine::list_incoming(&ep, &cfg.device_id) {
-                state.webdav_healthy.store(true, Ordering::Relaxed);
-                let mut seen = state.notified_inbox_paths.lock().unwrap();
-                for item in &list {
-                    if item.bucket == "inbox" && !seen.contains(&item.remote_path) {
-                        seen.insert(item.remote_path.clone());
-                        if !first_inbox_scan {
-                            platform::show_balloon(
-                                "EchoIME 收到新文件",
-                                &format!("{}（点击托盘打开接收）", item.name),
-                            );
-                            state.log(format!("收到发给本机的新文件：{}", item.name));
-                        }
-                    }
-                }
-                first_inbox_scan = false;
-                *state.incoming.write().unwrap() = list;
-            }
-
             // Periodic Rime sync (defer while user is actively typing)
             let rime_interval = Duration::from_secs(cfg.rime_sync_interval_min.max(5) * 60);
             if cfg.rime_enabled && last_rime_sync.elapsed() >= rime_interval {
@@ -1702,7 +1593,7 @@ fn webdav_and_rime_loop(state: Arc<AppState>) {
             }
         }
 
-        let sleep_sec = cfg.inbox_poll_interval_sec.max(5);
+        let sleep_sec = cfg.inbox_poll_interval_sec.max(15);
         for _ in 0..sleep_sec {
             if state.shutdown.load(Ordering::Relaxed) {
                 return;

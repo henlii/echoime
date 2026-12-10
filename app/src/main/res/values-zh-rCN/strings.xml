@@ -322,7 +322,7 @@
     <string name="keyboard_height_percent_base">键盘高度百分比</string>
     <string name="display_metrics">显示指标 (Resources.getDisplayMetrics)</string>
     <string name="real_size">真实尺寸 (Display.getRealSize)</string>
-    <string name="echo_sync">云同步（EchoIME）</string>
+    <string name="echo_sync">云同步</string>
     <string name="echo_sync_security_notice_title">网络安全提示</string>
     <string name="echo_sync_security_notice_summary">为兼容自建局域网或内网组网，已允许明文 HTTP；公网部署请务必使用 HTTPS 地址。</string>
     <string name="echo_sync_server_category">同步服务器（统一配置）</string>
@@ -369,7 +369,7 @@
     <string name="echo_sync_status_none">尚未同步</string>
     <string name="space_behavior_voice_input">语音输入</string>
     <string name="voice_input_not_available">未找到已启用的系统语音输入</string>
-    <string name="echo_transfer">文件传输（EchoIME）</string>
+    <string name="echo_transfer">文件传输</string>
     <string name="echo_share_transfer_label">通过 EchoIME 传文件</string>
     <string name="echo_bar_image_prefix">[图片]</string>
     <string name="echo_bar_file_prefix">[文件]</string>
@@ -455,7 +455,7 @@
     <string name="echo_setup_step_indicator">第 %1$d 步 / 共 %2$d 步</string>
     <string name="echo_setup_subtitle">内置雾凇拼音、跨设备同步与文件传输</string>
     <string name="keyboard_swipe_move_cursor">键盘区左右滑动移动光标</string>
-    <string name="echo_voice_ai">语音与 AI（EchoIME）</string>
+    <string name="echo_voice_ai">语音与 AI</string>
     <string name="echo_voice_general_category">语音触发与权限</string>
     <string name="echo_voice_builtin_enabled">按住空格录音（内置语音）</string>
     <string name="echo_voice_builtin_enabled_summary">按住空格键开始说话，松开自动转文字，上滑取消；关闭则回退系统语音输入法</string>

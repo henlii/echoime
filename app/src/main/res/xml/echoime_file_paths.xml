@@ -7,6 +7,9 @@
         name="transfer"
         path="echoime_transfer/" />
     <cache-path
+        name="transfer_out"
+        path="echoime_transfer_out/" />
+    <cache-path
         name="updates"
         path="echoime_updates/" />
     <external-files-path

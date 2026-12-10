@@ -41,8 +41,8 @@ object EchoTransferNotifier {
     }
 
     fun notifyConnected(context: Context, peerName: String, transport: String = "direct") {
-        val body = if (transport == "webdav") {
-            "$peerName 已通过中转与本机建立连接，可开始互传"
+        val body = if (transport == "relay" || transport == "webdav") {
+            "$peerName 已通过实时中转与本机建立连接，可开始互传"
         } else {
             "$peerName 已与本机建立直连，可开始互传"
         }

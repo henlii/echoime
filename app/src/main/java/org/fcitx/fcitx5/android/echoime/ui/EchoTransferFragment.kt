@@ -37,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.echoime.sync.EchoFileTransferEngine
 import org.fcitx.fcitx5.android.echoime.sync.EchoTransferChatStore
+import org.fcitx.fcitx5.android.echoime.sync.EchoTransferHubClient
 import org.fcitx.fcitx5.android.echoime.sync.PeerConnectionState
 import org.fcitx.fcitx5.android.echoime.sync.SyncNetworkNode
 import org.fcitx.fcitx5.android.echoime.sync.TransferChatMessage
@@ -86,6 +87,22 @@ class EchoTransferFragment : Fragment() {
         if (isAdded) {
             activity?.runOnUiThread {
                 if (isAdded) {
+                    refreshUiFromStore()
+                }
+            }
+        }
+    }
+
+    private val nodesListener: () -> Unit = {
+        if (isAdded) {
+            activity?.runOnUiThread {
+                if (isAdded) {
+                    discoveredNodes = EchoFileTransferEngine.getCachedOnlineNodes()
+                    selectedPeer?.let { cur ->
+                        discoveredNodes.firstOrNull { it.nodeId.equals(cur.nodeId, ignoreCase = true) }?.let { updated ->
+                            selectedPeer = updated
+                        }
+                    }
                     refreshUiFromStore()
                 }
             }
@@ -167,13 +184,13 @@ class EchoTransferFragment : Fragment() {
         })
 
         emptyDevicesView = TextView(ctx).apply {
-            text = "暂未发现其他设备\n在电脑或其他手机配置同一 WebDAV 后点击刷新"
+            text = "暂未发现其他在线设备\n在电脑或其他手机运行 EchoIME 并连接同一同步服务端即可自动上线"
             textSize = 13.5f
             gravity = Gravity.CENTER
             setTextColor(textSecondary)
             setPadding(dp(24), dp(48), dp(24), dp(24))
             setOnClickListener {
-                if (!EchoFileTransferEngine.isWebDavConfigured()) {
+                if (!EchoFileTransferEngine.isTransferHubConfigured()) {
                     navigateWithAnim(SettingsRoute.EchoSync)
                 } else {
                     refreshNodesAndPoll(forceAnnounce = true)
@@ -398,8 +415,10 @@ class EchoTransferFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         val ctx = requireContext()
-        EchoFileTransferEngine.ensureDirectServerStarted(ctx)
+        EchoTransferHubClient.ensureStarted(ctx)
         EchoTransferChatStore.addListener(storeListener)
+        EchoFileTransferEngine.addNodesListener(nodesListener)
+        discoveredNodes = EchoFileTransferEngine.getCachedOnlineNodes()
         updateSelfHeader()
         refreshNodesAndPoll(forceAnnounce = true)
     }
@@ -414,8 +433,8 @@ class EchoTransferFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         EchoTransferChatStore.activeChatPeerId = selectedPeer?.nodeId
+        discoveredNodes = EchoFileTransferEngine.getCachedOnlineNodes()
         refreshUiFromStore()
-        if (selectedPeer != null) startRelayPoller()
     }
 
     override fun onDestroyView() {
@@ -423,6 +442,7 @@ class EchoTransferFragment : Fragment() {
         relayPollJob = null
         EchoTransferChatStore.activeChatPeerId = null
         EchoTransferChatStore.removeListener(storeListener)
+        EchoFileTransferEngine.removeNodesListener(nodesListener)
         super.onDestroyView()
     }
 
@@ -464,20 +484,19 @@ class EchoTransferFragment : Fragment() {
     private fun refreshNodesAndPoll(forceAnnounce: Boolean) {
         val ctx = context ?: return
         viewLifecycleOwner.lifecycleScope.launch {
-            if (EchoFileTransferEngine.isWebDavConfigured()) {
+            if (EchoFileTransferEngine.isTransferHubConfigured()) {
                 val res = EchoFileTransferEngine.discoverNodes(forceAnnounce = forceAnnounce)
                 res.onSuccess { list ->
                     discoveredNodes = list
                     selectedPeer?.let { cur ->
-                        discoveredNodes.firstOrNull { it.nodeId == cur.nodeId }?.let { updated ->
+                        discoveredNodes.firstOrNull { it.nodeId.equals(cur.nodeId, ignoreCase = true) }?.let { updated ->
                             selectedPeer = updated
                         }
                     }
                     refreshUiFromStore()
                 }.onFailure { err ->
-                    if (forceAnnounce) ctx.toast("刷新设备失败：${err.message ?: "网络异常"}")
+                    if (forceAnnounce) ctx.toast("刷新在线设备失败：${err.message ?: "网络异常"}")
                 }
-                EchoFileTransferEngine.pollSessionMessages(ctx)
             } else {
                 discoveredNodes = emptyList()
                 refreshUiFromStore()
@@ -493,7 +512,6 @@ class EchoTransferFragment : Fragment() {
         chatPane.visibility = View.VISIBLE
         refreshUiFromStore()
         connectPeer(peer)
-        startRelayPoller()
     }
 
     private fun showDeviceListView() {
@@ -541,8 +559,8 @@ class EchoTransferFragment : Fragment() {
                 chatStatusBadge.text = "● 已直连（局域网/尾网）"
                 chatStatusBadge.setTextColor(Color.parseColor("#07C160"))
             }
-            st.connected && st.transport == "webdav" -> {
-                chatStatusBadge.text = "● 已连接（WebDAV 中转保底）"
+            st.connected && (st.transport == "relay" || st.transport == "webdav") -> {
+                chatStatusBadge.text = "● 已连接（服务端实时中转）"
                 chatStatusBadge.setTextColor(Color.parseColor("#D97706"))
             }
             else -> {
@@ -570,8 +588,11 @@ class EchoTransferFragment : Fragment() {
         ctx.toast("正在发送 ${uris.size} 个文件…")
         viewLifecycleOwner.lifecycleScope.launch {
             val res = EchoFileTransferEngine.sendUrisToPeerChat(ctx, peer, uris)
-            val ok = res.getOrDefault(0)
-            if (ok > 0) ctx.toast("已发送 $ok 个文件") else ctx.toast("发送失败")
+            res.onSuccess { ok ->
+                ctx.toast("已发送 $ok 个文件")
+            }.onFailure { err ->
+                ctx.toast("发送失败：${err.message ?: "未知错误"}")
+            }
         }
     }
 
@@ -839,9 +860,9 @@ class EchoTransferFragment : Fragment() {
         val ctx = context ?: return
         val file = File(msg.localPath)
         val actions = if (isImage) {
-            arrayOf("用其他应用打开", "保存到系统相册", "删除该条记录")
+            arrayOf("用其他应用打开", "转发 / 分享给其他应用", "保存到系统相册", "删除该条记录")
         } else {
-            arrayOf("用其他应用打开", "保存到系统下载目录", "删除该条记录")
+            arrayOf("用其他应用打开", "转发 / 分享给其他应用", "保存到系统下载目录", "删除该条记录")
         }
         AlertDialog.Builder(ctx)
             .setTitle(msg.fileName)
@@ -853,8 +874,10 @@ class EchoTransferFragment : Fragment() {
                         } else {
                             runCatching {
                                 val uri = EchoFileTransferEngine.getShareableUri(ctx, file)
+                                val mime = msg.mimeType.ifBlank { "*/*" }
                                 val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(uri, msg.mimeType.ifBlank { "*/*" })
+                                    setDataAndType(uri, mime)
+                                    clipData = ClipData.newRawUri(msg.fileName, uri)
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
                                 startActivity(Intent.createChooser(intent, "打开文件"))
@@ -862,6 +885,23 @@ class EchoTransferFragment : Fragment() {
                         }
                     }
                     1 -> {
+                        if (!file.isFile) {
+                            ctx.toast("本地缓存文件不存在")
+                        } else {
+                            runCatching {
+                                val uri = EchoFileTransferEngine.getShareableUri(ctx, file)
+                                val mime = msg.mimeType.ifBlank { "*/*" }
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = mime
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    clipData = ClipData.newRawUri(msg.fileName, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                startActivity(Intent.createChooser(intent, "分享文件"))
+                            }.onFailure { ctx.toast("无法分享该文件") }
+                        }
+                    }
+                    2 -> {
                         if (!file.isFile) {
                             ctx.toast("本地缓存文件不存在")
                         } else {
@@ -877,7 +917,7 @@ class EchoTransferFragment : Fragment() {
                             }
                         }
                     }
-                    2 -> EchoTransferChatStore.deleteMessage(msg.peerNodeId, msg.id)
+                    3 -> EchoTransferChatStore.deleteMessage(msg.peerNodeId, msg.id)
                 }
             }
             .show()

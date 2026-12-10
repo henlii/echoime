@@ -6,8 +6,10 @@ package org.fcitx.fcitx5.android.echoime.ui
 
 import android.content.Context
 import android.view.View
+import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -20,6 +22,20 @@ import java.io.File
 import java.util.Locale
 
 object EchoUpdateDialog {
+
+    private class MaxHeightScrollView(
+        context: Context,
+        private val maxHeightPx: Int
+    ) : ScrollView(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val cappedHeightSpec = if (maxHeightPx > 0) {
+                MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            } else {
+                heightMeasureSpec
+            }
+            super.onMeasure(widthMeasureSpec, cappedHeightSpec)
+        }
+    }
 
     private fun fmtSize(bytes: Long): String {
         if (bytes <= 0L) return "未知大小"
@@ -58,9 +74,40 @@ object EchoUpdateDialog {
             max = 100
             visibility = View.GONE
         }
-        container.addView(notesView)
-        container.addView(statusView)
-        container.addView(progressBar)
+        val maxNotesHeight = minOf(
+            context.dp(260),
+            (context.resources.displayMetrics.heightPixels * 0.40f).toInt().coerceAtLeast(context.dp(120))
+        )
+        val notesScrollView = MaxHeightScrollView(context, maxNotesHeight).apply {
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+            addView(
+                notesView,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        val matchWrap = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        container.addView(notesScrollView, matchWrap)
+        container.addView(
+            statusView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        container.addView(
+            progressBar,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
 
         val dialog = AlertDialog.Builder(context)
             .setTitle("EchoIME v${update.versionName} 版本详情")

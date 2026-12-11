@@ -18,8 +18,6 @@ import {
   Send,
   ArrowUpCircle,
   X,
-  Pause,
-  Play,
   ExternalLink,
 } from "lucide-react";
 import { ModelsView } from "./components/ModelsView";
@@ -115,7 +113,7 @@ function CandidatePreview({
   const count = Math.min(Math.max(Math.round(pageSize) || 5, 3), 9);
   const items = allItems.slice(0, count);
   return (
-    <div className="rounded-xl bg-[#EEF2F7] dark:bg-[#111318] p-5 flex items-center justify-center border border-[#E5E7EB] dark:border-[#262A34]">
+    <div className="rounded-xl bg-[#EEF2F7] dark:bg-[#111318] p-3.5 flex items-center justify-center border border-[#E5E7EB] dark:border-[#262A34]">
       <div
         className="rounded-xl px-3.5 py-2.5 shadow-md transition-all"
         style={{
@@ -165,11 +163,9 @@ export default function App() {
   const toastIdRef = useRef(0);
   const [phraseCode, setPhraseCode] = useState("");
   const [phraseText, setPhraseText] = useState("");
-  const [phraseWeight, setPhraseWeight] = useState("100");
   const [aiInput, setAiInput] = useState("");
   const [aiOutput, setAiOutput] = useState("");
   const [aiStyle, setAiStyle] = useState("auto");
-  const [selectedNode, setSelectedNode] = useState("__shared__");
   const [includeCloudKeys, setIncludeCloudKeys] = useState(false);
 
   const showToast = (msg: string) => {
@@ -421,7 +417,7 @@ export default function App() {
                   />
                   <StatusBadge
                     ok={snap.builtinImeReady}
-                    label={snap.builtinImeReady ? "内置雾凇词库已就绪" : "词库引擎初始化中"}
+                    label={snap.builtinImeReady ? "内置拼音引擎已就绪" : "词库引擎初始化中"}
                   />
                 </div>
                 <div className="rounded-lg bg-[#F8FAFC] dark:bg-[#242832] p-3.5 text-[12.5px] text-[#4B5563] dark:text-[#D1D5DB] space-y-1.5 leading-relaxed">
@@ -486,52 +482,6 @@ export default function App() {
                   />
                 </SettingRow>
               </SettingCard>
-              {(() => {
-                const hans = snap.grammarModels.find((m) => m.id === "rime_wanxiang_lts_zh_hans");
-                if (!hans) return null;
-                const dl = snap.modelDownload;
-                return (
-                  <SettingCard
-                    title="推荐增强：万象简体语法模型"
-                    subtitle="显著提升长句首选准确度（约 364 MB，下载后自动启用）"
-                  >
-                    <SettingRow
-                      label={hans.name}
-                      desc={
-                        dl
-                          ? `${dl.stage} (${Math.round((dl.downloadedBytes / Math.max(dl.totalBytes, 1)) * 100)}%)`
-                          : hans.active
-                            ? "已启用，长句语境重排生效中"
-                            : hans.installed
-                              ? "已下载，点击即可启用"
-                              : "未安装 · 已默认开启智能拼写纠错"
-                      }
-                    >
-                      {dl ? (
-                        <PillButton onClick={() => invoke("cancel_model_download")}>
-                          取消下载
-                        </PillButton>
-                      ) : hans.active ? (
-                        <StatusBadge ok label="已启用" />
-                      ) : hans.installed ? (
-                        <PillButton
-                          variant="primary"
-                          onClick={() => invoke("activate_model", { id: hans.id })}
-                        >
-                          立即启用
-                        </PillButton>
-                      ) : (
-                        <PillButton
-                          variant="primary"
-                          onClick={() => invoke("download_model", { id: hans.id })}
-                        >
-                          一键下载并启用
-                        </PillButton>
-                      )}
-                    </SettingRow>
-                  </SettingCard>
-                );
-              })()}
             </div>
           )}
 
@@ -600,7 +550,7 @@ export default function App() {
                       checked={cfg.rimeEnabled}
                       onChange={(v) => patchCfg({ rimeEnabled: v })}
                     />
-                    Rime 词库同步
+                    词库同步
                   </label>
                 </div>
                 <div className="flex gap-2 pt-1">
@@ -725,30 +675,13 @@ export default function App() {
             );
           })}
         </nav>
-
-        <div className="pt-3 border-t border-[#F1F3F6] dark:border-[#262A34]">
-          <PillButton
-            className="w-full"
-            onClick={() => invoke("toggle_pause")}
-          >
-            {snap.paused ? (
-              <>
-                <Play className="w-3.5 h-3.5" /> 恢复自动同步
-              </>
-            ) : (
-              <>
-                <Pause className="w-3.5 h-3.5" /> 暂停自动同步
-              </>
-            )}
-          </PillButton>
-        </div>
       </aside>
 
       {/* 右侧主内容区 */}
       <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        {/* 顶部全局更新提示横幅（平时自动隐藏） */}
-        {snap.availableUpdate && (
-          <div className="px-6 py-2.5 bg-[#EFF6FF] dark:bg-[#1B2538] border-b border-[#DBEAFE] dark:border-[#263552] flex items-center justify-between gap-3">
+        {/* 顶部全局更新提示横幅（关于页不重复显示，平时自动隐藏） */}
+        {snap.availableUpdate && tab !== "about" && (
+          <div className="px-6 py-2 bg-[#EFF6FF] dark:bg-[#1B2538] border-b border-[#DBEAFE] dark:border-[#263552] flex items-center justify-between gap-3">
             <div className="min-w-0 flex items-center gap-2 text-[13px] text-[#1D4ED8] dark:text-[#93C5FD]">
               <ArrowUpCircle className="w-4 h-4 shrink-0" />
               <span className="truncate">
@@ -759,17 +692,11 @@ export default function App() {
               <PillButton
                 variant="primary"
                 className="h-7 px-3 text-[12px]"
-                disabled={!!snap.updateDownload}
-                onClick={() => {
-                  setTab("about");
-                  if (!snap.updateDownload) {
-                    invoke("download_and_install_update");
-                  }
-                }}
+                onClick={() => setTab("about")}
               >
                 {snap.updateDownload
                   ? `下载中 ${Math.round(snap.updateDownload.ratio * 100)}%`
-                  : "立即升级"}
+                  : "查看升级"}
               </PillButton>
               {!snap.updateDownload && (
                 <button
@@ -798,38 +725,21 @@ export default function App() {
           {/* Tab 1: 常用与外观 */}
           {tab === "appearance" && (
             <>
-              <div className="flex items-center justify-between flex-wrap gap-3">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <StatusBadge
-                    ok={snap.builtinImeReady}
-                    label={snap.builtinImeReady ? "内置引擎就绪" : "伴侣模式"}
-                  />
-                  <StatusBadge
-                    ok={snap.tsfRegistered}
-                    label={snap.tsfRegistered ? "系统输入法已注册" : "未注册 TSF"}
-                  />
-                  <StatusBadge
-                    ok={snap.scHealthy}
-                    label={snap.scHealthy ? "剪贴板已连通" : "剪贴板待连接"}
-                  />
-                  <StatusBadge
-                    ok={snap.webdavHealthy}
-                    label={snap.webdavHealthy ? "词库已连通" : "词库待连接"}
-                  />
+              {!snap.tsfRegistered && (
+                <div className="rounded-xl px-4 py-2.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 flex items-center justify-between gap-3">
+                  <span className="text-[12.5px] text-amber-800 dark:text-amber-200">
+                    系统输入法尚未注册，请刷新检测或在 Windows 键盘设置中启用 EchoIME
+                  </span>
+                  <div className="shrink-0 flex items-center gap-2">
+                    <PillButton onClick={() => invoke("refresh_status")}>
+                      <RefreshCw className="w-3.5 h-3.5" /> 刷新
+                    </PillButton>
+                    <PillButton onClick={() => invoke("open_win_keyboard")}>
+                      <ExternalLink className="w-3.5 h-3.5" /> 键盘设置
+                    </PillButton>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <PillButton
-                    variant={snap.voiceRecording ? "danger" : "primary"}
-                    onClick={() => invoke("toggle_voice")}
-                  >
-                    <Mic className="w-3.5 h-3.5" />
-                    {snap.voiceRecording ? "停止录音" : "语音输入"}
-                  </PillButton>
-                  <PillButton onClick={() => invoke("sync_rime_now")}>
-                    <RefreshCw className="w-3.5 h-3.5" /> 同步词库
-                  </PillButton>
-                </div>
-              </div>
+              )}
 
               <CandidatePreview
                 themeId={cfg.imeThemeId}
@@ -839,8 +749,8 @@ export default function App() {
                 pageSize={cfg.pageSize}
               />
 
-              <SettingCard title="外观样式">
-                <SettingRow label="主题风格" desc="自动适配系统深浅色或固定为钴蓝 / 微信配色">
+              <SettingCard title="外观与浮窗">
+                <SettingRow label="主题风格" desc="跟随系统深浅色或固定配色">
                   <SelectInput
                     value={cfg.imeThemeId}
                     onChange={(v) => saveAppearance({ imeThemeId: v })}
@@ -853,7 +763,7 @@ export default function App() {
                     ]}
                   />
                 </SettingRow>
-                <SettingRow label="候选词排布" desc="横排更贴近现代习惯，竖排适合长词对比">
+                <SettingRow label="候选词排布">
                   <SegmentedControl
                     value={cfg.imeHorizontal ? "h" : "v"}
                     onChange={(v) => saveAppearance({ imeHorizontal: v === "h" })}
@@ -895,59 +805,30 @@ export default function App() {
                     }))}
                   />
                 </SettingRow>
-              </SettingCard>
-
-              <SettingCard title="浮窗与交互">
-                <SettingRow
-                  label="显示悬浮迷你状态栏"
-                  desc="可拖拽到屏幕任意位置，悬停显示按钮提示"
-                >
+                <SettingRow label="显示悬浮迷你状态栏" desc="可拖拽到屏幕任意位置">
                   <ToggleSwitch
                     checked={cfg.imeShowFloatingBar}
                     onChange={(v) => saveAppearance({ imeShowFloatingBar: v })}
                   />
                 </SettingRow>
-                <SettingRow
-                  label="切换中英时显示光标旁胶囊"
-                  desc="按 Shift 切换中英文时在光标旁轻提示后淡出"
-                >
+                <SettingRow label="切中英时显示光标旁胶囊">
                   <ToggleSwitch
                     checked={cfg.imeShowModePill}
                     onChange={(v) => saveAppearance({ imeShowModePill: v })}
                   />
                 </SettingRow>
-                <SettingRow label="左 Shift 切换行为">
-                  <SelectInput
-                    value={cfg.shiftMode}
-                    onChange={(v) => saveAppearance({ shiftMode: v })}
-                    options={[
-                      { value: "commit_code", label: "上屏已输编码并切英文" },
-                      { value: "commit_text", label: "上屏首选中文并切英文" },
-                      { value: "clear", label: "清空编码并切英文" },
-                      { value: "inline_ascii", label: "仅切换中英文" },
-                    ]}
-                  />
-                </SettingRow>
               </SettingCard>
 
-              <CollapsibleSection
-                title="高级外观与目录"
-                subtitle="字体名称、圆角细节与本地 Rime 词库目录"
-              >
+              <CollapsibleSection title="高级外观" subtitle="自定义候选窗口字体">
                 <SettingRow label="候选字体名称">
-                  <TextInput
-                    className="w-48"
-                    value={cfg.fontFace}
-                    onChange={(v) => patchCfg({ fontFace: v })}
-                  />
-                </SettingRow>
-                <SettingRow label="Rime 词库目录" desc={snap.rimeEnvSummary}>
-                  <div className="flex gap-2">
-                    <PillButton onClick={() => invoke("open_rime_dir")}>
-                      <FolderOpen className="w-3.5 h-3.5" /> 打开目录
-                    </PillButton>
+                  <div className="flex items-center gap-2">
+                    <TextInput
+                      className="w-48"
+                      value={cfg.fontFace}
+                      onChange={(v) => patchCfg({ fontFace: v })}
+                    />
                     <PillButton variant="primary" onClick={() => saveAppearance()}>
-                      保存高级外观
+                      保存
                     </PillButton>
                   </div>
                 </SettingRow>
@@ -955,19 +836,16 @@ export default function App() {
             </>
           )}
 
-          {/* Tab 2: 输入与常用语（参考微信输入法） */}
+          {/* Tab 2: 输入与常用语 */}
           {tab === "input" && (
             <>
-              <SettingCard
-                title="输入方案与智能辅助"
-                subtitle="支持全拼与主流双拼方案，修改方案后趁空闲自动静默生效"
-              >
-                <SettingRow label="拼音输入方案" desc="切换全拼或双拼方案（雾凇拼音词库）">
+              <SettingCard title="拼音与智能辅助">
+                <SettingRow label="拼音输入方案" desc="全拼或主流双拼，修改即时生效">
                   <SelectInput
                     value={cfg.inputSchema || "rime_ice"}
                     onChange={(v) => saveInputSettings({ inputSchema: v })}
                     options={[
-                      { value: "rime_ice", label: "雾凇全拼（默认）" },
+                      { value: "rime_ice", label: "全拼（默认）" },
                       { value: "double_pinyin_flypy", label: "小鹤双拼" },
                       { value: "double_pinyin", label: "自然码双拼" },
                       { value: "double_pinyin_mspy", label: "微软双拼" },
@@ -979,56 +857,53 @@ export default function App() {
                   />
                 </SettingRow>
                 <SettingRow
-                  label="Emoji 表情联想候选"
-                  desc="打「哈哈」「加油」等词汇时在候选中提示对应 Emoji"
+                  label="拼音智能纠错"
+                  desc="支持邻键误触、错序与漏打，默认开启"
+                >
+                  <ToggleSwitch
+                    checked={cfg.enableCorrection !== false}
+                    onChange={(v) => saveInputSettings({ enableCorrection: v })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="Emoji 表情联想"
+                  desc="输入常用词时在候选中提示对应表情"
                 >
                   <ToggleSwitch
                     checked={cfg.imeEmojiEnabled}
                     onChange={(v) => saveInputSettings({ imeEmojiEnabled: v })}
                   />
                 </SettingRow>
-                <SettingRow
-                  label="中英文之间自动加空格"
-                  desc="连续输入中文与英文/数字时自动补一个半角空格"
-                >
+                <SettingRow label="中英文之间自动加空格">
                   <ToggleSwitch
                     checked={cfg.imeAutoSpaceCnEn}
                     onChange={(v) => saveInputSettings({ imeAutoSpaceCnEn: v })}
                   />
                 </SettingRow>
-                <SettingRow
-                  label="单机纯离线隐私模式"
-                  desc="开启后暂停云同步与后台联网检查，仅保留本地打字与离线语音"
-                >
-                  <ToggleSwitch
-                    checked={cfg.offlinePrivacyMode}
-                    onChange={(v) => saveInputSettings({ offlinePrivacyMode: v })}
-                  />
-                </SettingRow>
-                <SettingRow
-                  label="邻键容错纠错（实验性）"
-                  desc="默认关闭。雾凇拼音已自带常见字母错序纠错；此开关为相邻按键容错，开启后高频邻键词可能排在精确候选前"
-                >
-                  <ToggleSwitch
-                    checked={cfg.enableCorrection === true}
-                    onChange={(v) => saveInputSettings({ enableCorrection: v })}
-                  />
-                </SettingRow>
+              </SettingCard>
+
+              <CollapsibleSection
+                title="模糊音与高级输入"
+                subtitle="按应用记忆中英文、离线隐私模式与模糊音"
+              >
                 <SettingRow
                   label="按应用记住中英文状态"
-                  desc="终端与代码编辑器首次默认英文，手动切换后按程序自动记忆"
+                  desc="终端与代码编辑器首次默认英文，切换后自动记忆"
                 >
                   <ToggleSwitch
                     checked={cfg.imeRememberAppMode !== false}
                     onChange={(v) => saveInputSettings({ imeRememberAppMode: v })}
                   />
                 </SettingRow>
-              </SettingCard>
-
-              <CollapsibleSection
-                title="模糊音设置"
-                subtitle="勾选易混淆的声母/韵母对，开启后自动写入雾凇拼音规则"
-              >
+                <SettingRow
+                  label="单机纯离线隐私模式"
+                  desc="暂停云同步与后台联网检查，仅保留本地输入与离线语音"
+                >
+                  <ToggleSwitch
+                    checked={cfg.offlinePrivacyMode}
+                    onChange={(v) => saveInputSettings({ offlinePrivacyMode: v })}
+                  />
+                </SettingRow>
                 <div className="p-5 grid grid-cols-3 gap-2.5 text-[13px]">
                   {(
                     [
@@ -1060,10 +935,10 @@ export default function App() {
 
               <SettingCard
                 title="自定义常用语"
-                subtitle="为邮箱、地址、常用回复设置简码，打简码直接置顶出候选（全拼与双拼通用）"
+                subtitle="为邮箱、地址或常用回复设置简码，打简码置顶出候选"
               >
                 <div className="p-5 space-y-3">
-                  <div className="grid grid-cols-[120px_1fr_84px_auto] gap-2 items-center">
+                  <div className="grid grid-cols-[120px_1fr_auto] gap-2 items-center">
                     <TextInput
                       value={phraseCode}
                       onChange={setPhraseCode}
@@ -1073,11 +948,6 @@ export default function App() {
                       value={phraseText}
                       onChange={setPhraseText}
                       placeholder="常用语内容（如 user@example.com）"
-                    />
-                    <TextInput
-                      value={phraseWeight}
-                      onChange={setPhraseWeight}
-                      placeholder="权重 100"
                     />
                     <PillButton
                       variant="primary"
@@ -1089,7 +959,7 @@ export default function App() {
                             id: `p_${Date.now()}`,
                             code: phraseCode.trim().toLowerCase(),
                             text: phraseText.trim(),
-                            weight: Math.max(1, Number(phraseWeight) || 100),
+                            weight: 100,
                           },
                         ];
                         await invoke("save_custom_phrases", { phrases: next });
@@ -1150,12 +1020,92 @@ export default function App() {
             />
           )}
 
-          {/* Tab 3: 语音与快捷键 */}
+          {/* Tab 4: 语音与快捷键 */}
           {tab === "voice" && (
             <>
+              <SettingCard title="语音识别与 AI 润色">
+                <SettingRow label="语音识别模式" desc={snap.voiceStatus}>
+                  <SegmentedControl
+                    value={cfg.asrMode === "offline" ? "offline" : "online"}
+                    onChange={(v) => saveModelConfig({ asrMode: v })}
+                    options={[
+                      { value: "online", label: "在线 API" },
+                      { value: "offline", label: "离线端侧" },
+                    ]}
+                  />
+                </SettingRow>
+                {cfg.asrMode === "offline" ? (
+                  <SettingRow label="离线语音模型">
+                    <div className="flex items-center gap-2">
+                      <SelectInput
+                        value={cfg.offlineAsrModelId || ""}
+                        onChange={(v) => saveModelConfig({ offlineAsrModelId: v })}
+                        options={[
+                          { value: "", label: "未选择" },
+                          ...snap.offlineAsrModels
+                            .filter((m) => m.installed)
+                            .map((m) => ({ value: m.id, label: m.name })),
+                        ]}
+                      />
+                      <PillButton onClick={() => setTab("models")}>
+                        管理模型
+                      </PillButton>
+                    </div>
+                  </SettingRow>
+                ) : (
+                  <SettingRow label="在线语音模型">
+                    <div className="flex items-center gap-2">
+                      {(snap.configuredModels ?? []).some((m) => m.kind === "asr") ? (
+                        <SelectInput
+                          value={snap.selectedAsrModelId || ""}
+                          onChange={(v) =>
+                            invoke("select_usage_model", { usage: "asr", modelId: v })
+                          }
+                          options={[
+                            { value: "", label: "请选择语音模型" },
+                            ...(snap.configuredModels ?? [])
+                              .filter((m) => m.kind === "asr")
+                              .map((m) => ({ value: m.id, label: m.name })),
+                          ]}
+                        />
+                      ) : (
+                        <PillButton variant="primary" onClick={() => setTab("models")}>
+                          去添加语音模型
+                        </PillButton>
+                      )}
+                    </div>
+                  </SettingRow>
+                )}
+                <SettingRow label="语音识别后自动 AI 润色" desc="去除口癖停顿并补全标点">
+                  <ToggleSwitch
+                    checked={cfg.llmPostProcessEnabled}
+                    onChange={(v) => saveModelConfig({ llmPostProcessEnabled: v })}
+                  />
+                </SettingRow>
+                {cfg.llmPostProcessEnabled && (
+                  <SettingRow label="语音润色模型">
+                    <SelectInput
+                      value={snap.selectedVoicePolishModelId || ""}
+                      onChange={(v) =>
+                        invoke("select_usage_model", {
+                          usage: "voice_polish",
+                          modelId: v,
+                        })
+                      }
+                      options={[
+                        { value: "", label: "跟随 AI 助手大模型" },
+                        ...(snap.configuredModels ?? [])
+                          .filter((m) => m.kind === "llm")
+                          .map((m) => ({ value: m.id, label: m.name })),
+                      ]}
+                    />
+                  </SettingRow>
+                )}
+              </SettingCard>
+
               <SettingCard
                 title="全局快捷键"
-                subtitle="点击按钮后直接按下想要的组合键；按 Esc 取消，按 Backspace 关闭"
+                subtitle="点击按钮后按下组合键；Esc 取消，Backspace 关闭"
               >
                 <SettingRow label="语音输入">
                   <HotkeyRecorder
@@ -1180,9 +1130,9 @@ export default function App() {
                 </SettingRow>
               </SettingCard>
 
-              <SettingCard
-                title="打字快捷键"
-                subtitle="参考微信输入法常用按键习惯，修改后空闲时自动静默生效"
+              <CollapsibleSection
+                title="打字与标点快捷键"
+                subtitle="中英文切换键、简繁切换、标点切换与翻页键"
               >
                 <SettingRow label="中 / 英文切换键">
                   <SelectInput
@@ -1199,7 +1149,7 @@ export default function App() {
                   />
                 </SettingRow>
                 {cfg.switchKey !== "none" && (
-                  <SettingRow label="打字中途切换行为" desc="输入拼音到一半按切换键时如何处理已输入的字母">
+                  <SettingRow label="打字中途切换行为" desc="输入拼音到一半按切换键时的处理方式">
                     <SelectInput
                       value={cfg.shiftMode || "commit_code"}
                       onChange={(v) => saveAppearance({ shiftMode: v })}
@@ -1216,7 +1166,7 @@ export default function App() {
                     value={cfg.tradToggleHotkey || "ctrl+shift+f"}
                     onChange={(v) => saveAppearance({ tradToggleHotkey: v })}
                     options={[
-                      { value: "ctrl+shift+f", label: "Ctrl + Shift + F（微信默认）" },
+                      { value: "ctrl+shift+f", label: "Ctrl + Shift + F（默认）" },
                       { value: "ctrl+shift+j", label: "Ctrl + Shift + J" },
                       { value: "off", label: "关闭" },
                     ]}
@@ -1241,100 +1191,7 @@ export default function App() {
                     onChange={(v) => saveAppearance({ pageCommaPeriod: v })}
                   />
                 </SettingRow>
-                <SettingRow
-                  label="内置常用按键"
-                  desc="Ctrl + ` 或 F4 打开输入法选单 · [ / ] 以词定字"
-                >
-                  <span className="text-[12px] text-[#6B7280] dark:text-[#9CA3AF] whitespace-nowrap">
-                    默认启用
-                  </span>
-                </SettingRow>
-              </SettingCard>
-
-              <SettingCard title="语音识别与 AI 润色">
-                <SettingRow label="语音识别模式" desc={snap.voiceStatus}>
-                  <SegmentedControl
-                    value={cfg.asrMode === "offline" ? "offline" : "online"}
-                    onChange={(v) => saveModelConfig({ asrMode: v })}
-                    options={[
-                      { value: "online", label: "在线 API" },
-                      { value: "offline", label: "离线端侧" },
-                    ]}
-                  />
-                </SettingRow>
-                {cfg.asrMode === "offline" ? (
-                  <SettingRow label="离线语音模型" desc="从已下载的端侧语音模型中选择">
-                    <div className="flex items-center gap-2">
-                      <SelectInput
-                        value={cfg.offlineAsrModelId || ""}
-                        onChange={(v) => saveModelConfig({ offlineAsrModelId: v })}
-                        options={[
-                          { value: "", label: "未选择" },
-                          ...snap.offlineAsrModels
-                            .filter((m) => m.installed)
-                            .map((m) => ({ value: m.id, label: m.name })),
-                        ]}
-                      />
-                      <PillButton onClick={() => setTab("models")}>
-                        管理模型
-                      </PillButton>
-                    </div>
-                  </SettingRow>
-                ) : (
-                  <SettingRow label="在线语音模型" desc="从「模型配置」中已添加的语音模型中选择">
-                    <div className="flex items-center gap-2">
-                      {(snap.configuredModels ?? []).some((m) => m.kind === "asr") ? (
-                        <>
-                          <SelectInput
-                            value={snap.selectedAsrModelId || ""}
-                            onChange={(v) =>
-                              invoke("select_usage_model", { usage: "asr", modelId: v })
-                            }
-                            options={[
-                              { value: "", label: "请选择语音模型" },
-                              ...(snap.configuredModels ?? [])
-                                .filter((m) => m.kind === "asr")
-                                .map((m) => ({ value: m.id, label: m.name })),
-                            ]}
-                          />
-                          <PillButton onClick={() => invoke("test_asr")}>测语音</PillButton>
-                        </>
-                      ) : (
-                        <PillButton variant="primary" onClick={() => setTab("models")}>
-                          去添加语音模型
-                        </PillButton>
-                      )}
-                    </div>
-                  </SettingRow>
-                )}
-                <SettingRow label="语音识别后自动 AI 润色" desc="去除口癖停顿并自动补全标点">
-                  <ToggleSwitch
-                    checked={cfg.llmPostProcessEnabled}
-                    onChange={(v) => saveModelConfig({ llmPostProcessEnabled: v })}
-                  />
-                </SettingRow>
-                {cfg.llmPostProcessEnabled && (
-                  <SettingRow label="语音润色模型" desc="可单独指定轻量快模型，或跟随 AI 助手大模型">
-                    <div className="flex items-center gap-2">
-                      <SelectInput
-                        value={snap.selectedVoicePolishModelId || ""}
-                        onChange={(v) =>
-                          invoke("select_usage_model", {
-                            usage: "voice_polish",
-                            modelId: v,
-                          })
-                        }
-                        options={[
-                          { value: "", label: "跟随 AI 助手大模型" },
-                          ...(snap.configuredModels ?? [])
-                            .filter((m) => m.kind === "llm")
-                            .map((m) => ({ value: m.id, label: m.name })),
-                        ]}
-                      />
-                    </div>
-                  </SettingRow>
-                )}
-              </SettingCard>
+              </CollapsibleSection>
             </>
           )}
 
@@ -1343,7 +1200,7 @@ export default function App() {
             <>
               <SettingCard
                 title="AI 文本助手"
-                subtitle={snap.aiStatus}
+                subtitle={snap.aiStatus && snap.aiStatus !== "就绪" ? snap.aiStatus : undefined}
                 action={
                   <div className="flex items-center gap-2">
                     {(snap.configuredModels ?? []).some((m) => m.kind === "llm") ? (
@@ -1411,16 +1268,20 @@ export default function App() {
                     />
                   </div>
                   <div className="flex items-center justify-between">
-                    <PillButton
-                      variant="ghost"
-                      onClick={() => {
-                        setAiInput("");
-                        setAiOutput("");
-                        invoke("clear_ai_pane");
-                      }}
-                    >
-                      清空
-                    </PillButton>
+                    <div>
+                      {(aiInput || aiOutput) && (
+                        <PillButton
+                          variant="ghost"
+                          onClick={() => {
+                            setAiInput("");
+                            setAiOutput("");
+                            invoke("clear_ai_pane");
+                          }}
+                        >
+                          清空
+                        </PillButton>
+                      )}
+                    </div>
                     <div className="flex gap-2">
                       {snap.aiBusy && (
                         <PillButton
@@ -1431,12 +1292,14 @@ export default function App() {
                         </PillButton>
                       )}
                       <PillButton
+                        disabled={!aiOutput.trim()}
                         onClick={() => invoke("copy_ai_output", { text: aiOutput })}
                       >
                         <Copy className="w-3.5 h-3.5" /> 复制结果
                       </PillButton>
                       <PillButton
                         variant="primary"
+                        disabled={!aiOutput.trim()}
                         onClick={() => invoke("paste_ai_output", { text: aiOutput })}
                       >
                         <Send className="w-3.5 h-3.5" /> 贴回原窗口
@@ -1477,7 +1340,7 @@ export default function App() {
             </>
           )}
 
-          {/* Tab 4: 同步与互传 */}
+          {/* Tab 6: 同步与互传 */}
           {tab === "sync" && (
             <>
               <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -1485,18 +1348,10 @@ export default function App() {
                   value={syncSubTab}
                   onChange={setSyncSubTab}
                   options={[
-                    { value: "sync", label: "云端同步设置" },
-                    { value: "transfer", label: "跨设备文件互传" },
+                    { value: "sync", label: "云端同步" },
+                    { value: "transfer", label: "文件互传" },
                   ]}
                 />
-                <div className="shrink-0 flex items-center gap-2">
-                  <PillButton onClick={() => invoke("pull_clipboard_now")}>
-                    立即拉取剪贴板
-                  </PillButton>
-                  <PillButton onClick={() => invoke("sync_rime_now")}>
-                    立即同步词库
-                  </PillButton>
-                </div>
               </div>
 
               {syncSubTab === "sync" ? (
@@ -1536,34 +1391,58 @@ export default function App() {
                       </div>
                     </div>
                     <SettingRow label="启用剪贴板自动同步">
-                      <ToggleSwitch
-                        checked={cfg.scEnabled}
-                        onChange={(v) => patchCfg({ scEnabled: v })}
-                      />
+                      <div className="flex items-center gap-2.5">
+                        {cfg.scEnabled && (
+                          <PillButton onClick={() => invoke("pull_clipboard_now")}>
+                            立即拉取
+                          </PillButton>
+                        )}
+                        <ToggleSwitch
+                          checked={cfg.scEnabled}
+                          onChange={(v) => patchCfg({ scEnabled: v })}
+                        />
+                      </div>
                     </SettingRow>
-                    <SettingRow label="启用 Rime 词库定时同步">
-                      <ToggleSwitch
-                        checked={cfg.rimeEnabled}
-                        onChange={(v) => patchCfg({ rimeEnabled: v })}
-                      />
+                    <SettingRow label="启用词库定时同步">
+                      <div className="flex items-center gap-2.5">
+                        {cfg.rimeEnabled && (
+                          <PillButton onClick={() => invoke("sync_rime_now")}>
+                            立即同步
+                          </PillButton>
+                        )}
+                        <ToggleSwitch
+                          checked={cfg.rimeEnabled}
+                          onChange={(v) => patchCfg({ rimeEnabled: v })}
+                        />
+                      </div>
                     </SettingRow>
-                    <SettingRow label="词库同步间隔（分钟）">
-                      <SelectInput
-                        value={String(cfg.rimeSyncIntervalMin)}
-                        onChange={(v) =>
-                          patchCfg({ rimeSyncIntervalMin: Number(v) })
-                        }
-                        options={[10, 15, 30, 60, 120].map((m) => ({
-                          value: String(m),
-                          label: `每 ${m} 分钟`,
-                        }))}
-                      />
-                    </SettingRow>
+                    {cfg.rimeEnabled && (
+                      <SettingRow label="词库同步间隔（分钟）">
+                        <SelectInput
+                          value={String(cfg.rimeSyncIntervalMin)}
+                          onChange={(v) =>
+                            patchCfg({ rimeSyncIntervalMin: Number(v) })
+                          }
+                          options={[10, 15, 30, 60, 120].map((m) => ({
+                            value: String(m),
+                            label: `每 ${m} 分钟`,
+                          }))}
+                        />
+                      </SettingRow>
+                    )}
+                    {(cfg.scEnabled || cfg.rimeEnabled || snap.paused) && (
+                      <SettingRow label="暂停自动同步" desc="临时暂停后台定时同步">
+                        <ToggleSwitch
+                          checked={snap.paused}
+                          onChange={() => invoke("toggle_pause")}
+                        />
+                      </SettingRow>
+                    )}
                   </SettingCard>
 
                   <CollapsibleSection
                     title="高级同步设置"
-                    subtitle="备用地址、设备标识与分别指定剪贴板/WebDAV 端点"
+                    subtitle="备用地址、设备标识与接收目录"
                   >
                     <SettingRow label="统一后端备用地址">
                       <TextInput
@@ -1580,7 +1459,7 @@ export default function App() {
                         onChange={(v) => patchCfg({ displayName: v })}
                       />
                     </SettingRow>
-                    <SettingRow label="Rime 设备 ID">
+                    <SettingRow label="设备 ID">
                       <TextInput
                         className="w-48"
                         value={cfg.deviceId}
@@ -1598,20 +1477,15 @@ export default function App() {
                 </>
               ) : (
                 <SettingCard
-                  title="文件传输助手（直连 · 微信风格）"
-                  subtitle="选择目标设备建立局域网/尾网直连，实时发文字、贴截图、传文件，离线自动走 WebDAV 中转"
+                  title="文件传输助手"
+                  subtitle="优先局域网 / 组网直连，无法直连时自动走实时中转"
                   action={
-                    <div className="flex gap-2">
-                      <PillButton
-                        variant="primary"
-                        onClick={() => invoke("open_transfer_window")}
-                      >
-                        <Send className="w-3.5 h-3.5" /> 打开文件传输助手
-                      </PillButton>
-                      <PillButton onClick={() => invoke("open_downloads")}>
-                        <FolderOpen className="w-3.5 h-3.5" /> 接收目录
-                      </PillButton>
-                    </div>
+                    <PillButton
+                      variant="primary"
+                      onClick={() => invoke("open_transfer_window")}
+                    >
+                      <Send className="w-3.5 h-3.5" /> 打开文件传输助手
+                    </PillButton>
                   }
                 >
                   <SettingRow
@@ -1622,33 +1496,35 @@ export default function App() {
                         : "正在启动直连服务…"
                     }
                   >
-                    <PillButton onClick={() => invoke("refresh_nodes")}>
-                      <RefreshCw className="w-3.5 h-3.5" /> 刷新设备
-                    </PillButton>
+                    <StatusBadge
+                      ok={Boolean(snap.directReady)}
+                      label={snap.directReady ? "已就绪" : "启动中"}
+                    />
                   </SettingRow>
                 </SettingCard>
               )}
             </>
           )}
 
-          {/* Tab 5: 关于与更新 */}
+          {/* Tab 7: 关于与更新 */}
           {tab === "about" && (
             <>
               <SettingCard
-                title={`EchoIME 输入法 v${snap.appVersion}`}
+                title={`EchoIME v${snap.appVersion}`}
                 subtitle={`${snap.updateStatus} · 上次检查：${fmtRelativeTime(cfg.lastUpdateCheckMs)}${
                   !snap.availableUpdate && cfg.skippedUpdateVersion
                     ? ` · 已跳过 v${cfg.skippedUpdateVersion}`
                     : ""
                 }`}
                 action={
-                  <PillButton
-                    variant="primary"
-                    disabled={!!snap.updateDownload}
-                    onClick={() => invoke("check_update_now")}
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" /> 检查更新
-                  </PillButton>
+                  !snap.availableUpdate && !snap.updateDownload ? (
+                    <PillButton
+                      variant="primary"
+                      onClick={() => invoke("check_update_now")}
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" /> 检查更新
+                    </PillButton>
+                  ) : undefined
                 }
               >
                 {snap.availableUpdate && (
@@ -1665,24 +1541,23 @@ export default function App() {
                             : ""}
                         </div>
                       </div>
-                      <div className="flex gap-2 shrink-0">
-                        <PillButton
-                          disabled={!!snap.updateDownload}
-                          onClick={() => invoke("skip_update")}
-                        >
-                          跳过此版本
-                        </PillButton>
-                        <PillButton
-                          variant="primary"
-                          disabled={!!snap.updateDownload}
-                          onClick={() => invoke("download_and_install_update")}
-                        >
-                          <Download className="w-3.5 h-3.5" />{" "}
-                          {snap.updateDownload
-                            ? `下载中 ${Math.round(snap.updateDownload.ratio * 100)}%`
-                            : "下载并安装"}
-                        </PillButton>
-                      </div>
+                      {!snap.updateDownload && (
+                        <div className="flex items-center gap-3 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => invoke("skip_update")}
+                            className="text-[12px] text-[#6B7280] hover:text-[#111827] dark:hover:text-[#F3F4F6] cursor-pointer"
+                          >
+                            跳过此版
+                          </button>
+                          <PillButton
+                            variant="primary"
+                            onClick={() => invoke("download_and_install_update")}
+                          >
+                            <Download className="w-3.5 h-3.5" /> 下载并安装
+                          </PillButton>
+                        </div>
+                      )}
                     </div>
                     {snap.availableUpdate.notes && (
                       <pre className="text-[12px] whitespace-pre-wrap text-[#4B5563] dark:text-[#D1D5DB] bg-white/70 dark:bg-black/20 rounded-lg p-3">
@@ -1701,13 +1576,13 @@ export default function App() {
                               {fmtBytes(snap.updateDownload.downloadedBytes)} /{" "}
                               {fmtBytes(snap.updateDownload.totalBytes)}
                             </span>
-                            <button
-                              type="button"
+                            <PillButton
+                              variant="danger"
+                              className="h-7 px-2.5 text-[12px]"
                               onClick={() => invoke("cancel_update_download")}
-                              className="text-[#DC2626] dark:text-[#F87171] hover:underline cursor-pointer"
                             >
                               取消下载
-                            </button>
+                            </PillButton>
                           </div>
                         </div>
                         <div className="h-1.5 rounded-full bg-white dark:bg-black/30 overflow-hidden">
@@ -1724,28 +1599,31 @@ export default function App() {
                 )}
                 <SettingRow
                   label="自动更新"
-                  desc="每 10 分钟后台检查更新；开启后空闲时自动静默下载并升级（不打断打字）"
+                  desc="后台自动检测，空闲时静默升级"
                 >
                   <ToggleSwitch
                     checked={cfg.autoUpdate}
                     onChange={(v) => saveUpdatePrefs({ autoUpdate: v })}
                   />
                 </SettingRow>
-                <SettingRow label="开源许可与引擎" desc="GPL-3.0-or-later · 内置纯 Rust 拼音引擎（WowType）+ 雾凇词库">
-                  <PillButton onClick={() => invoke("open_data_dir")}>
-                    <FolderOpen className="w-3.5 h-3.5" /> 打开数据目录
-                  </PillButton>
+                <SettingRow
+                  label="开源许可与引擎"
+                  desc="GPL-3.0-or-later · 内置纯 Rust WowType 引擎 + 雾凇词库"
+                >
+                  <span className="text-[12px] text-[#6B7280] dark:text-[#9CA3AF]">
+                    v{snap.appVersion}
+                  </span>
                 </SettingRow>
               </SettingCard>
 
               <CollapsibleSection
-                title="自定义更新源"
-                subtitle="留空默认使用 GitHub Releases，并自动复用下载镜像前缀"
+                title="高级与排障"
+                subtitle="自定义更新源、本地数据目录与运行日志"
               >
-                <SettingRow label="更新清单 URL">
+                <SettingRow label="自定义更新清单 URL" desc="留空默认使用 GitHub Releases">
                   <div className="flex items-center gap-2">
                     <TextInput
-                      className="w-72"
+                      className="w-64"
                       value={cfg.updateManifestUrl}
                       onChange={(v) => patchCfg({ updateManifestUrl: v })}
                       placeholder="https://example.com/update-manifest.json"
@@ -1755,14 +1633,16 @@ export default function App() {
                     </PillButton>
                   </div>
                 </SettingRow>
-              </CollapsibleSection>
-
-              <CollapsibleSection
-                title="运行日志"
-                subtitle="排障时可展开查看最近日志"
-              >
+                <SettingRow label="本地数据目录" desc="查看词库与配置文件所在文件夹">
+                  <PillButton onClick={() => invoke("open_data_dir")}>
+                    <FolderOpen className="w-3.5 h-3.5" /> 打开目录
+                  </PillButton>
+                </SettingRow>
                 <div className="p-4">
-                  <pre className="text-[11.5px] leading-relaxed text-[#4B5563] dark:text-[#9CA3AF] max-h-64 overflow-y-auto whitespace-pre-wrap font-mono">
+                  <div className="text-[12px] font-medium text-[#6B7280] dark:text-[#9CA3AF] mb-2">
+                    运行日志
+                  </div>
+                  <pre className="text-[11.5px] leading-relaxed text-[#4B5563] dark:text-[#9CA3AF] max-h-56 overflow-y-auto whitespace-pre-wrap font-mono">
                     {snap.logsText || "暂无日志"}
                   </pre>
                 </div>

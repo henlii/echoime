@@ -15,6 +15,7 @@ import {
   CollapsibleSection,
   PillButton,
   SegmentedControl,
+  SelectInput,
   SettingCard,
   SettingRow,
   StatusBadge,
@@ -279,12 +280,9 @@ export function ModelsView({
           onChange={setSubTab}
           options={[
             { value: "online", label: "在线模型" },
-            { value: "offline", label: "离线与语法模型" },
+            { value: "offline", label: "离线语音模型" },
           ]}
         />
-        <span className="text-[12px] text-[#6B7280] dark:text-[#9CA3AF]">
-          每条记录对应一个供应商的一个模型，配置好后在语音与 AI 页面直接选用
-        </span>
       </div>
 
       {subTab === "online" ? (
@@ -385,7 +383,6 @@ export function ModelsView({
           {/* 右侧：新增或编辑单条模型 */}
           <SettingCard
             title={creatingNew ? "添加模型" : selected?.name || "编辑模型"}
-            subtitle="每一条对应一个供应商的一个模型，同一供应商可添加多条"
             action={
               <div className="flex items-center gap-2">
                 <PillButton onClick={handleTest} disabled={!baseUrl.trim()}>
@@ -420,29 +417,28 @@ export function ModelsView({
                 />
               </div>
 
-              {/* 常用供应商快填模板 */}
-              <div className="space-y-1.5">
+              {/* 常用供应商快填下拉 */}
+              <div className="flex items-center justify-between gap-3 flex-wrap">
                 <label className="text-[12.5px] font-medium text-[#374151] dark:text-[#D1D5DB]">
-                  常用供应商模板（点击快填地址，也可直接自定义）
+                  快速填入供应商
                 </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {templates
-                    .filter((t) => kind === "llm" || t.supportsAsr)
-                    .map((tpl) => (
-                      <button
-                        key={tpl.id}
-                        type="button"
-                        onClick={() => applyTemplate(tpl)}
-                        className={`px-2.5 py-1 rounded-md text-[12px] border transition-colors cursor-pointer ${
-                          providerId === tpl.id
-                            ? "bg-[#EFF6FF] dark:bg-[#1E293B] border-[#2563EB] text-[#2563EB] dark:text-[#60A5FA] font-medium"
-                            : "bg-white dark:bg-[#1E2128] border-[#E5E7EB] dark:border-[#343946] text-[#4B5563] dark:text-[#D1D5DB] hover:border-[#93C5FD]"
-                        }`}
-                      >
-                        {tpl.name}
-                      </button>
-                    ))}
-                </div>
+                <SelectInput
+                  value={providerId}
+                  onChange={(v) => {
+                    if (v === "custom") {
+                      setProviderId("custom");
+                    } else {
+                      const tpl = templates.find((t) => t.id === v);
+                      if (tpl) applyTemplate(tpl);
+                    }
+                  }}
+                  options={[
+                    { value: "custom", label: "自定义接口" },
+                    ...templates
+                      .filter((t) => kind === "llm" || t.supportsAsr)
+                      .map((tpl) => ({ value: tpl.id, label: tpl.name })),
+                  ]}
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -684,7 +680,7 @@ export function ModelsView({
         </div>
       ) : (
         <>
-          <SettingCard title="万象语法与离线语音模型" subtitle={snap.modelEnvSummary}>
+          <SettingCard title="离线语音模型" subtitle={snap.modelEnvSummary}>
             <div className="p-5 space-y-4">
               {snap.modelDownload && (
                 <div className="rounded-lg bg-[#EFF6FF] dark:bg-[#1E293B] p-3 space-y-1.5">
@@ -713,7 +709,7 @@ export function ModelsView({
               )}
 
               <div className="grid grid-cols-2 gap-3">
-                {[...snap.grammarModels, ...snap.offlineAsrModels].map((m) => (
+                {snap.offlineAsrModels.map((m) => (
                   <div
                     key={m.id}
                     className="rounded-xl p-3.5 bg-[#F8FAFC] dark:bg-[#242832] border border-[#ECEEF2] dark:border-[#2E3340] flex flex-col justify-between gap-2.5"

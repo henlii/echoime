@@ -664,7 +664,7 @@
     <string name="echo_home_sum_transfer">收件箱与跨设备文件互传</string>
     <string name="echo_home_sum_im">雾凇拼音、词库与输入方案</string>
     <string name="echo_home_sum_global">快捷键、候选分页与引擎参数</string>
-    <string name="echo_home_sum_addons">Rime、简繁转换与扩展模块</string>
+    <string name="echo_home_sum_addons">引擎、简繁转换与扩展模块</string>
     <string name="echo_home_sum_plugins">外部词库与语言插件</string>
     <string name="echo_home_sum_advanced">兼容性、日志与调试选项</string>
     <string name="echo_onboarding_cat">快速开始</string>

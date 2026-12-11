@@ -13,8 +13,8 @@ use crate::ai_client::{
 use crate::config::{data_dir, is_valid_device_id, models_dir};
 use crate::failover::EndpointFailover;
 use crate::models::{
-    apply_grammar_and_deploy, asr_models, delete_model, detect_active_grammar_language,
-    download_model, find_model_by_id, grammar_models, is_model_installed,
+    apply_grammar_and_deploy, asr_models, delete_model,
+    download_model, find_model_by_id, is_model_installed,
 };
 use crate::platform;
 use crate::state::{AppState, ModelDownloadProgress};
@@ -109,29 +109,17 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
     };
 
     let mroot = models_dir();
-    let active_gram = detect_active_grammar_language(&rime_dir);
     let active_asr = cfg.offline_asr_model_id.clone();
-    let grammar_models_json: Vec<Value> = grammar_models()
-        .into_iter()
-        .map(|m| {
-            let installed = is_model_installed(m, &rime_dir, &mroot);
-            let active = active_gram.as_deref().is_some()
-                && active_gram.as_deref() == m.grammar_language;
-            json!({
-                "id": m.id,
-                "name": m.display_name,
-                "badge": m.short_badge,
-                "description": m.description,
-                "sizeLabel": format!("约 {} MB", m.approx_size_mb),
-                "installed": installed,
-                "active": active,
-            })
-        })
-        .collect();
+    // WowType 已内置 3-gram + 神经语言模型，不再向前端暴露旧版 Rime 语法模型
+    let grammar_models_json: Vec<Value> = Vec::new();
+    let mut installed_asr_count: usize = 0;
     let offline_asr_json: Vec<Value> = asr_models()
         .into_iter()
         .map(|m| {
             let installed = is_model_installed(m, &rime_dir, &mroot);
+            if installed {
+                installed_asr_count += 1;
+            }
             let active = installed && active_asr == m.id;
             json!({
                 "id": m.id,
@@ -214,7 +202,6 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
 
     let start = snap.logs.len().saturating_sub(100);
     let logs_text = snap.logs[start..].join("\n");
-    let gram_label = active_gram.as_deref().unwrap_or("未启用");
     let mode_label = if cfg.asr_mode == "offline" { "离线" } else { "在线" };
     let available_update = state.available_update.read().unwrap().clone();
     let update_status = state.update_status.read().unwrap().clone();
@@ -503,7 +490,7 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "rimeEnvSummary": rime_env_summary,
         "voiceRecording": state.voice_recording.load(Ordering::Relaxed),
         "voiceStatus": state.voice_status.read().unwrap().clone(),
-        "modelEnvSummary": format!("万象语法：{gram_label} · 语音模式：{mode_label}"),
+        "modelEnvSummary": format!("已安装 {installed_asr_count} 个离线语音模型 · 语音模式：{mode_label}"),
         "grammarModels": grammar_models_json,
         "offlineAsrModels": offline_asr_json,
         "modelDownload": model_dl,

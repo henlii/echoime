@@ -664,7 +664,7 @@
     <string name="echo_home_sum_transfer">Inbox &amp; cross-device file transfer</string>
     <string name="echo_home_sum_im">Rime schemas &amp; input methods</string>
     <string name="echo_home_sum_global">Shortcuts, page size &amp; engine config</string>
-    <string name="echo_home_sum_addons">Rime, OpenCC &amp; Fcitx addons</string>
+    <string name="echo_home_sum_addons">Engine, OpenCC &amp; Fcitx addons</string>
     <string name="echo_home_sum_plugins">External dictionaries &amp; plugins</string>
     <string name="echo_home_sum_advanced">Compatibility, logs &amp; developer options</string>
     <string name="echo_onboarding_cat">Quick Start</string>

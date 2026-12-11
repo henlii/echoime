@@ -45,6 +45,22 @@ class EchoOfflineModelsFragment : PaddingPreferenceFragment() {
         val ctx = requireContext()
         modelPrefs.clear()
         preferenceScreen = preferenceManager.createPreferenceScreen(ctx).apply {
+            addHelpCategory(R.string.echo_offline_models_asr_category, EchoHelpCatalog.OFFLINE_MODELS) {
+                for (spec in EchoOfflineModelCatalog.ASR_MODELS) {
+                    val pref = Preference(ctx).apply {
+                        isIconSpaceReserved = false
+                        isSingleLineTitle = false
+                        title = spec.displayName
+                        setOnPreferenceClickListener {
+                            onModelClicked(spec)
+                            true
+                        }
+                    }
+                    modelPrefs[spec.id] = pref
+                    addPreference(pref)
+                }
+            }
+
             addHelpCategory(R.string.echo_offline_models_storage_category, EchoHelpCatalog.OFFLINE_MODELS) {
                 storageOverviewPref = Preference(ctx).apply {
                     isIconSpaceReserved = false
@@ -84,40 +100,6 @@ class EchoOfflineModelsFragment : PaddingPreferenceFragment() {
                         false
                     }
                 })
-            }
-
-            addHelpCategory(R.string.echo_offline_models_asr_category, EchoHelpCatalog.OFFLINE_MODELS) {
-                for (spec in EchoOfflineModelCatalog.ASR_MODELS) {
-                    val pref = Preference(ctx).apply {
-                        isIconSpaceReserved = false
-                        isSingleLineTitle = false
-                        title = spec.displayName
-                        setOnPreferenceClickListener {
-                            onModelClicked(spec)
-                            true
-                        }
-                    }
-                    modelPrefs[spec.id] = pref
-                    addPreference(pref)
-                }
-            }
-
-            if (EchoOfflineModelCatalog.RIME_GRAMMAR_MODELS.isNotEmpty()) {
-                addHelpCategory(R.string.echo_offline_models_rime_category, EchoHelpCatalog.OFFLINE_MODELS) {
-                    for (spec in EchoOfflineModelCatalog.RIME_GRAMMAR_MODELS) {
-                        val pref = Preference(ctx).apply {
-                            isIconSpaceReserved = false
-                            isSingleLineTitle = false
-                            title = spec.displayName
-                            setOnPreferenceClickListener {
-                                onModelClicked(spec)
-                                true
-                            }
-                        }
-                        modelPrefs[spec.id] = pref
-                        addPreference(pref)
-                    }
-                }
             }
         }
     }
@@ -170,12 +152,7 @@ class EchoOfflineModelsFragment : PaddingPreferenceFragment() {
         }
         if (!isAdded) return
 
-            storageOverviewPref?.summary = getString(
-                R.string.echo_offline_models_storage_summary,
-                snapshot.asrCount,
-                snapshot.grammarCount,
-                formatMb(snapshot.totalBytes)
-            )
+            storageOverviewPref?.summary = "已下载 ${snapshot.asrCount} 个离线语音模型 · 占用 ${formatMb(snapshot.totalBytes)}"
 
             val activeAsrId = voicePrefs.offlineAsrModelId.getValue()
             val isOfflineAsrMode = voicePrefs.asrEngineMode.getValue() == "offline"
@@ -195,7 +172,7 @@ class EchoOfflineModelsFragment : PaddingPreferenceFragment() {
                         "下载中 $pct%（${formatMb(transfer.downloadedBytes)} / ${formatMb(transfer.totalBytes)}）· 点击可取消"
                     }
                     EchoOfflineModelManager.ModelTransferState.Extracting -> "正在解压并校验模型文件…"
-                    EchoOfflineModelManager.ModelTransferState.Deploying -> "正在写入配置并重新部署 Rime…"
+                    EchoOfflineModelManager.ModelTransferState.Deploying -> "正在应用配置…"
                     is EchoOfflineModelManager.ModelTransferState.Failed -> "上次安装失败：${transfer.message}（点击重试）"
                     EchoOfflineModelManager.ModelTransferState.Idle -> {
                         if (installedSize > 0L) {

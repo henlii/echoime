@@ -353,16 +353,15 @@ class EchoOnboardingFragment : Fragment() {
             .describeSelection(voicePrefs, org.fcitx.fcitx5.android.echoime.ai.EchoModelUsage.ASR)
         val llmDesc = org.fcitx.fcitx5.android.echoime.ai.EchoConfiguredModelStore
             .describeSelection(voicePrefs, org.fcitx.fcitx5.android.echoime.ai.EchoModelUsage.LLM)
-        val grammarOn = voicePrefs.offlineRimeGrammarId.getValue().isNotBlank()
         val offlineAsrOn = voicePrefs.offlineAsrModelId.getValue().isNotBlank()
 
         val card = makeCard()
-        card.addView(makeTitle("第 3 步 · 语音输入、离线模型与 AI 助手（可选）"))
+        card.addView(makeTitle("第 3 步 · 语音输入与 AI 助手（可选）"))
         card.addView(
             makeBody(
-                "语音端点：$asrDesc\n" +
-                    "大模型端点：$llmDesc\n" +
-                    "离线模型：万象语法${if (grammarOn) "已启用" else "未启用"} · 离线语音${if (offlineAsrOn) "已选择" else "未选择"}"
+                "语音模型：$asrDesc\n" +
+                    "大模型：$llmDesc\n" +
+                    "离线语音：${if (offlineAsrOn) "已选择" else "未选择"}"
             )
         )
 
@@ -383,24 +382,24 @@ class EchoOnboardingFragment : Fragment() {
             marginTopParams(6)
         )
 
-        card.addView(
-            makeSecondaryButton("配置在线语音与大模型 API").apply {
+        val modelBtnRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        modelBtnRow.addView(
+            makeSecondaryButton("配置在线模型").apply {
                 setOnClickListener { navigateWithAnim(SettingsRoute.EchoOnlineModels) }
             },
-            marginTopParams(12)
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = ctx.dp(8)
+            }
         )
-        card.addView(
-            makeSecondaryButton("下载离线语音与万象语法模型").apply {
+        modelBtnRow.addView(
+            makeSecondaryButton("离线语音模型").apply {
                 setOnClickListener { navigateWithAnim(SettingsRoute.EchoOfflineModels) }
             },
-            marginTopParams(8)
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         )
-        card.addView(
-            makeSecondaryButton("进入语音与 AI 详细设置").apply {
-                setOnClickListener { navigateWithAnim(SettingsRoute.EchoVoice) }
-            },
-            marginTopParams(8)
-        )
+        card.addView(modelBtnRow, marginTopParams(14))
         contentContainer.addView(card)
     }
 
@@ -417,7 +416,7 @@ class EchoOnboardingFragment : Fragment() {
         card.addView(
             makeBody(
                 "不配置服务器也能完整使用本地拼音、语音和剪贴板历史。" +
-                    "如果需要与电脑端同步剪贴板、Rime 词库和互传文件，可前往填写服务器地址。"
+                    "如果需要与电脑端同步剪贴板、词库和互传文件，可前往填写服务器地址。"
             )
         )
 
@@ -439,7 +438,7 @@ class EchoOnboardingFragment : Fragment() {
         )
         card.addView(
             makeStatusRow(
-                "Rime 词库同步",
+                "词库同步",
                 if (rimeOn) "已开启" else "未开启",
                 rimeOn
             ),

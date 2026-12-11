@@ -136,9 +136,11 @@ object EchoUpdateDialog {
                     progressBar.isIndeterminate = false
                     progressBar.progress = 100
                     dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+                        visibility = View.VISIBLE
                         isEnabled = true
                         text = "已授权，开始安装"
                     }
+                    dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.visibility = View.GONE
                     dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "返回"
                 }
             }
@@ -149,8 +151,8 @@ object EchoUpdateDialog {
                 tryInstallVerified()
             } else if (!downloading) {
                 downloading = true
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
-                dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = false
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.visibility = View.GONE
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.visibility = View.GONE
                 dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "停止下载"
                 statusView.visibility = View.VISIBLE
                 statusView.text = "正在连接下载…"
@@ -179,8 +181,14 @@ object EchoUpdateDialog {
                         verifiedApk = apk
                         tryInstallVerified()
                     }.onFailure { err ->
-                        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
-                        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = true
+                        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+                            visibility = View.VISIBLE
+                            isEnabled = true
+                        }
+                        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
+                            visibility = View.VISIBLE
+                            isEnabled = true
+                        }
                         dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "返回"
                         statusView.text = "下载失败：${err.message ?: "未知错误"}"
                         progressBar.visibility = View.GONE

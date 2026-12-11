@@ -66,7 +66,7 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
 
         val actionCat = PreferenceCategory(ctx).apply {
             isIconSpaceReserved = false
-            title = "模型配置（每条对应一个供应商的一个模型）"
+            title = "在线模型"
         }
         screen.addPreference(actionCat)
         actionCat.addPreference(
@@ -74,7 +74,7 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
                 isIconSpaceReserved = false
                 isSingleLineTitle = false
                 title = "+ 添加模型"
-                summary = "支持内置常用供应商模板快填、在线拉取模型列表或自定义 OpenAI 兼容接口"
+                summary = "新增在线大模型或语音识别模型"
                 setOnPreferenceClickListener {
                     showModelEditor(null)
                     true
@@ -190,13 +190,11 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
         }
         root.addView(urlInput)
 
-        addLabel("备用地址（可选）")
         val backupUrlInput = EditText(ctx).apply {
             hint = "主地址不可达时自动切换"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setText(existing?.backupUrl.orEmpty())
         }
-        root.addView(backupUrlInput)
 
         addLabel("API Key（本地 Ollama 可留空）")
         val keyInput = EditText(ctx).apply {
@@ -449,12 +447,44 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
             }
         }
 
-        addLabel("超时时间（秒）")
+        var advancedExpanded = existing?.backupUrl?.isNotBlank() == true || (existing?.timeoutSec ?: 20) != 20
+        val advancedContainer = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (advancedExpanded) View.VISIBLE else View.GONE
+        }
+        advancedContainer.addView(
+            TextView(ctx).apply {
+                text = "备用地址（可选）"
+                textSize = 12.5f
+                setPadding(0, ctx.dp(8), 0, ctx.dp(2))
+            }
+        )
+        advancedContainer.addView(backupUrlInput)
+        advancedContainer.addView(
+            TextView(ctx).apply {
+                text = "超时时间（秒）"
+                textSize = 12.5f
+                setPadding(0, ctx.dp(8), 0, ctx.dp(2))
+            }
+        )
         val timeoutInput = EditText(ctx).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             setText((existing?.timeoutSec ?: 20).toString())
         }
-        root.addView(timeoutInput)
+        advancedContainer.addView(timeoutInput)
+
+        val advancedToggle = TextView(ctx).apply {
+            text = if (advancedExpanded) "▾ 收起高级选项（备用地址 / 超时）" else "▸ 展开高级选项（备用地址 / 超时）"
+            textSize = 12.5f
+            setPadding(0, ctx.dp(10), 0, ctx.dp(4))
+            setOnClickListener {
+                advancedExpanded = !advancedExpanded
+                advancedContainer.visibility = if (advancedExpanded) View.VISIBLE else View.GONE
+                text = if (advancedExpanded) "▾ 收起高级选项（备用地址 / 超时）" else "▸ 展开高级选项（备用地址 / 超时）"
+            }
+        }
+        root.addView(advancedToggle)
+        root.addView(advancedContainer)
 
         val testBtn = Button(ctx).apply {
             text = "测试连通"

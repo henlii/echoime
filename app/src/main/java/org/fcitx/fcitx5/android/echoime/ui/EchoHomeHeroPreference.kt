@@ -44,29 +44,9 @@ class EchoHomeHeroPreference(context: Context) : Preference(context) {
         super.onBindViewHolder(holder)
         val versionTv = holder.findViewById(R.id.echo_hero_version) as? TextView
         val subtitleTv = holder.findViewById(R.id.echo_hero_subtitle) as? TextView
-        val imeChip = holder.findViewById(R.id.echo_hero_chip_ime) as? TextView
-        val voiceChip = holder.findViewById(R.id.echo_hero_chip_voice) as? TextView
-        val syncChip = holder.findViewById(R.id.echo_hero_chip_sync) as? TextView
 
         versionTv?.text = "v${BuildConfig.VERSION_NAME}"
-
         val imeReady = InputMethodUtil.isEnabled() && InputMethodUtil.isSelected()
-        imeChip?.text = context.getString(
-            if (imeReady) R.string.echo_home_chip_ime_ready else R.string.echo_home_chip_ime_setup
-        )
-
-        val voicePrefs = AppPrefs.getInstance().echoVoice
-        val isOffline = voicePrefs.asrEngineMode.getValue() == "offline"
-        voiceChip?.text = context.getString(
-            if (isOffline) R.string.echo_home_chip_voice_offline else R.string.echo_home_chip_voice_online
-        )
-
-        val syncPrefs = AppPrefs.getInstance().echoSync
-        val syncOn = syncPrefs.scEnabled.getValue() || syncPrefs.rimeSyncEnabled.getValue()
-        syncChip?.text = context.getString(
-            if (syncOn) R.string.echo_home_chip_sync_on else R.string.echo_home_chip_sync_off
-        )
-
         subtitleTv?.text = context.getString(
             if (imeReady) R.string.echo_home_hero_subtitle_ready else R.string.echo_home_hero_subtitle_setup
         )

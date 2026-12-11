@@ -18,6 +18,7 @@ import kotlinx.serialization.json.Json
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.RawConfig
 import org.fcitx.fcitx5.android.data.quickphrase.QuickPhrase
+import org.fcitx.fcitx5.android.echoime.ui.EchoAdvancedHubFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoAiSettingsFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoOfflineModelsFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoOnboardingFragment
@@ -100,6 +101,9 @@ sealed class SettingsRoute : Parcelable {
 
     @Serializable
     data object EchoOnboarding : SettingsRoute()
+
+    @Serializable
+    data object EchoAdvancedHub : SettingsRoute()
 
     @Serializable
     data object Symbol : SettingsRoute()
@@ -257,6 +261,9 @@ sealed class SettingsRoute : Parcelable {
             }
             fragment<EchoOnboardingFragment, EchoOnboarding> {
                 label = ctx.getString(R.string.echo_onboarding)
+            }
+            fragment<EchoAdvancedHubFragment, EchoAdvancedHub> {
+                label = ctx.getString(R.string.echo_home_cat_engine)
             }
             fragment<SymbolSettingsFragment, Symbol> {
                 label = ctx.getString(R.string.emoji_and_symbols)

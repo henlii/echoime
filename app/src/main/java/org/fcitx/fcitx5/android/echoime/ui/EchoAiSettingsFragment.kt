@@ -63,15 +63,14 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
     private var micPermPref: Preference? = null
     private var asrModePref: Preference? = null
     private var activeAsrTargetPref: Preference? = null
-    private var asrStatusPref: Preference? = null
-    private var onlineModelsEntryPref: Preference? = null
-    private var offlineModelsEntryPref: Preference? = null
     private var customAiActionsPref: Preference? = null
     private var styleProfilePref: Preference? = null
     private var activeLlmModelPref: Preference? = null
     private var voicePolishModelPref: Preference? = null
+    private var llmPromptPref: EditTextPreference? = null
     private var cloudPredModelPref: Preference? = null
-    private var llmStatusPref: Preference? = null
+    private var cloudPredClipboardPref: MySwitchPreference? = null
+    private var cloudPredDebouncePref: EditTextPreference? = null
     private var predHistoryClearPref: Preference? = null
 
     private val requestMicLauncher =
@@ -133,35 +132,6 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                         true
                     }
                 }.also { addPreference(it) }
-
-                asrStatusPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_voice_status)
-                    isSelectable = false
-                }.also { addPreference(it) }
-            }
-
-            addHelpCategory(R.string.echo_models_entry_category, EchoHelpCatalog.ONLINE_MODELS) {
-                onlineModelsEntryPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_online_models)
-                    setOnPreferenceClickListener {
-                        findNavController().navigate(SettingsRoute.EchoOnlineModels)
-                        true
-                    }
-                }.also { addPreference(it) }
-
-                offlineModelsEntryPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_offline_models)
-                    setOnPreferenceClickListener {
-                        findNavController().navigate(SettingsRoute.EchoOfflineModels)
-                        true
-                    }
-                }.also { addPreference(it) }
             }
 
             addHelpCategory(R.string.echo_voice_llm_category, EchoHelpCatalog.VOICE_LLM) {
@@ -169,7 +139,9 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     title = R.string.echo_voice_llm_enabled,
                     summary = R.string.echo_voice_llm_enabled_summary,
                     pref = voicePrefs.llmPostProcessEnabled
-                )
+                ) {
+                    refreshStatuses()
+                }
                 activeLlmModelPref = Preference(ctx).apply {
                     isIconSpaceReserved = false
                     isSingleLineTitle = false
@@ -198,32 +170,12 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                         true
                     }
                 }.also { addPreference(it) }
-                cloudPredModelPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    title = "云端预测模型"
-                    setOnPreferenceClickListener {
-                        showConfiguredModelPicker(
-                            title = "选择云端预测模型",
-                            kind = EchoModelKind.LLM,
-                            usage = EchoModelUsage.CLOUD_PRED,
-                            allowFollowDefault = true
-                        )
-                        true
-                    }
-                }.also { addPreference(it) }
-                addTextPref(
+                llmPromptPref = addTextPref(
                     title = R.string.echo_voice_llm_prompt,
                     pref = voicePrefs.llmSystemPrompt,
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
                     singleLine = false
                 )
-                llmStatusPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_voice_status)
-                    isSelectable = false
-                }.also { addPreference(it) }
 
                 customAiActionsPref = Preference(ctx).apply {
                     isIconSpaceReserved = false
@@ -322,7 +274,7 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     isIconSpaceReserved = false
                     isSingleLineTitle = false
                     title = "智能拼写纠错"
-                    summary = "基于内置纯 Rust 引擎原生纠错，支持邻键误触、错序与漏打（即时生效，默认开启）"
+                    summary = "支持邻键误触、错序与漏打，默认开启"
                     isChecked = voicePrefs.spellingCorrectionEnabled.getValue()
                     setOnPreferenceChangeListener { _, newValue ->
                         val enabled = newValue as? Boolean ?: return@setOnPreferenceChangeListener false
@@ -349,7 +301,9 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     title = R.string.echo_pred_history_enabled,
                     summary = R.string.echo_pred_history_enabled_summary,
                     pref = predPrefs.historyLearningEnabled
-                )
+                ) {
+                    refreshStatuses()
+                }
                 predHistoryClearPref = Preference(ctx).apply {
                     isIconSpaceReserved = false
                     isSingleLineTitle = false
@@ -381,18 +335,29 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     title = R.string.echo_pred_cloud_enabled,
                     summary = R.string.echo_pred_cloud_enabled_summary,
                     pref = predPrefs.cloudPredictionEnabled
-                )
-                addTextPref(
-                    title = R.string.echo_pred_cloud_model,
-                    pref = predPrefs.cloudPredictionModel,
-                    inputType = InputType.TYPE_CLASS_TEXT
-                )
-                addSwitchPref(
+                ) {
+                    refreshStatuses()
+                }
+                cloudPredModelPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "云端预测模型"
+                    setOnPreferenceClickListener {
+                        showConfiguredModelPicker(
+                            title = "选择云端预测模型",
+                            kind = EchoModelKind.LLM,
+                            usage = EchoModelUsage.CLOUD_PRED,
+                            allowFollowDefault = true
+                        )
+                        true
+                    }
+                }.also { addPreference(it) }
+                cloudPredClipboardPref = addSwitchPref(
                     title = R.string.echo_pred_cloud_clipboard,
                     summary = R.string.echo_pred_cloud_clipboard_summary,
                     pref = predPrefs.cloudPredictionUseClipboard
                 )
-                addBoundedIntPref(
+                cloudPredDebouncePref = addBoundedIntPref(
                     title = R.string.echo_pred_cloud_debounce,
                     pref = predPrefs.cloudPredictionDebounceMs,
                     min = 150,
@@ -415,6 +380,7 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
             requireContext(),
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
+        micPermPref?.isVisible = !hasMic
         micPermPref?.setSummary(
             if (hasMic) R.string.echo_voice_mic_granted else R.string.echo_voice_mic_denied
         )
@@ -423,10 +389,15 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
             if (isOfflineMode) R.string.echo_voice_asr_mode_offline
             else R.string.echo_voice_asr_mode_online
         )
-        asrStatusPref?.summary = voicePrefs.asrLastStatus.getValue()
-            .ifBlank { getString(R.string.echo_sync_status_none) }
-        llmStatusPref?.summary = voicePrefs.llmLastStatus.getValue()
-            .ifBlank { getString(R.string.echo_sync_status_none) }
+
+        val polishOn = voicePrefs.llmPostProcessEnabled.getValue()
+        voicePolishModelPref?.isVisible = polishOn
+        llmPromptPref?.isVisible = polishOn
+
+        val cloudPredOn = predPrefs.cloudPredictionEnabled.getValue()
+        cloudPredModelPref?.isVisible = cloudPredOn
+        cloudPredClipboardPref?.isVisible = cloudPredOn
+        cloudPredDebouncePref?.isVisible = cloudPredOn
 
         val customAiCount = EchoAiActionStore.loadCustom(voicePrefs).size
         customAiActionsPref?.summary = getString(R.string.echo_ai_custom_actions_summary, customAiCount)
@@ -442,8 +413,6 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
 
         val asrDesc = EchoConfiguredModelStore.describeSelection(voicePrefs, EchoModelUsage.ASR)
         val llmDesc = EchoConfiguredModelStore.describeSelection(voicePrefs, EchoModelUsage.LLM)
-        val allCount = EchoConfiguredModelStore.loadAll(voicePrefs).size
-        onlineModelsEntryPref?.summary = "已配置 $allCount 个模型（点此新增或管理）"
         activeLlmModelPref?.summary = llmDesc
         voicePolishModelPref?.summary = EchoConfiguredModelStore.describeSelection(voicePrefs, EchoModelUsage.VOICE_POLISH)
         cloudPredModelPref?.summary = EchoConfiguredModelStore.describeSelection(voicePrefs, EchoModelUsage.CLOUD_PRED)
@@ -457,15 +426,14 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
         val ctx = context ?: return
         if (view == null) return
         viewLifecycleOwner.lifecycleScope.launch {
-            val (phrases, transitions, installedAsr, installedGrammar, totalBytes, activeAsr) = withContext(Dispatchers.IO) {
+            val (phrases, transitions, activeAsr) = withContext(Dispatchers.IO) {
                 val (p, t) = EchoPredictionHistoryStore.getInstance(ctx).stats()
-                val asrList = EchoOfflineModelManager.installedAsrModels(ctx)
-                val gramList = EchoOfflineModelManager.installedGrammarModels(ctx)
-                val total = EchoOfflineModelManager.totalInstalledBytes(ctx)
                 val active = EchoOfflineModelManager.resolveActiveAsrModel(ctx)?.first
-                RefreshStats(p, t, asrList.size, gramList.size, total, active)
+                Triple(p, t, active)
             }
             if (isAdded) {
+                predHistoryClearPref?.isVisible =
+                    predPrefs.historyLearningEnabled.getValue() || phrases > 0 || transitions > 0
                 predHistoryClearPref?.summary = getString(
                     R.string.echo_pred_history_stats_summary,
                     phrases,
@@ -475,12 +443,6 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     activeAsrTargetPref?.summary = activeAsr?.displayName
                         ?: getString(R.string.echo_voice_offline_model_none)
                 }
-                offlineModelsEntryPref?.summary = getString(
-                    R.string.echo_offline_models_entry_summary,
-                    installedAsr,
-                    installedGrammar,
-                    EchoOfflineModelsFragment.formatMb(totalBytes)
-                )
             }
         }
     }
@@ -830,21 +792,13 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
         dialog.show()
     }
 
-    private data class RefreshStats(
-        val phrases: Int,
-        val transitions: Int,
-        val installedAsr: Int,
-        val installedGrammar: Int,
-        val totalBytes: Long,
-        val activeAsr: org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelSpec?
-    )
-
     private fun PreferenceCategory.addSwitchPref(
         @StringRes title: Int,
         @StringRes summary: Int,
-        pref: ManagedPreference.PBool
-    ) {
-        addPreference(MySwitchPreference(context).apply {
+        pref: ManagedPreference.PBool,
+        onChanged: (() -> Unit)? = null
+    ): MySwitchPreference {
+        return MySwitchPreference(context).apply {
             key = pref.key
             setTitle(title)
             setSummary(summary)
@@ -853,9 +807,10 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
             isSingleLineTitle = false
             setOnPreferenceChangeListener { _, newValue ->
                 pref.setValue((newValue as? Boolean) == true)
+                onChanged?.invoke()
                 true
             }
-        })
+        }.also { addPreference(it) }
     }
 
     private fun PreferenceCategory.addTextPref(
@@ -863,8 +818,8 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
         pref: ManagedPreference.PString,
         inputType: Int,
         singleLine: Boolean = true
-    ) {
-        addPreference(EditTextPreference(context).apply {
+    ): EditTextPreference {
+        return EditTextPreference(context).apply {
             key = pref.key
             setTitle(title)
             setDialogTitle(title)
@@ -883,7 +838,7 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                 preference.summary = trimmed.ifBlank { context.getString(R.string.echo_sync_not_configured) }
                 false
             }
-        })
+        }.also { addPreference(it) }
     }
 
     private fun PreferenceCategory.addBoundedIntPref(
@@ -892,8 +847,8 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
         min: Int,
         max: Int,
         unit: String
-    ) {
-        addPreference(EditTextPreference(context).apply {
+    ): EditTextPreference {
+        return EditTextPreference(context).apply {
             key = "${pref.key}_input"
             isPersistent = false
             setTitle(title)
@@ -918,6 +873,6 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                 preference.summary = "$parsed $unit"
                 false
             }
-        })
+        }.also { addPreference(it) }
     }
 }

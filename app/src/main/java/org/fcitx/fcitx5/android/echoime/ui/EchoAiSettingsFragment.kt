@@ -72,6 +72,7 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
     private var cloudPredClipboardPref: MySwitchPreference? = null
     private var cloudPredDebouncePref: EditTextPreference? = null
     private var predHistoryClearPref: Preference? = null
+    private var dictPacksEntryPref: Preference? = null
 
     private val requestMicLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -270,6 +271,16 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     }
                 }.also { addPreference(it) }
 
+                dictPacksEntryPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "分类词库"
+                    setOnPreferenceClickListener {
+                        findNavController().navigate(SettingsRoute.EchoDictPacks)
+                        true
+                    }
+                }.also { addPreference(it) }
+
                 MySwitchPreference(ctx).apply {
                     isIconSpaceReserved = false
                     isSingleLineTitle = false
@@ -401,6 +412,10 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
 
         val customAiCount = EchoAiActionStore.loadCustom(voicePrefs).size
         customAiActionsPref?.summary = getString(R.string.echo_ai_custom_actions_summary, customAiCount)
+
+        val dictEnabled = org.fcitx.fcitx5.android.echoime.rime.EchoDictPackManager.enabledCount()
+        val dictAuto = AppPrefs.getInstance().internal.dictAutoUpdate.getValue()
+        dictPacksEntryPref?.summary = "已启用 $dictEnabled 个分类 · ${if (dictAuto) "自动更新" else "手动更新"}"
 
         val hasWork = voicePrefs.styleProfileWork.getValue().isNotBlank()
         val hasCasual = voicePrefs.styleProfileCasual.getValue().isNotBlank()

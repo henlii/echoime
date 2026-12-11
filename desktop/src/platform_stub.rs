@@ -24,7 +24,11 @@ pub enum TrayAction {
     OpenDownloads,
     TogglePause,
     ToggleFloatingBar,
-    ShowContextMenu { x: i32, y: i32 },
+    ShowContextMenu {
+        x: i32,
+        y: i32,
+        anchor_rect: Option<(i32, i32, i32, i32)>,
+    },
     ClipboardChanged,
     VoiceHotkey,
     AiHotkey,

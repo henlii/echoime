@@ -86,14 +86,19 @@ pub mod win {
     use windows::core::{PCWSTR, w};
     use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
     use windows::Win32::Graphics::Direct2D::Common::{
-        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+        D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+        D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F,
     };
     use windows::Win32::Graphics::Direct2D::{
         D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-        D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+        ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+        D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+        D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+        D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_RENDER_TARGET_PROPERTIES,
+        D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+        D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
@@ -394,6 +399,142 @@ pub mod win {
     ) -> Option<ID2D1SolidColorBrush> {
         let color = argb_to_d2d(argb);
         unsafe { rt.CreateSolidColorBrush(&color, None).ok() }
+    }
+
+    /// 绘制 EchoIME F1 钴蓝圆形徽章 Logo（钴蓝圆底 + 居中白色四角星芒 + 双层对称声波弧）。
+    pub fn draw_echo_logo(
+        rt: &ID2D1DCRenderTarget,
+        factory: &ID2D1Factory,
+        cx: f32,
+        cy: f32,
+        r: f32,
+    ) {
+        // 1. 钴蓝圆形底盘 (#2563EB)
+        if let Some(bg_brush) = make_brush(rt, 0xFF2563EB) {
+            let ell = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: r,
+                radiusY: r,
+            };
+            unsafe {
+                rt.FillEllipse(&ell, &bg_brush);
+            }
+        }
+
+        // 2. 中心白色四角星芒
+        if let (Some(white_brush), Ok(star_geom)) = (
+            make_brush(rt, 0xFFFFFFFF),
+            unsafe { factory.CreatePathGeometry() },
+        ) {
+            let s = r * 0.34;
+            let c = r * 0.065;
+            if let Ok(sink) = unsafe { star_geom.Open() } {
+                unsafe {
+                    sink.BeginFigure(Vector2 { X: cx, Y: cy - s }, D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: Vector2 { X: cx + c, Y: cy - c },
+                        point2: Vector2 { X: cx + s, Y: cy },
+                    });
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: Vector2 { X: cx + c, Y: cy + c },
+                        point2: Vector2 { X: cx, Y: cy + s },
+                    });
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: Vector2 { X: cx - c, Y: cy + c },
+                        point2: Vector2 { X: cx - s, Y: cy },
+                    });
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: Vector2 { X: cx - c, Y: cy - c },
+                        point2: Vector2 { X: cx, Y: cy - s },
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    rt.FillGeometry(&star_geom, &white_brush, None);
+                }
+            }
+        }
+
+        // 3. 圆头描边样式 + 左右双层对称声波弧（内白外浅蓝）
+        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            ..Default::default()
+        };
+        let stroke_style: Option<ID2D1StrokeStyle> =
+            unsafe { factory.CreateStrokeStyle(&stroke_props, None).ok() };
+        let stroke_w = (r * 0.13).max(1.2);
+
+        let draw_arc_pair = |arc_r: f32, half_angle_deg: f32, argb: u32| {
+            let Some(brush) = make_brush(rt, argb) else {
+                return;
+            };
+            let rad = half_angle_deg.to_radians();
+            let dx = arc_r * rad.cos();
+            let dy = arc_r * rad.sin();
+            let arc_size = D2D_SIZE_F {
+                width: arc_r,
+                height: arc_r,
+            };
+
+            // 右侧弧：从右上顺时针到右下
+            if let Ok(geom) = unsafe { factory.CreatePathGeometry() } {
+                if let Ok(sink) = unsafe { geom.Open() } {
+                    unsafe {
+                        sink.BeginFigure(
+                            Vector2 {
+                                X: cx + dx,
+                                Y: cy - dy,
+                            },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: Vector2 {
+                                X: cx + dx,
+                                Y: cy + dy,
+                            },
+                            size: arc_size,
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        rt.DrawGeometry(&geom, &brush, stroke_w, stroke_style.as_ref());
+                    }
+                }
+            }
+
+            // 左侧弧：从左下顺时针到左上
+            if let Ok(geom) = unsafe { factory.CreatePathGeometry() } {
+                if let Ok(sink) = unsafe { geom.Open() } {
+                    unsafe {
+                        sink.BeginFigure(
+                            Vector2 {
+                                X: cx - dx,
+                                Y: cy + dy,
+                            },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: Vector2 {
+                                X: cx - dx,
+                                Y: cy - dy,
+                            },
+                            size: arc_size,
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        rt.DrawGeometry(&geom, &brush, stroke_w, stroke_style.as_ref());
+                    }
+                }
+            }
+        };
+
+        draw_arc_pair(r * 0.50, 38.0, 0xFFFFFFFF);
+        draw_arc_pair(r * 0.72, 45.0, 0xFF7DD3FC);
     }
 
     /// 绘制 5 层渐进柔阴影 + 圆角卡片底色 + 1 DIP 描边。

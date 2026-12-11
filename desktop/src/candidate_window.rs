@@ -39,6 +39,7 @@ pub enum ImeUiCommand {
     ShowFloatingBarMenu {
         x: i32,
         y: i32,
+        anchor_rect: Option<(i32, i32, i32, i32)>,
     },
 }
 
@@ -75,9 +76,9 @@ mod win_impl {
     use crate::d2d_layered::{
         place_popup_near_caret, utf8_byte_offset_to_utf16,
         win::{
-            create_text_format, detect_fallback_caret, draw_card_with_shadow, draw_layout,
-            is_system_dark_mode, make_brush, measure_text, monitor_dpi_and_work_area, D2dContext,
-            LayeredSurface,
+            create_text_format, detect_fallback_caret, draw_card_with_shadow, draw_echo_logo,
+            draw_layout, is_system_dark_mode, make_brush, measure_text, monitor_dpi_and_work_area,
+            D2dContext, LayeredSurface,
         },
     };
     use echoime_core::ipc_protocol::{CaretRect, ImeStatus};
@@ -101,13 +102,13 @@ mod win_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-        GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-        SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-        HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR,
-        WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        GetMessageW, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+        CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+        WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows_numerics::Vector2;
 
@@ -130,7 +131,7 @@ mod win_impl {
 
     const SHADOW_PAD: f32 = 12.0;
     const PILL_SHADOW_PAD: f32 = 10.0;
-    const FLOAT_BAR_W: f32 = 196.0;
+    const FLOAT_BAR_W: f32 = 164.0;
     const FLOAT_BAR_H: f32 = 36.0;
 
     static LATEST_EVENT: OnceLock<Mutex<Option<UiRenderEvent>>> = OnceLock::new();
@@ -176,7 +177,6 @@ mod win_impl {
         Simp,
         Voice,
         Ai,
-        Settings,
     }
 
     struct CandHitRegion {
@@ -250,7 +250,7 @@ mod win_impl {
             resolved_theme(&self.prefs, self.system_dark)
         }
 
-        fn bar_button_rects() -> [(BarHit, D2D_RECT_F); 6] {
+        fn bar_button_rects() -> [(BarHit, D2D_RECT_F); 5] {
             let cy = SHADOW_PAD + FLOAT_BAR_H * 0.5;
             let btn_h = 26.0;
             let top = cy - btn_h * 0.5;
@@ -290,21 +290,21 @@ mod win_impl {
                 right: x + 28.0,
                 bottom,
             };
-            x += 30.0;
-            let settings = D2D_RECT_F {
-                left: x,
-                top,
-                right: x + 28.0,
-                bottom,
-            };
             [
                 (BarHit::Logo, logo),
                 (BarHit::Ascii, ascii),
                 (BarHit::Simp, simp),
                 (BarHit::Voice, voice),
                 (BarHit::Ai, ai),
-                (BarHit::Settings, settings),
             ]
+        }
+
+        fn bar_card_screen_rect(&self) -> (i32, i32, i32, i32) {
+            let left = self.bar_x + (SHADOW_PAD * self.bar_scale).round() as i32;
+            let top = self.bar_y + (SHADOW_PAD * self.bar_scale).round() as i32;
+            let right = self.bar_x + ((SHADOW_PAD + FLOAT_BAR_W) * self.bar_scale).round() as i32;
+            let bottom = self.bar_y + ((SHADOW_PAD + FLOAT_BAR_H) * self.bar_scale).round() as i32;
+            (left, top, right, bottom)
         }
 
         fn ensure_bar_initial_pos(&mut self) {
@@ -968,12 +968,11 @@ mod win_impl {
 
         fn bar_tooltip_text(hit: BarHit) -> Option<&'static str> {
             match hit {
-                BarHit::Logo => Some("打开 EchoIME 设置中心"),
+                BarHit::Logo => Some("EchoIME 菜单（拖拽可移动）"),
                 BarHit::Ascii => Some("切换中 / 英输入 (Shift)"),
                 BarHit::Simp => Some("切换简 / 繁体"),
                 BarHit::Voice => Some("语音输入 (Alt+V)"),
                 BarHit::Ai => Some("AI 快捷助手 (Alt+Q)"),
-                BarHit::Settings => Some("更多功能菜单"),
                 BarHit::None => None,
             }
         }
@@ -1108,6 +1107,8 @@ mod win_impl {
                 bottom: SHADOW_PAD + FLOAT_BAR_H,
             };
 
+            let d2d_factory = self.d2d.d2d_factory.clone();
+            let was_visible = unsafe { IsWindowVisible(self.bar_hwnd).as_bool() };
             let ok = self.bar_surface.render_layered(
                 &mut self.d2d,
                 self.bar_hwnd,
@@ -1122,9 +1123,6 @@ mod win_impl {
 
                     // 悬停背景
                     for (hit, r) in rects {
-                        if hit == BarHit::Logo {
-                            continue;
-                        }
                         let fill_color = if hit == BarHit::Voice && voice_rec {
                             Some(theme.recording_argb())
                         } else if hover == hit {
@@ -1134,10 +1132,11 @@ mod win_impl {
                         };
                         if let Some(c) = fill_color {
                             if let Some(b) = make_brush(rt, c) {
+                                let radius = if hit == BarHit::Logo { 13.0 } else { 8.0 };
                                 let rr = D2D1_ROUNDED_RECT {
                                     rect: r,
-                                    radiusX: 8.0,
-                                    radiusY: 8.0,
+                                    radiusX: radius,
+                                    radiusY: radius,
                                 };
                                 unsafe {
                                     rt.FillRoundedRectangle(&rr, &b);
@@ -1146,46 +1145,11 @@ mod win_impl {
                         }
                     }
 
-                    // 1. 钴蓝 Echo 徽章（圆底 + 白色声波条）
+                    // 1. EchoIME F1 钴蓝圆形徽章 Logo
                     let logo_r = rects[0].1;
                     let lcx = (logo_r.left + logo_r.right) * 0.5;
                     let lcy = (logo_r.top + logo_r.bottom) * 0.5;
-                    if let Some(b) = make_brush(rt, theme.accent_argb) {
-                        let ell = D2D1_ELLIPSE {
-                            point: Vector2 { X: lcx, Y: lcy },
-                            radiusX: 11.5,
-                            radiusY: 11.5,
-                        };
-                        unsafe {
-                            rt.FillEllipse(&ell, &b);
-                        }
-                    }
-                    if let Some(w_b) = make_brush(rt, 0xFFFFFFFF) {
-                        unsafe {
-                            // 中心竖条 + 左右对称短声波
-                            rt.DrawLine(
-                                Vector2 { X: lcx, Y: lcy - 5.0 },
-                                Vector2 { X: lcx, Y: lcy + 5.0 },
-                                &w_b,
-                                2.0,
-                                None,
-                            );
-                            rt.DrawLine(
-                                Vector2 { X: lcx - 4.0, Y: lcy - 3.0 },
-                                Vector2 { X: lcx - 4.0, Y: lcy + 3.0 },
-                                &w_b,
-                                1.8,
-                                None,
-                            );
-                            rt.DrawLine(
-                                Vector2 { X: lcx + 4.0, Y: lcy - 3.0 },
-                                Vector2 { X: lcx + 4.0, Y: lcy + 3.0 },
-                                &w_b,
-                                1.8,
-                                None,
-                            );
-                        }
-                    }
+                    draw_echo_logo(rt, &d2d_factory, lcx, lcy, 11.5);
 
                     // 2. 中 / 英
                     if let Some((tw, th, ref tl)) = ascii_m {
@@ -1312,30 +1276,11 @@ mod win_impl {
                             );
                         }
                     }
-
-                    // 6. 设置三点图标
-                    let sr = rects[5].1;
-                    let scx = (sr.left + sr.right) * 0.5;
-                    let scy = (sr.top + sr.bottom) * 0.5;
-                    if let Some(sb) = make_brush(rt, theme.text_secondary_argb) {
-                        for dx in [-4.5f32, 0.0, 4.5] {
-                            let dot = D2D1_ELLIPSE {
-                                point: Vector2 {
-                                    X: scx + dx,
-                                    Y: scy,
-                                },
-                                radiusX: 1.4,
-                                radiusY: 1.4,
-                            };
-                            unsafe {
-                                rt.FillEllipse(&dot, &sb);
-                            }
-                        }
-                    }
                 },
             );
 
-            if ok {
+            // 仅在由隐藏转为显示时提升一次 TOPMOST；已可见时原地刷新，避免悬停重绘把悬浮条顶到弹出菜单上方
+            if ok && !was_visible {
                 unsafe {
                     let _ = SetWindowPos(
                         self.bar_hwnd,
@@ -1834,10 +1779,8 @@ mod win_impl {
                                 st.bar_drag_moved = false;
                                 let pos = (st.bar_x, st.bar_y);
                                 let hit = st.bar_down_hit;
-                                let menu_pt = (
-                                    st.bar_x + ((FLOAT_BAR_W + SHADOW_PAD - 14.0) * st.bar_scale).round() as i32,
-                                    st.bar_y + (SHADOW_PAD * st.bar_scale).round() as i32,
-                                );
+                                let bar_rect = st.bar_card_screen_rect();
+                                st.hide_bar_tooltip();
                                 if st.pending_hide_bar {
                                     let _ = SetTimer(
                                         Some(st.cand_hwnd),
@@ -1846,24 +1789,24 @@ mod win_impl {
                                         None,
                                     );
                                 }
-                                return Some((moved, pos, hit, menu_pt));
+                                return Some((moved, pos, hit, bar_rect));
                             }
                         }
                     }
                     None
                 });
                 // 先释放 RefCell 再调 ReleaseCapture，彻底避免 WM_CAPTURECHANGED 重入导致 RefCell panic
-                if let Some((moved, pos, hit, menu_pt)) = action {
+                if let Some((moved, pos, hit, bar_rect)) = action {
                     let _ = ReleaseCapture();
                     if moved {
                         send_cmd(ImeUiCommand::SaveFloatingBarPos { x: pos.0, y: pos.1 });
                     } else {
                         match hit {
-                            BarHit::Logo => send_cmd(ImeUiCommand::OpenSettings),
-                            BarHit::Settings => {
+                            BarHit::Logo => {
                                 send_cmd(ImeUiCommand::ShowFloatingBarMenu {
-                                    x: menu_pt.0,
-                                    y: menu_pt.1,
+                                    x: bar_rect.0,
+                                    y: bar_rect.1,
+                                    anchor_rect: Some(bar_rect),
                                 });
                             }
                             BarHit::Ascii => send_cmd(ImeUiCommand::ToggleAsciiMode),
@@ -1907,16 +1850,30 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
-                UI_STATE.with(|cell| {
+                let bar_rect = UI_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(ref mut st) = *b {
                             st.hide_bar_tooltip();
+                            return Some(st.bar_card_screen_rect());
                         }
                     }
+                    None
                 });
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                send_cmd(ImeUiCommand::ShowFloatingBarMenu { x: pt.x, y: pt.y });
+                if let Some(r) = bar_rect {
+                    send_cmd(ImeUiCommand::ShowFloatingBarMenu {
+                        x: r.0,
+                        y: r.1,
+                        anchor_rect: Some(r),
+                    });
+                } else {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    send_cmd(ImeUiCommand::ShowFloatingBarMenu {
+                        x: pt.x,
+                        y: pt.y,
+                        anchor_rect: None,
+                    });
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

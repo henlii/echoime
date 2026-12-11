@@ -382,6 +382,54 @@ pub unsafe extern "C" fn wowtype_engine_load_custom_words(
     }
 }
 
+/// 载入只读分类词库/热词表（`拼音<TAB>词[<TAB>频次]`），整体替换上一次载入的；
+/// 路径为空或文件不存在就清空；不写回用户词库。返回词条数，-1 出错。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_load_extra_dict(
+    engine: *mut WowtypeEngineHandle,
+    path: *const c_char,
+) -> c_int {
+    if engine.is_null() {
+        set_last_error("engine is null");
+        return -1;
+    }
+    if path.is_null() {
+        return match unsafe { &*engine }
+            .engine
+            .load_extra_dicts(&[] as &[&std::path::Path])
+        {
+            Ok(n) => n as c_int,
+            Err(e) => {
+                set_last_error(format!("{e:#}"));
+                -1
+            }
+        };
+    }
+    let Some(path) = (unsafe { cstr_to_str(path) }) else {
+        set_last_error("path is not utf8");
+        return -1;
+    };
+    if path.is_empty() {
+        return match unsafe { &*engine }
+            .engine
+            .load_extra_dicts(&[] as &[&std::path::Path])
+        {
+            Ok(n) => n as c_int,
+            Err(e) => {
+                set_last_error(format!("{e:#}"));
+                -1
+            }
+        };
+    }
+    match unsafe { &*engine }.engine.load_extra_dict(path) {
+        Ok(n) => n as c_int,
+        Err(e) => {
+            set_last_error(format!("{e:#}"));
+            -1
+        }
+    }
+}
+
 /// 保存用户输入习惯（选过的词的热度、词搭配）到 TSV。返回 0 成功，-1 失败。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_engine_save_history(

@@ -59,6 +59,7 @@ private:
     void loadEngineBackground();
     void applyIniConfigLocked(WowtypeEngineHandle *eng);
     void loadCustomPhrasesLocked(WowtypeEngineHandle *eng);
+    void loadExtraDictsLocked(WowtypeEngineHandle *eng);
     void importRimeUserdbOnceLocked(WowtypeEngineHandle *eng);
     void syncUserDataLocked(WowtypeEngineHandle *eng);
     void applyFrame(InputContext *ic, WowTypeState *state, const WowtypeFrame *frame);

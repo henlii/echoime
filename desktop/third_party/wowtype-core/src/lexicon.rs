@@ -1597,6 +1597,8 @@ pub struct UserLexicon {
     phrases: RwLock<Vec<(String, String)>>,
     /// `custom` 建成的词典。
     custom_lexicon: RwLock<MemoryLexicon>,
+    /// 只读扩展分类词库（热词、领域词包等，整体替换，绝不写回 user.tsv）。
+    extra_lexicon: RwLock<MemoryLexicon>,
     /// 用户词的词典从头建过几次（测试看它，保证载入、改频次不会一个词重建一次）。
     rebuilds: AtomicUsize,
 }
@@ -1613,6 +1615,9 @@ pub fn user_dict_text(words: &[(String, String, f64)]) -> String {
 /// 自定义词默认频次：和最常用的词差不多，所以排在同音词前面。
 pub const CUSTOM_WORD_FREQ: f64 = 5_000_000.0;
 
+/// 分类词库 / 热词默认频次：正常参与整句解码，不抢占高频常用核心字词。
+pub const EXTRA_WORD_DEFAULT_FREQ: f64 = 3_000.0;
+
 impl UserLexicon {
     pub fn new(base: Arc<dyn Lexicon>) -> Self {
         Self {
@@ -1622,6 +1627,7 @@ impl UserLexicon {
             codes: RwLock::new(Vec::new()),
             phrases: RwLock::new(Vec::new()),
             custom_lexicon: RwLock::new(MemoryLexicon::new()),
+            extra_lexicon: RwLock::new(MemoryLexicon::new()),
             rebuilds: AtomicUsize::new(0),
         }
     }
@@ -1888,28 +1894,99 @@ impl UserLexicon {
         self.custom.read().map(|w| w.clone()).unwrap_or_default()
     }
 
-    /// 在用户词的词典、自定义词的词典里各查一次。
-    fn in_overlays<T: Default>(&self, f: impl Fn(&MemoryLexicon) -> T) -> (T, T) {
+    /// 整体替换只读扩展词库（格式：`拼音<TAB>词[<TAB>频次]`），不写回用户词库。
+    pub fn set_extra_tsv(&self, text: &str) -> usize {
+        let mut dedup: std::collections::HashMap<(String, String), f64> =
+            std::collections::HashMap::new();
+        for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut cols = line.split('\t');
+            let (Some(pinyin), Some(word)) = (cols.next(), cols.next()) else {
+                continue;
+            };
+            let word = word.trim();
+            let freq = cols
+                .next()
+                .and_then(|f| f.trim().parse::<f64>().ok())
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .unwrap_or(EXTRA_WORD_DEFAULT_FREQ);
+            if let Ok(valid_py) = Self::check_word(pinyin, word) {
+                let key = (valid_py.to_string(), word.to_string());
+                dedup
+                    .entry(key)
+                    .and_modify(|cur| {
+                        if freq > *cur {
+                            *cur = freq;
+                        }
+                    })
+                    .or_insert(freq);
+            }
+        }
+        let mut lexicon = MemoryLexicon::new();
+        let count = dedup.len();
+        for ((py, word), freq) in dedup {
+            let _ = lexicon.insert(&py, &word, freq);
+        }
+        if let Ok(mut slot) = self.extra_lexicon.write() {
+            *slot = lexicon;
+        }
+        count
+    }
+
+    /// 从一组 TSV 文件载入只读扩展词库（整体替换）；不存在的文件跳过，全部不存在或为空列表则清空。
+    pub fn load_extra_paths<P: AsRef<Path>>(&self, paths: &[P]) -> Result<usize> {
+        let mut combined = String::new();
+        for p in paths {
+            let path = p.as_ref();
+            match crate::fsutil::read_lines_lossy(path) {
+                Ok((lines, _bad)) => {
+                    for line in lines {
+                        combined.push_str(&line);
+                        combined.push('\n');
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("读取扩展词库失败: {}", path.display()))
+                }
+            }
+        }
+        Ok(self.set_extra_tsv(&combined))
+    }
+
+    /// 在用户词、自定义词、只读扩展词库里各查一次。
+    fn in_overlays<T: Default>(&self, f: impl Fn(&MemoryLexicon) -> T) -> (T, T, T) {
         let user = self.user.read().map(|u| f(&u.lexicon)).unwrap_or_default();
         let custom = self
             .custom_lexicon
             .read()
             .map(|c| f(&c))
             .unwrap_or_default();
-        (user, custom)
+        let extra = self
+            .extra_lexicon
+            .read()
+            .map(|e| f(&e))
+            .unwrap_or_default();
+        (user, custom, extra)
     }
 
-    /// 用户词、自定义词里查到的（接在基础词库查到的后面）。用户词和自定义词都很少，复制没关系。
+    /// 用户词、自定义词、扩展词库里查到的（接在基础词库查到的后面）。
     fn overlay_lookup(&self, query: &[SyllableQuery], common: bool) -> Vec<LexEntry> {
         if common {
-            let (mut user, custom) = self.in_overlays(|lex| lex.lookup_common(query));
+            let (mut user, custom, extra) = self.in_overlays(|lex| lex.lookup_common(query));
             user.extend(custom);
+            user.extend(extra);
             return user;
         }
-        let (user, custom) = self.in_overlays(|lex| lex.lookup(query));
-        if custom.is_empty() || !user.iter().any(LexEntry::is_rare) {
+        let (user, custom, extra) = self.in_overlays(|lex| lex.lookup(query));
+        if (custom.is_empty() && extra.is_empty()) || !user.iter().any(LexEntry::is_rare) {
             let mut result = user;
             result.extend(custom);
+            result.extend(extra);
             result
         } else {
             // 用户词和自定义词以前在同一份词典里，生僻字排在两样的最后；分成两份以后顺序照旧
@@ -1917,9 +1994,13 @@ impl UserLexicon {
                 user.into_iter().partition(|e| !e.is_rare());
             let (custom, custom_rare): (Vec<_>, Vec<_>) =
                 custom.into_iter().partition(|e| !e.is_rare());
+            let (extra, extra_rare): (Vec<_>, Vec<_>) =
+                extra.into_iter().partition(|e| !e.is_rare());
             result.extend(custom);
+            result.extend(extra);
             result.extend(user_rare);
             result.extend(custom_rare);
+            result.extend(extra_rare);
             result
         }
     }
@@ -1955,6 +2036,10 @@ impl Lexicon for UserLexicon {
                 .custom_lexicon
                 .read()
                 .map_or(true, |c| c.has_longer(query))
+            || self
+                .extra_lexicon
+                .read()
+                .map_or(true, |e| e.has_longer(query))
     }
 
     fn prepare_fuzzy(&self) {
@@ -1963,20 +2048,21 @@ impl Lexicon for UserLexicon {
 
     fn lookup_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> Vec<LexEntry> {
         let mut result = self.base.lookup_fuzzy(query, groups);
-        let (user, custom) = self.in_overlays(|lex| lex.lookup_fuzzy(query, groups));
+        let (user, custom, extra) = self.in_overlays(|lex| lex.lookup_fuzzy(query, groups));
         result.extend(user);
         result.extend(custom);
+        result.extend(extra);
         result
     }
 
     fn total_freq(&self) -> f64 {
-        let (user, custom) = self.in_overlays(|lex| lex.total_freq());
-        self.base.total_freq() + (user + custom)
+        let (user, custom, extra) = self.in_overlays(|lex| lex.total_freq());
+        self.base.total_freq() + (user + custom + extra)
     }
 
     fn len(&self) -> usize {
-        let (user, custom) = self.in_overlays(|lex| lex.len());
-        self.base.len() + user + custom
+        let (user, custom, extra) = self.in_overlays(|lex| lex.len());
+        self.base.len() + user + custom + extra
     }
 }
 
@@ -3055,5 +3141,27 @@ mod tests {
         // 文件不存在是清空，不是出错
         assert_eq!(user.load_custom(&path).unwrap(), 0);
         assert!(!user.is_custom("妮好"));
+    }
+
+    #[test]
+    fn extra_lexicon_overlay_is_readonly_and_hot_swappable() {
+        let user = user_lexicon();
+        let n = user.set_extra_tsv("# 热词\nxian yan bao\t显眼包\t30000\nban wei\t班味\n");
+        assert_eq!(n, 2);
+
+        let q = full("xian yan bao");
+        let found = user.lookup(&q);
+        assert!(found.iter().any(|e| e.word == "显眼包"));
+        assert!(user.lookup_common(&q).iter().any(|e| e.word == "显眼包"));
+
+        let prefix_q = full("xian yan");
+        assert!(user.has_longer(&prefix_q));
+
+        // 绝不污染 user.tsv / words()
+        assert!(!user.words().iter().any(|(_, w, _)| w == "显眼包" || w == "班味"));
+
+        // 空路径列表清空扩展词库
+        assert_eq!(user.load_extra_paths(&[] as &[&Path]).unwrap(), 0);
+        assert!(!user.lookup(&q).iter().any(|e| e.word == "显眼包"));
     }
 }

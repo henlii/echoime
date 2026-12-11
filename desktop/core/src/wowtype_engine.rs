@@ -323,6 +323,10 @@ impl WowTypeEngine {
         if custom_tsv.is_file() {
             let _ = engine.load_custom_words(&custom_tsv);
         }
+        let extra_tsv = user_dir.join("extra_dicts.tsv");
+        if extra_tsv.is_file() {
+            let _ = engine.load_extra_dict(&extra_tsv);
+        }
 
         // 首次启动时自动迁移历史 Rime *.userdb.txt，不丢失老用户词库
         let migrated_marker = user_dir.join(".rime_userdb_imported");
@@ -415,6 +419,13 @@ impl WowTypeEngine {
         for st in self.sessions.values_mut() {
             st.session.configure(self.session_cfg);
         }
+    }
+
+    /// 实时重载只读分类词库（`user_dir/extra_dicts.tsv`），无需解绑会话或重建基础词库缓存。
+    pub fn reload_extra_dicts(&self) -> Result<usize, String> {
+        let extra_tsv = self.user_dir.join("extra_dicts.tsv");
+        let eng = unsafe { self.engine.as_ref() };
+        eng.load_extra_dict(&extra_tsv).map_err(|e| e.to_string())
     }
 
     /// 实时更新自定义常用语并持久化到 `user_dir/custom.tsv`。

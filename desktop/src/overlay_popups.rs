@@ -88,9 +88,73 @@ impl ModernMenuItem {
 pub struct ModernMenuSnapshot {
     pub anchor_x: i32,
     pub anchor_y: i32,
+    pub anchor_rect: Option<(i32, i32, i32, i32)>,
     pub title: String,
     pub subtitle: String,
     pub items: Vec<ModernMenuItem>,
+}
+
+/// 计算弹出菜单窗口左上角物理像素坐标（已扣除阴影外边距），确保不与 `exclude`（如悬浮条自身）重叠。
+pub fn place_menu_avoiding_rect(
+    anchor_x: i32,
+    anchor_y: i32,
+    exclude: Option<(i32, i32, i32, i32)>,
+    card_w: i32,
+    card_h: i32,
+    shadow_pad: i32,
+    work: crate::d2d_layered::WorkRect,
+    gap: i32,
+) -> (i32, i32) {
+    let margin = 8;
+    let clamp_x = |x: i32| {
+        let max_x = (work.right - margin - card_w).max(work.left + margin);
+        x.clamp(work.left + margin, max_x)
+    };
+    let clamp_y = |y: i32| {
+        let max_y = (work.bottom - margin - card_h).max(work.top + margin);
+        y.clamp(work.top + margin, max_y)
+    };
+
+    let (cx, cy) = if let Some((ex_l, ex_t, ex_r, ex_b)) = exclude {
+        let above_y = ex_t - gap - card_h;
+        let below_y = ex_b + gap;
+        if above_y >= work.top + margin {
+            (clamp_x(ex_l), above_y)
+        } else if below_y + card_h <= work.bottom - margin {
+            (clamp_x(ex_l), below_y)
+        } else {
+            // 悬浮条在屏幕纵向中部且菜单较高，上下都放不下时，放到悬浮条左侧或右侧，彻底避免遮挡
+            let side_y = clamp_y(ex_t);
+            let right_x = ex_r + gap;
+            let left_x = ex_l - gap - card_w;
+            if right_x + card_w <= work.right - margin {
+                (right_x, side_y)
+            } else if left_x >= work.left + margin {
+                (left_x, side_y)
+            } else {
+                let space_right = work.right - ex_r;
+                let space_left = ex_l - work.left;
+                let fallback_x = if space_right >= space_left {
+                    clamp_x(right_x)
+                } else {
+                    clamp_x(left_x)
+                };
+                (fallback_x, side_y)
+            }
+        }
+    } else {
+        let cx = clamp_x(anchor_x);
+        let mut cy = anchor_y - card_h - gap;
+        if cy < work.top + margin {
+            cy = anchor_y + gap;
+        }
+        if cy + card_h > work.bottom - margin {
+            cy = clamp_y(cy);
+        }
+        (cx, cy)
+    };
+
+    (cx - shadow_pad, cy - shadow_pad)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,8 +248,8 @@ mod win_impl {
     use crate::d2d_layered::{
         place_popup_near_caret,
         win::{
-            create_text_format, detect_fallback_caret, draw_card_with_shadow, draw_layout,
-            is_system_dark_mode, make_brush, measure_text, measure_text_ellipsis,
+            create_text_format, detect_fallback_caret, draw_card_with_shadow, draw_echo_logo,
+            draw_layout, is_system_dark_mode, make_brush, measure_text, measure_text_ellipsis,
             measure_text_wrapped, monitor_dpi_and_work_area, D2dContext, LayeredSurface,
         },
     };
@@ -431,23 +495,17 @@ mod win_impl {
             let card_w_px = (card_w * scale).ceil() as i32;
             let card_h_px = (card_h * scale).ceil() as i32;
             let pad_px = (SHADOW_PAD * scale).round() as i32;
-            // 优先在光标上方展开（适合底部托盘），上方放不下时向下展开
-            let mut cx = snap.anchor_x;
-            if cx + card_w_px > work.right - 8 {
-                cx = work.right - 8 - card_w_px;
-            }
-            if cx < work.left + 8 {
-                cx = work.left + 8;
-            }
-            let mut cy = snap.anchor_y - card_h_px - 6;
-            if cy < work.top + 8 {
-                cy = snap.anchor_y + 6;
-            }
-            if cy + card_h_px > work.bottom - 8 {
-                cy = (work.bottom - 8 - card_h_px).max(work.top + 8);
-            }
-            let win_x = cx - pad_px;
-            let win_y = cy - pad_px;
+            let gap_px = (8.0 * scale).round() as i32;
+            let (win_x, win_y) = place_menu_avoiding_rect(
+                snap.anchor_x,
+                snap.anchor_y,
+                snap.anchor_rect,
+                card_w_px,
+                card_h_px,
+                pad_px,
+                work,
+                gap_px,
+            );
 
             let Some(fmt_title) = create_text_format(&self.d2d.dwrite_factory, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD) else {
                 return;
@@ -482,6 +540,7 @@ mod win_impl {
                 bottom: SHADOW_PAD + card_h,
             };
 
+            let d2d_factory = self.d2d.d2d_factory.clone();
             let ok = self.menu_surf.render_layered(
                 &mut self.d2d,
                 self.menu_hwnd,
@@ -498,41 +557,7 @@ mod win_impl {
                     if header_h > 0.0 {
                         let lcx = card_rect.left + 20.0;
                         let lcy = card_rect.top + 23.0;
-                        if let Some(b) = make_brush(rt, theme.accent_argb) {
-                            let ell = D2D1_ELLIPSE {
-                                point: Vector2 { X: lcx, Y: lcy },
-                                radiusX: 9.5,
-                                radiusY: 9.5,
-                            };
-                            unsafe {
-                                rt.FillEllipse(&ell, &b);
-                            }
-                        }
-                        if let Some(wb) = make_brush(rt, 0xFFFFFFFF) {
-                            unsafe {
-                                rt.DrawLine(
-                                    Vector2 { X: lcx, Y: lcy - 4.0 },
-                                    Vector2 { X: lcx, Y: lcy + 4.0 },
-                                    &wb,
-                                    1.8,
-                                    None,
-                                );
-                                rt.DrawLine(
-                                    Vector2 { X: lcx - 3.3, Y: lcy - 2.3 },
-                                    Vector2 { X: lcx - 3.3, Y: lcy + 2.3 },
-                                    &wb,
-                                    1.5,
-                                    None,
-                                );
-                                rt.DrawLine(
-                                    Vector2 { X: lcx + 3.3, Y: lcy - 2.3 },
-                                    Vector2 { X: lcx + 3.3, Y: lcy + 2.3 },
-                                    &wb,
-                                    1.5,
-                                    None,
-                                );
-                            }
-                        }
+                        draw_echo_logo(rt, &d2d_factory, lcx, lcy, 9.5);
                         if let Some((_, _, ref tl)) = title_m {
                             draw_layout(rt, card_rect.left + 36.0, card_rect.top + 8.0, tl, theme.text_primary_argb);
                         }
@@ -2520,5 +2545,56 @@ mod tests {
         assert_eq!(visible_slot_to_item_index(15, 4, 0), Some(4));
         assert_eq!(visible_slot_to_item_index(15, 4, 8), Some(12));
         assert_eq!(visible_slot_to_item_index(5, 0, 5), None);
+    }
+
+    #[test]
+    fn menu_placement_never_overlaps_floating_bar() {
+        let work = crate::d2d_layered::WorkRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let card_w = 236;
+        let card_h = 520;
+        let pad = 12;
+        let gap = 8;
+
+        let cases = [
+            // 右下角（默认位置）
+            (1720, 980, 1884, 1016),
+            // 左上角
+            (20, 20, 184, 56),
+            // 右上角
+            (1720, 20, 1884, 56),
+            // 屏幕纵向正中偏右（上下都放不下 520px 菜单，应自动避让到左侧）
+            (1720, 500, 1884, 536),
+            // 屏幕纵向正中偏左（上下都放不下 520px 菜单，应自动避让到右侧）
+            (20, 500, 184, 536),
+        ];
+
+        for bar in cases {
+            let (wx, wy) = place_menu_avoiding_rect(
+                bar.0,
+                bar.1,
+                Some(bar),
+                card_w,
+                card_h,
+                pad,
+                work,
+                gap,
+            );
+            let ml = wx + pad;
+            let mt = wy + pad;
+            let mr = ml + card_w;
+            let mb = mt + card_h;
+            let overlaps = ml < bar.2 && mr > bar.0 && mt < bar.3 && mb > bar.1;
+            assert!(
+                !overlaps,
+                "menu ({ml},{mt},{mr},{mb}) overlapped bar {bar:?}"
+            );
+            assert!(ml >= work.left + 8 && mr <= work.right - 8);
+            assert!(mt >= work.top + 8 && mb <= work.bottom - 8);
+        }
     }
 }

@@ -384,6 +384,9 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "updateManifestUrl": cfg.update_manifest_url,
         "skippedUpdateVersion": cfg.skipped_update_version,
         "lastUpdateCheckMs": cfg.last_update_check_ms,
+        "dictAutoUpdate": cfg.dict_auto_update,
+        "dictManifestUrl": cfg.dict_manifest_url,
+        "lastDictCheckMs": cfg.last_dict_check_ms,
         "fontFace": wcfg.font_face,
         "cornerRadius": wcfg.corner_radius,
         "roundCorner": wcfg.round_corner,
@@ -505,6 +508,12 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "availableUpdate": available_update,
         "updateStatus": update_status,
         "updateDownload": update_dl,
+        "dictPacks": crate::dict_packs::list_pack_views(
+            &cfg,
+            state.dict_downloading_id.read().unwrap().as_deref(),
+        ),
+        "dictSyncing": state.dict_syncing.load(Ordering::Relaxed),
+        "dictStatus": state.dict_status.read().unwrap().clone(),
         "providers": providers_json,
         "customPhrases": cfg.custom_phrases,
         "configuredModels": configured_models_json,
@@ -2519,6 +2528,53 @@ pub fn handle_command(
                 cfg.save_atomic(&state.config_path)?;
             }
             push_toast("更新偏好已保存");
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "save_dict_config" => {
+            {
+                let mut c = state.config.write().unwrap();
+                if let Some(v) = bool_field(&payload, "dictAutoUpdate") {
+                    c.dict_auto_update = v;
+                }
+                if let Some(u) = str_field(&payload, "dictManifestUrl") {
+                    c.dict_manifest_url = u.trim().to_string();
+                }
+                let _ = c.save_atomic(&state.config_path);
+            }
+            push_toast("分类词库设置已保存");
+            push_snapshot(&state);
+            Ok(json!({}))
+        }
+        "refresh_dict_packs" => {
+            if state.config.read().unwrap().offline_privacy_mode {
+                return Err("已开启单机纯离线模式，已拦截联网检查词库更新".to_string());
+            }
+            let st = state.clone();
+            push_toast("正在检查分类词库更新…");
+            thread::spawn(move || {
+                match crate::dict_packs::sync_dict_packs(&st, true) {
+                    Ok(msg) => push_toast(&msg),
+                    Err(e) => push_toast(&format!("分类词库更新失败：{e}")),
+                }
+                push_snapshot(&st);
+            });
+            Ok(json!({}))
+        }
+        "toggle_dict_pack" => {
+            let id = str_field(&payload, "id").unwrap_or_default();
+            let enabled = bool_field(&payload, "enabled").unwrap_or(false);
+            if id.is_empty() {
+                return Err("缺少分类词库 ID".to_string());
+            }
+            let st = state.clone();
+            thread::spawn(move || {
+                match crate::dict_packs::toggle_dict_pack(&st, &id, enabled) {
+                    Ok(msg) => push_toast(&msg),
+                    Err(e) => push_toast(&format!("切换分类词库失败：{e}")),
+                }
+                push_snapshot(&st);
+            });
             push_snapshot(&state);
             Ok(json!({}))
         }

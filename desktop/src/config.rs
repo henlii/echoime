@@ -189,6 +189,22 @@ pub struct AppConfig {
     pub last_notified_update_version: String,
     #[serde(default)]
     pub cached_update: Option<crate::updater::AvailableUpdate>,
+
+    // 分类词库与自动更新设置
+    #[serde(default = "default_true")]
+    pub dict_auto_update: bool,
+    #[serde(default)]
+    pub dict_manifest_url: String,
+    #[serde(default = "default_enabled_dict_packs")]
+    pub enabled_dict_packs: Vec<String>,
+    #[serde(default = "default_enabled_dict_packs")]
+    pub known_dict_pack_ids: Vec<String>,
+    #[serde(default)]
+    pub last_dict_check_ms: u64,
+}
+
+fn default_enabled_dict_packs() -> Vec<String> {
+    vec!["hotwords".to_string()]
 }
 
 fn default_true() -> bool {
@@ -322,6 +338,11 @@ impl Default for AppConfig {
             last_update_check_ms: 0,
             last_notified_update_version: String::new(),
             cached_update: None,
+            dict_auto_update: true,
+            dict_manifest_url: String::new(),
+            enabled_dict_packs: default_enabled_dict_packs(),
+            known_dict_pack_ids: default_enabled_dict_packs(),
+            last_dict_check_ms: 0,
         }
     }
 }

@@ -883,6 +883,81 @@ export default function App() {
               </SettingCard>
 
               <CollapsibleSection
+                title="分类词库"
+                subtitle={`已启用 ${(snap.dictPacks ?? []).filter((p) => p.enabled).length} 个分类 · ${
+                  cfg.dictAutoUpdate !== false ? "自动更新" : "手动更新"
+                }${snap.dictStatus ? ` · ${snap.dictStatus}` : ""}`}
+              >
+                <SettingRow
+                  label="自动更新分类词库"
+                  desc="定期静默拉取已启用分类的新词，不打断打字"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <PillButton
+                      disabled={!!snap.dictSyncing}
+                      onClick={() => invoke("refresh_dict_packs")}
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${snap.dictSyncing ? "animate-spin" : ""}`}
+                      />
+                      {snap.dictSyncing ? "检查中…" : "检查更新"}
+                    </PillButton>
+                    <ToggleSwitch
+                      checked={cfg.dictAutoUpdate !== false}
+                      onChange={async (v) => {
+                        patchCfg({ dictAutoUpdate: v });
+                        await invoke("save_dict_config", {
+                          dictAutoUpdate: v,
+                          dictManifestUrl: cfg.dictManifestUrl ?? "",
+                        });
+                      }}
+                    />
+                  </div>
+                </SettingRow>
+                {(snap.dictPacks ?? []).map((pack) => (
+                  <SettingRow
+                    key={pack.id}
+                    label={pack.name}
+                    desc={
+                      pack.downloading
+                        ? "正在下载并校验词库…"
+                        : `${pack.description}${
+                            pack.wordCount > 0 ? ` · ${pack.wordCount} 词` : ""
+                          }${pack.installed ? " · 已安装" : ""}`
+                    }
+                  >
+                    <ToggleSwitch
+                      checked={pack.enabled}
+                      onChange={(v) =>
+                        invoke("toggle_dict_pack", { id: pack.id, enabled: v })
+                      }
+                    />
+                  </SettingRow>
+                ))}
+                <SettingRow label="自定义词库清单 URL" desc="留空默认使用官方滚动词库">
+                  <div className="flex items-center gap-2">
+                    <TextInput
+                      className="w-60"
+                      value={cfg.dictManifestUrl ?? ""}
+                      onChange={(v) => patchCfg({ dictManifestUrl: v })}
+                      placeholder="https://example.com/dict-manifest.json"
+                    />
+                    <PillButton
+                      variant="primary"
+                      onClick={() =>
+                        invoke("save_dict_config", {
+                          dictAutoUpdate: cfg.dictAutoUpdate !== false,
+                          dictManifestUrl: cfg.dictManifestUrl ?? "",
+                        })
+                      }
+                    >
+                      保存
+                    </PillButton>
+                  </div>
+                </SettingRow>
+              </CollapsibleSection>
+
+              <CollapsibleSection
                 title="模糊音与高级输入"
                 subtitle="按应用记忆中英文、离线隐私模式与模糊音"
               >

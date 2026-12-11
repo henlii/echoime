@@ -384,6 +384,7 @@ void WowTypeEngine::loadEngineBackground() {
     importRimeUserdbOnceLocked(eng);
     applyIniConfigLocked(eng);
     loadCustomPhrasesLocked(eng);
+    loadExtraDictsLocked(eng);
 
     {
         std::lock_guard<std::mutex> lk(engineMu_);
@@ -456,6 +457,15 @@ void WowTypeEngine::applyIniConfigLocked(WowtypeEngineHandle *eng) {
     wowtype_engine_set_typo_correction(eng, typoCorrection ? 1 : 0);
     traditional_.store(trad, std::memory_order_release);
     wowtype_engine_set_traditional(eng, trad ? 1 : 0);
+}
+
+void WowTypeEngine::loadExtraDictsLocked(WowtypeEngineHandle *eng) {
+    if (!eng) return;
+    std::string extraTsv = userDir_ + "/extra_dicts.tsv";
+    int n = wowtype_engine_load_extra_dict(eng, extraTsv.c_str());
+    if (n >= 0) {
+        FCITX_INFO() << "WowType: loaded " << n << " extra dict entries";
+    }
 }
 
 void WowTypeEngine::loadCustomPhrasesLocked(WowtypeEngineHandle *eng) {
@@ -678,6 +688,7 @@ void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &confi
     } else if (path == "reload" || path == "deploy") {
         applyIniConfigLocked(eng);
         loadCustomPhrasesLocked(eng);
+        loadExtraDictsLocked(eng);
     }
 }
 

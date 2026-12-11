@@ -173,6 +173,10 @@ int wowtype_engine_load_user_dict(WowtypeEngineHandle *engine, const char *path)
  * 文件不存在就清空；不写回用户词库。返回收下的条数，-1 表示出错。 */
 int wowtype_engine_load_custom_words(WowtypeEngineHandle *engine, const char *path);
 
+/* 只读分类词库 / 热词表（拼音<TAB>词[<TAB>频次]）：整体替换上一次读到的，
+ * 路径为空或文件不存在就清空；不写回用户词库。返回收下的条数，-1 表示出错。 */
+int wowtype_engine_load_extra_dict(WowtypeEngineHandle *engine, const char *path);
+
 /* 用户输入习惯：选过的词的热度（30 天半衰期）和词搭配（上一个词 -> 这个词），
  * 参与排序，存成 TSV。save 返回 0 成功；load 返回条数，-1 表示出错。
  * 1.13 起 load 和引擎里已有的合并：同一个词、同一个搭配留最近用过的那份（新建的引擎上读和以前一样）。

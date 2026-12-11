@@ -3,7 +3,7 @@ members = ["core", "third_party/wowtype-core"]
 
 [package]
 name = "echoime-companion"
-version = "0.4.9"
+version = "0.4.10"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "EchoIME desktop app with built-in pure-Rust pinyin engine (WowType), native UI, online/offline ASR & LLM AI assistant, WebDAV user dict sync, SyncClipboard, and file transfer"

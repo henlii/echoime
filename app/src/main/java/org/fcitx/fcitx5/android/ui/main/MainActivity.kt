@@ -82,6 +82,7 @@ class MainActivity : AppCompatActivity() {
         checkNotificationPermission()
         EchoUpdateManager.ensureInitialized(this)
         EchoUpdateManager.checkInBackgroundIfDue(force = false)
+        org.fcitx.fcitx5.android.echoime.rime.EchoDictPackManager.checkInBackgroundIfDue(this, force = false)
     }
 
     override fun onNewIntent(intent: Intent) {

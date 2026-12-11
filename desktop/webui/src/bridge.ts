@@ -97,6 +97,20 @@ export interface DownloadProgress {
   ratio: number;
 }
 
+export interface DictPackItem {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  installed: boolean;
+  downloading: boolean;
+  defaultEnabled: boolean;
+  wordCount: number;
+  size: number;
+  version: string;
+  updatedAt: string;
+}
+
 export interface DesktopConfig {
   serverPrimaryUrl: string;
   serverBackupUrl: string;
@@ -150,6 +164,9 @@ export interface DesktopConfig {
   updateManifestUrl: string;
   skippedUpdateVersion: string;
   lastUpdateCheckMs?: number;
+  dictAutoUpdate?: boolean;
+  dictManifestUrl?: string;
+  lastDictCheckMs?: number;
   // Rime 外观与打字快捷键
   fontFace: string;
   cornerRadius: number;
@@ -235,6 +252,9 @@ export interface AppSnapshot {
   availableUpdate: AvailableUpdate | null;
   updateStatus: string;
   updateDownload: DownloadProgress | null;
+  dictPacks?: DictPackItem[];
+  dictSyncing?: boolean;
+  dictStatus?: string;
   providers: ModelProvider[];
   customPhrases: CustomPhraseItem[];
   configuredModels: ConfiguredModelItem[];

@@ -1255,6 +1255,16 @@ impl Engine {
         self.lexicon.load_custom(path)
     }
 
+    /// 载入只读分类词库 / 热词表（单文件，整体替换）；文件不存在则清空；不写回用户词库。
+    pub fn load_extra_dict<P: AsRef<std::path::Path>>(&self, path: P) -> Result<usize> {
+        self.lexicon.load_extra_paths(&[path])
+    }
+
+    /// 载入多个只读分类词库 / 热词表（整体替换）；空列表则清空；不写回用户词库。
+    pub fn load_extra_dicts<P: AsRef<std::path::Path>>(&self, paths: &[P]) -> Result<usize> {
+        self.lexicon.load_extra_paths(paths)
+    }
+
     pub fn lm(&self) -> &Arc<dyn LanguageModel> {
         &self.lm
     }

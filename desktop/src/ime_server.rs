@@ -159,6 +159,11 @@ impl BuiltinImeHandle {
             guard.backend_mut().set_custom_phrases(&items);
         }
     }
+
+    pub fn reload_extra_dicts(&self) -> Result<usize, String> {
+        let guard = self.router.lock().map_err(|_| "IME 引擎锁异常".to_string())?;
+        guard.backend().reload_extra_dicts()
+    }
 }
 
 pub fn wowtype_settings_from_weasel(
@@ -431,8 +436,8 @@ fn handle_ime_ui_commands(
                 cfg.ime_floating_bar_y = y;
                 let _ = cfg.save_atomic(&state.config_path);
             }
-            ImeUiCommand::ShowFloatingBarMenu { x, y } => {
-                let _ = action_tx.send(TrayAction::ShowContextMenu { x, y });
+            ImeUiCommand::ShowFloatingBarMenu { x, y, anchor_rect } => {
+                let _ = action_tx.send(TrayAction::ShowContextMenu { x, y, anchor_rect });
             }
             ImeUiCommand::ToggleVoiceInput => {
                 let _ = action_tx.send(TrayAction::VoiceHotkey);
@@ -706,7 +711,11 @@ fn run_windows_pipe_server(
                     Err(_) => break,
                 };
                 if let IpcRequest::ShowContextMenu { x, y, .. } = req {
-                    let _ = tx.send(TrayAction::ShowContextMenu { x, y });
+                    let _ = tx.send(TrayAction::ShowContextMenu {
+                        x,
+                        y,
+                        anchor_rect: None,
+                    });
                     if write_frame(&mut stream, &IpcResponse::Ok).is_err() {
                         break;
                     }

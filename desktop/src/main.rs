@@ -11,6 +11,7 @@ mod clipboard_history;
 mod config;
 mod custom_phrases;
 mod d2d_layered;
+mod dict_packs;
 mod direct_transfer;
 mod failover;
 mod hash;
@@ -392,6 +393,12 @@ fn auto_update_loop(state: Arc<AppState>) {
             continue;
         }
         let now = now_ms();
+        if dict_packs::should_auto_check_now(&cfg) {
+            let st_dict = state.clone();
+            thread::spawn(move || {
+                let _ = dict_packs::sync_dict_packs(&st_dict, false);
+            });
+        }
         let due = cfg.last_update_check_ms == 0
             || now.saturating_sub(cfg.last_update_check_ms) >= updater::UPDATE_CHECK_INTERVAL_MS;
         if due {
@@ -544,8 +551,8 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
                 candidate_window::update_preferences(ime_server::prefs_from_state(&state));
                 state.log(if next { "已显示悬浮状态栏" } else { "已隐藏悬浮状态栏" });
             }
-            TrayAction::ShowContextMenu { x, y } => {
-                show_unified_context_menu(&state, x, y);
+            TrayAction::ShowContextMenu { x, y, anchor_rect } => {
+                show_unified_context_menu(&state, x, y, anchor_rect);
             }
             TrayAction::SyncRime => {
                 let st = state.clone();
@@ -793,7 +800,12 @@ fn record_local_clipboard_history(state: &AppState, content: &ClipboardContent) 
     }
 }
 
-fn show_unified_context_menu(state: &AppState, x: i32, y: i32) {
+fn show_unified_context_menu(
+    state: &AppState,
+    x: i32,
+    y: i32,
+    anchor_rect: Option<(i32, i32, i32, i32)>,
+) {
     let cfg = state.config.read().unwrap().clone();
     let paused = state.paused.load(Ordering::Relaxed);
     let builtin = state.builtin_ime.read().unwrap().clone();
@@ -852,7 +864,7 @@ fn show_unified_context_menu(state: &AppState, x: i32, y: i32) {
         "",
     ));
     items.push(ModernMenuItem::separator());
-    items.push(ModernMenuItem::item("sync_rime", "立即同步 Rime 词库", ""));
+    items.push(ModernMenuItem::item("sync_rime", "立即同步词库", ""));
     items.push(ModernMenuItem::item("pull_sc", "立即拉取剪贴板", ""));
     items.push(ModernMenuItem::item("downloads", "打开接收目录", ""));
     items.push(ModernMenuItem::checkable("toggle_pause", "暂停自动同步", paused));
@@ -860,6 +872,7 @@ fn show_unified_context_menu(state: &AppState, x: i32, y: i32) {
     overlay_popups::show_modern_menu(ModernMenuSnapshot {
         anchor_x: x,
         anchor_y: y,
+        anchor_rect,
         title: "EchoIME 输入法".into(),
         subtitle: subtitle.into(),
         items,

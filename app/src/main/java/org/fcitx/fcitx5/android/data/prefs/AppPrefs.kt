@@ -96,6 +96,26 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             "echo_cached_update_json",
             ""
         )
+        val dictAutoUpdate = bool(
+            "echo_dict_auto_update",
+            true
+        )
+        val dictManifestUrl = string(
+            "echo_dict_manifest_url",
+            ""
+        )
+        val enabledDictPacksJson = string(
+            "echo_dict_enabled_packs",
+            "[\"hotwords\"]"
+        )
+        val knownDictPacksJson = string(
+            "echo_dict_known_packs",
+            "[\"hotwords\"]"
+        )
+        val lastDictCheckMs = string(
+            "echo_dict_last_dict_check_ms",
+            "0"
+        )
     }
 
     inner class Advanced : ManagedPreferenceCategory(R.string.advanced, sharedPreferences) {

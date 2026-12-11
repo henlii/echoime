@@ -1,0 +1,83 @@
+name: Update Categorized Dictionaries
+
+on:
+  schedule:
+    # 每周一凌晨 04:00（北京时间 = 周日 20:00 UTC）定期整理分类词库
+    - cron: '0 20 * * 0'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '忽略防抖阈值，强制刷新全部词库包'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-dict-packs
+  cancel-in-progress: false
+
+jobs:
+  curate-and-publish:
+    name: Curate and publish dict-packs-latest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pypinyin
+        run: pip install --quiet pypinyin
+
+      - name: Fetch previous dict-packs-latest release (if exists)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/prev-dicts
+          gh release download dict-packs-latest --dir /tmp/prev-dicts --clobber || true
+
+      - name: Run self-test and curate dictionaries
+        run: |
+          python3 scripts/curate-dicts.py --self-test
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python3 scripts/curate-dicts.py \
+            --catalog scripts/dict-catalog.json \
+            --output /tmp/new-dicts \
+            --prev-manifest /tmp/prev-dicts/dict-manifest.json \
+            --prev-packs-dir /tmp/prev-dicts \
+            $FORCE_FLAG
+
+      - name: Publish rolling dict-packs-latest release (non-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f /tmp/prev-dicts/dict-manifest.json ]; then
+            PREV_HASH=$(python3 -c 'import json; d=json.load(open("/tmp/prev-dicts/dict-manifest.json")); print(json.dumps(d.get("packs",[]), sort_keys=True))' | sha256sum | awk '{print $1}')
+            NEW_HASH=$(python3 -c 'import json; d=json.load(open("/tmp/new-dicts/dict-manifest.json")); print(json.dumps(d.get("packs",[]), sort_keys=True))' | sha256sum | awk '{print $1}')
+            if [ "$PREV_HASH" = "$NEW_HASH" ] && [ "${{ inputs.force }}" != "true" ]; then
+              echo "No dictionary pack changes detected; skipping release upload."
+              exit 0
+            fi
+          fi
+
+          if gh release view dict-packs-latest >/dev/null 2>&1; then
+            gh release upload dict-packs-latest /tmp/new-dicts/* --clobber
+            gh release edit dict-packs-latest --latest=false
+          else
+            gh release create dict-packs-latest /tmp/new-dicts/* \
+              --title "EchoIME Categorized Dictionaries (Rolling)" \
+              --notes "每周自动整理的分类词库与热词包（由客户端按需拉取，非客户端安装包）。" \
+              --latest=false
+          fi

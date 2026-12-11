@@ -121,6 +121,11 @@ pub struct AppState {
     pub update_download_progress: RwLock<Option<crate::updater::UpdateDownloadProgress>>,
     pub update_cancel: AtomicBool,
 
+    // 分类词库运行时状态
+    pub dict_status: RwLock<String>,
+    pub dict_syncing: AtomicBool,
+    pub dict_downloading_id: RwLock<Option<String>>,
+
     // 微信风格直连文件传输助手状态
     pub transfer_chat: Mutex<TransferChatStore>,
     pub direct_server: RwLock<Option<crate::direct_transfer::DirectTransferInfo>>,
@@ -169,6 +174,9 @@ impl AppState {
             update_status: RwLock::new("当前已是最新版本".to_string()),
             update_download_progress: RwLock::new(None),
             update_cancel: AtomicBool::new(false),
+            dict_status: RwLock::new(String::new()),
+            dict_syncing: AtomicBool::new(false),
+            dict_downloading_id: RwLock::new(None),
             transfer_chat: Mutex::new(TransferChatStore::load(
                 data_dir().join("transfer_chat.json"),
             )),

@@ -1,0 +1,176 @@
+{
+  "schemaVersion": 1,
+  "releaseTag": "dict-packs-latest",
+  "repo": "henlii/echoime",
+  "stabilityPolicy": {
+    "minCategoryAddIntervalDays": 30,
+    "maxNewCategoriesPerRun": 1,
+    "minCandidateWordCount": 200,
+    "minPackChangedWords": 5,
+    "maxPackStaleDays": 30
+  },
+  "categories": [
+    {
+      "id": "hotwords",
+      "name": "网络热词与新词",
+      "description": "近期流行网络热词、AI 与科技新词，每周自动整理",
+      "defaultEnabled": true,
+      "maxWords": 3000,
+      "sources": [
+        {
+          "format": "tsv",
+          "url": "https://raw.githubusercontent.com/Gloridust/WowType/main/data/hotwords.tsv",
+          "defaultFreq": 30000
+        },
+        {
+          "format": "rime_yaml",
+          "url": "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/ext.dict.yaml",
+          "defaultFreq": 5000
+        }
+      ]
+    },
+    {
+      "id": "tech_it",
+      "name": "科技与开发",
+      "description": "计算机、软件工程、互联网与开发常用术语",
+      "defaultEnabled": false,
+      "maxWords": 5000,
+      "sources": [
+        {
+          "format": "thuocl",
+          "url": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_IT.txt",
+          "defaultFreq": 3000
+        }
+      ]
+    },
+    {
+      "id": "finance",
+      "name": "财经与商业",
+      "description": "金融、证券、财会与商业职场高频词汇",
+      "defaultEnabled": false,
+      "maxWords": 5000,
+      "sources": [
+        {
+          "format": "thuocl",
+          "url": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_caijing.txt",
+          "defaultFreq": 3000
+        }
+      ]
+    },
+    {
+      "id": "medical",
+      "name": "医学与健康",
+      "description": "临床医学、常见疾病、药品与健康词汇",
+      "defaultEnabled": false,
+      "maxWords": 5000,
+      "sources": [
+        {
+          "format": "thuocl",
+          "url": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_medical.txt",
+          "defaultFreq": 3000
+        }
+      ]
+    },
+    {
+      "id": "law",
+      "name": "法律与政务",
+      "description": "法律法规、司法诉讼与政务公文常用词",
+      "defaultEnabled": false,
+      "maxWords": 4000,
+      "sources": [
+        {
+          "format": "thuocl",
+          "url": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_law.txt",
+          "defaultFreq": 3000
+        }
+      ]
+    },
+    {
+      "id": "idiom_poetry",
+      "name": "成语诗词与文史",
+      "description": "成语典故、古诗词名句与历史人物词汇",
+      "defaultEnabled": false,
+      "maxWords": 5000,
+      "sources": [
+        {
+          "format": "thuocl",
+          "url": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_chengyu.txt",
+          "defaultFreq": 3000
+        },
+        {
+          "format": "thuocl",
+          "url": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_poem.txt",
+          "defaultFreq": 2500
+        },
+        {
+          "format": "thuocl",
+          "url": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_lishimingren.txt",
+          "defaultFreq": 2500
+        }
+      ]
+    },
+    {
+      "id": "life_travel",
+      "name": "地名与美食",
+      "description": "全国地名、景点与各地特色美食词汇",
+      "defaultEnabled": false,
+      "maxWords": 5000,
+      "sources": [
+        {
+          "format": "thuocl",
+          "url": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_diming.txt",
+          "defaultFreq": 3000
+        },
+        {
+          "format": "thuocl",
+          "url": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_food.txt",
+          "defaultFreq": 3000
+        }
+      ]
+    }
+  ],
+  "candidateCategories": [
+    {
+      "id": "car",
+      "name": "汽车与出行",
+      "description": "汽车品牌、车型与驾驶出行常用词汇",
+      "defaultEnabled": false,
+      "maxWords": 3000,
+      "sources": [
+        {
+          "format": "thuocl",
+          "url": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_car.txt",
+          "defaultFreq": 2500
+        }
+      ]
+    },
+    {
+      "id": "animal",
+      "name": "动植物与自然",
+      "description": "动物、宠物与自然百科常用词汇",
+      "defaultEnabled": false,
+      "maxWords": 3000,
+      "sources": [
+        {
+          "format": "thuocl",
+          "url": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_animal.txt",
+          "defaultFreq": 2500
+        }
+      ]
+    },
+    {
+      "id": "entertainment",
+      "name": "影视与人物",
+      "description": "影视作品、艺人及文娱热门词汇",
+      "defaultEnabled": false,
+      "maxWords": 4000,
+      "sources": [
+        {
+          "format": "rime_yaml",
+          "url": "https://raw.githubusercontent.com/amzxyz/rime_wanxiang/main/dicts/yiren.dict.yaml",
+          "defaultFreq": 2500
+        }
+      ]
+    }
+  ]
+}

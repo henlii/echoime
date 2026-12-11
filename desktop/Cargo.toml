@@ -1,12 +1,12 @@
 [workspace]
-members = ["core"]
+members = ["core", "third_party/wowtype-core"]
 
 [package]
 name = "echoime-companion"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "EchoIME desktop app with native Slint UI, Weasel appearance & Wanxiang grammar, online/offline ASR & LLM AI assistant, Rime WebDAV sync, SyncClipboard, and file transfer"
+description = "EchoIME desktop app with built-in pure-Rust pinyin engine (WowType), native UI, online/offline ASR & LLM AI assistant, WebDAV user dict sync, SyncClipboard, and file transfer"
 
 [dependencies]
 base64 = "0.22"

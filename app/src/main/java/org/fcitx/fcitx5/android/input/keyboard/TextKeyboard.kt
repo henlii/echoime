@@ -220,7 +220,7 @@ class TextKeyboard(
     override fun onInputMethodUpdate(ime: InputMethodEntry) {
         val isLatinSubMode = ime.subMode.label.equals("Latin", ignoreCase = true) ||
             ime.subMode.name.equals("Latin", ignoreCase = true)
-        isChineseMode = (ime.languageCode.startsWith("zh") || ime.uniqueName == "rime") && !isLatinSubMode
+        isChineseMode = (ime.languageCode.startsWith("zh") || ime.uniqueName == "wowtype" || ime.uniqueName == "rime") && !isLatinSubMode
         updateSpaceAppearance()
         lang.img.imageResource = if (isChineseMode) {
             R.drawable.ic_echo_lang_zh_24

@@ -102,19 +102,21 @@ class EchoOfflineModelsFragment : PaddingPreferenceFragment() {
                 }
             }
 
-            addHelpCategory(R.string.echo_offline_models_rime_category, EchoHelpCatalog.OFFLINE_MODELS) {
-                for (spec in EchoOfflineModelCatalog.RIME_GRAMMAR_MODELS) {
-                    val pref = Preference(ctx).apply {
-                        isIconSpaceReserved = false
-                        isSingleLineTitle = false
-                        title = spec.displayName
-                        setOnPreferenceClickListener {
-                            onModelClicked(spec)
-                            true
+            if (EchoOfflineModelCatalog.RIME_GRAMMAR_MODELS.isNotEmpty()) {
+                addHelpCategory(R.string.echo_offline_models_rime_category, EchoHelpCatalog.OFFLINE_MODELS) {
+                    for (spec in EchoOfflineModelCatalog.RIME_GRAMMAR_MODELS) {
+                        val pref = Preference(ctx).apply {
+                            isIconSpaceReserved = false
+                            isSingleLineTitle = false
+                            title = spec.displayName
+                            setOnPreferenceClickListener {
+                                onModelClicked(spec)
+                                true
+                            }
                         }
+                        modelPrefs[spec.id] = pref
+                        addPreference(pref)
                     }
-                    modelPrefs[spec.id] = pref
-                    addPreference(pref)
                 }
             }
         }

@@ -28,9 +28,9 @@ echo "[1/5] 交叉编译 echoime-companion.exe (x86_64-pc-windows-gnu release) .
 echo "[2/5] 编译 64/32 位 Windows TSF 插件 DLL ..."
 bash "$DESKTOP_DIR/tsf/build-tsf.sh"
 
-echo "[3/5] 检查官方 librime (rime.dll) 与 WebView2Loader.dll 运行时 ..."
-if [ ! -f "$DESKTOP_DIR/runtime/rime.dll" ]; then
-    bash "$ROOT_DIR/scripts/fetch-windows-librime.sh"
+echo "[3/5] 检查 WowType 词库数据与 WebView2Loader.dll 运行时 ..."
+if [ ! -f "$DESKTOP_DIR/runtime/wowtype-data/lexicon.tsv" ]; then
+    bash "$ROOT_DIR/scripts/fetch-wowtype-data.sh"
 fi
 if [ ! -f "$DESKTOP_DIR/runtime/WebView2Loader.dll" ]; then
     bash "$ROOT_DIR/scripts/fetch-windows-webview2-loader.sh"
@@ -38,9 +38,10 @@ fi
 
 echo "[4/5] 装配发布目录：$STAGE_DIR ..."
 mkdir -p "$STAGE_DIR"
+rm -rf "$STAGE_DIR/rime.dll" "$STAGE_DIR/rime-ice.zip" "$STAGE_DIR/rime-data" "$STAGE_DIR/wowtype-data"
 cp "$DESKTOP_DIR/target/x86_64-pc-windows-gnu/release/echoime-companion.exe" "$STAGE_DIR/"
-cp "$DESKTOP_DIR/runtime/rime.dll" "$STAGE_DIR/"
 cp "$DESKTOP_DIR/runtime/WebView2Loader.dll" "$STAGE_DIR/"
+cp -r "$DESKTOP_DIR/runtime/wowtype-data" "$STAGE_DIR/wowtype-data"
 cp "$DESKTOP_DIR/tsf/build/echoime-tsf-x64.dll" "$STAGE_DIR/"
 cp "$DESKTOP_DIR/tsf/build/echoime-tsf-x86.dll" "$STAGE_DIR/"
 cp "$DESKTOP_DIR/assets/echoime.ico" "$STAGE_DIR/"
@@ -75,17 +76,6 @@ PY
 )"
 printf '%s\n' "$TSF_SRC_SHA" > "$STAGE_DIR/tsf.sha256"
 echo "TSF 源码哈希：$TSF_SRC_SHA"
-
-if [ -f "$ROOT_DIR/app/src/main/assets/echoime/rime-ice.zip" ]; then
-    cp "$ROOT_DIR/app/src/main/assets/echoime/rime-ice.zip" "$STAGE_DIR/"
-else
-    echo "提示：未找到 app/src/main/assets/echoime/rime-ice.zip，便携包将不包含预置雾凇词库（可先运行 scripts/fetch-rime-ice.sh）。"
-fi
-
-if [ -d "$ROOT_DIR/app/src/main/assets/usr/share/opencc" ]; then
-    mkdir -p "$STAGE_DIR/rime-data/opencc"
-    cp -r "$ROOT_DIR/app/src/main/assets/usr/share/opencc/." "$STAGE_DIR/rime-data/opencc/"
-fi
 
 cat > "$STAGE_DIR/register-ime.bat" << 'EOF'
 @echo off

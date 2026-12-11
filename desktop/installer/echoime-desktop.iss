@@ -3,7 +3,7 @@
 
 #define MyAppName "EchoIME 输入法"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.7"
+  #define MyAppVersion "0.4.8"
 #endif
 #ifndef TsfSrcSha
   #define TsfSrcSha ""
@@ -40,14 +40,12 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Name: "sendto"; Description: "添加到资源管理器右键「发送到」菜单"; GroupDescription: "附加任务:"
 
 [Dirs]
-Name: "{app}\rime-data"
+Name: "{app}\wowtype-data"
 
 [Files]
 Source: "..\dist\EchoIME-Windows-x64\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\EchoIME-Windows-x64\rime.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\EchoIME-Windows-x64\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\EchoIME-Windows-x64\rime-ice.zip"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\dist\EchoIME-Windows-x64\rime-data\opencc\*"; DestDir: "{app}\rime-data\opencc"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "..\dist\EchoIME-Windows-x64\wowtype-data\*"; DestDir: "{app}\wowtype-data"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\dist\EchoIME-Windows-x64\echoime-tsf-x64.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: NeedCopyTsf64
 Source: "..\dist\EchoIME-Windows-x64\echoime-tsf-x86.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: NeedCopyTsf86
 Source: "..\dist\EchoIME-Windows-x64\tsf.sha256"; DestDir: "{app}"; Flags: ignoreversion; Check: NeedWriteTsfSha

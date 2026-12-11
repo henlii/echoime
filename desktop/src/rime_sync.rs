@@ -88,6 +88,12 @@ pub fn is_syncable_other_device_dir(entry: &WebDavEntry, self_id: &str) -> bool 
 }
 
 fn contains_rime_user_data(dir: &Path) -> bool {
+    if let Some(parent) = dir.parent() {
+        let wt = parent.join("wowtype");
+        if wt.join("user.tsv").is_file() || wt.join("history.tsv").is_file() {
+            return true;
+        }
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
@@ -198,6 +204,30 @@ pub(crate) fn compute_local_rime_fingerprint(rime_user_dir: &Path) -> Option<Str
                 format!("{}|{}", size, file_mtime_ms(&meta))
             };
             records.push(format!("cfg:{lower_name}|{size}|{token}"));
+        }
+    }
+    // 同时纳入内置 WowType 引擎的 user.tsv / history.tsv 指纹，确保新增用户词能触发增量同步
+    let mut wt_dirs = vec![rime_user_dir.join("wowtype")];
+    if let Some(parent) = rime_user_dir.parent() {
+        wt_dirs.push(parent.join("wowtype"));
+    }
+    for wt_dir in wt_dirs {
+        for fname in ["user.tsv", "history.tsv"] {
+            let p = wt_dir.join(fname);
+            if !p.is_file() {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&p) else {
+                continue;
+            };
+            let size = meta.len();
+            let token = if size <= MAX_WAL_HASH_BYTES {
+                sha256_hex_upper_file(&p)
+                    .unwrap_or_else(|_| format!("{}|{}", size, file_mtime_ms(&meta)))
+            } else {
+                format!("{}|{}", size, file_mtime_ms(&meta))
+            };
+            records.push(format!("wt:{fname}|{size}|{token}"));
         }
     }
     if records.is_empty() {

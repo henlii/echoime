@@ -1,0 +1,771 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
+ */
+#include "wowtype.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_set>
+
+#include <fcitx-utils/log.h>
+#include <fcitx-utils/utf8.h>
+#include <fcitx/candidatelist.h>
+#include <fcitx/inputcontext.h>
+#include <fcitx/inputpanel.h>
+#include <fcitx/instance.h>
+#include <fcitx/statusarea.h>
+#include <fcitx/userinterfacemanager.h>
+
+namespace stdfs = std::filesystem;
+
+namespace fcitx {
+
+namespace {
+
+uint64_t monotonicMs() {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(
+            duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+uint32_t mapFcitxStates(KeyStates states) {
+    uint32_t m = 0;
+    if (states.test(KeyState::Shift)) m |= (1u << 0);
+    if (states.test(KeyState::CapsLock)) m |= (1u << 1);
+    if (states.test(KeyState::Ctrl)) m |= (1u << 2);
+    if (states.test(KeyState::Alt)) m |= (1u << 3);
+    if (states.test(KeyState::NumLock)) m |= (1u << 4);
+    if (states.test(KeyState::Super)) m |= (1u << 6);
+    return m;
+}
+
+std::string trim(const std::string &s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) b++;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) e--;
+    return s.substr(b, e - b);
+}
+
+std::string readDeviceIdFromInstallationYaml(const std::string &rimeDir) {
+    std::ifstream in(rimeDir + "/installation.yaml");
+    if (!in) return "echoime-android";
+    std::string line;
+    while (std::getline(in, line)) {
+        auto pos = line.find("installation_id");
+        if (pos == std::string::npos) continue;
+        auto colon = line.find(':', pos);
+        if (colon == std::string::npos) continue;
+        std::string val = trim(line.substr(colon + 1));
+        if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
+                                (val.front() == '\'' && val.back() == '\''))) {
+            val = val.substr(1, val.size() - 2);
+        }
+        val = trim(val);
+        if (!val.empty() && val.find('/') == std::string::npos && val.find("..") == std::string::npos) {
+            return val;
+        }
+    }
+    return "echoime-android";
+}
+
+size_t importRimeUserdbFile(WowtypeEngineHandle *eng, const stdfs::path &path) {
+    std::ifstream in(path);
+    if (!in) return 0;
+    size_t added = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::string t = trim(line);
+        if (t.empty() || t[0] == '#') continue;
+        auto p1 = t.find('\t');
+        if (p1 == std::string::npos) continue;
+        auto p2 = t.find('\t', p1 + 1);
+        if (p2 == std::string::npos) continue;
+        std::string py = trim(t.substr(0, p1));
+        std::string word = trim(t.substr(p1 + 1, p2 - p1 - 1));
+        std::string meta = t.substr(p2 + 1);
+        if (py.empty() || word.empty()) continue;
+        long commitCount = 0;
+        std::istringstream iss(meta);
+        std::string tok;
+        while (iss >> tok) {
+            if (tok.rfind("c=", 0) == 0) {
+                commitCount = std::strtol(tok.c_str() + 2, nullptr, 10);
+            }
+        }
+        if (commitCount <= 0) continue;
+        if (wowtype_engine_add_user_word(eng, py.c_str(), word.c_str()) == 0) {
+            added++;
+        }
+    }
+    return added;
+}
+
+class WowTypeCandidateWord final : public CandidateWord {
+public:
+    WowTypeCandidateWord(WowTypeEngine *engine, size_t globalIdx,
+                         const std::string &text, const std::string &comment)
+            : CandidateWord(Text(text)), engine_(engine), globalIdx_(globalIdx) {
+        if (!comment.empty()) {
+            setComment(Text(comment));
+        }
+    }
+
+    void select(InputContext *inputContext) const override {
+        engine_->chooseCandidate(inputContext, globalIdx_);
+    }
+
+    size_t globalIndex() const { return globalIdx_; }
+
+private:
+    WowTypeEngine *engine_;
+    size_t globalIdx_;
+};
+
+class WowTypeCandidateList final : public CandidateList,
+                                   public BulkCandidateList,
+                                   public PageableCandidateList,
+                                   public ActionableCandidateList {
+public:
+    WowTypeCandidateList(WowTypeEngine *engine, InputContext *ic, WowtypeSession *session,
+                         const WowtypeFrame *frame)
+            : engine_(engine),
+              ic_(ic),
+              session_(session),
+              total_(static_cast<int>(wowtype_session_candidate_total(session))),
+              pageStart_(frame ? frame->cand_start : 0),
+              pageCount_(frame ? frame->cand_count : 0),
+              cursor_(frame ? frame->cand_cursor : -1),
+              hasPrev_(frame && frame->has_prev != 0),
+              hasNext_(frame && frame->has_next != 0) {
+        setBulk(this);
+        setPageable(this);
+        setActionable(this);
+
+        for (size_t i = 0; i < pageCount_; ++i) {
+            size_t gidx = pageStart_ + i;
+            labels_.emplace_back(std::to_string((i + 1) % 10) + " ");
+            WowtypeCandidateInfo info{};
+            info.size = sizeof(WowtypeCandidateInfo);
+            std::string txt;
+            std::string cmt;
+            if (wowtype_session_candidate_info(session_, gidx, &info) == 0) {
+                if (info.text) txt = info.text;
+                if (info.comment) cmt = info.comment;
+            }
+            pageWords_.push_back(std::make_unique<WowTypeCandidateWord>(engine_, gidx, txt, cmt));
+        }
+    }
+
+    const Text &label(int idx) const override { return labels_.at(static_cast<size_t>(idx)); }
+    const CandidateWord &candidate(int idx) const override {
+        return *pageWords_.at(static_cast<size_t>(idx));
+    }
+    int size() const override { return static_cast<int>(pageWords_.size()); }
+    int cursorIndex() const override { return cursor_; }
+    CandidateLayoutHint layoutHint() const override { return CandidateLayoutHint::Horizontal; }
+
+    int totalSize() const override { return total_; }
+
+    const CandidateWord &candidateFromAll(int idx) const override {
+        if (idx < 0 || idx >= total_) {
+            throw std::invalid_argument("Invalid global candidate index");
+        }
+        auto u = static_cast<size_t>(idx);
+        if (u >= bulkWords_.size()) {
+            bulkWords_.resize(u + 1);
+        }
+        if (!bulkWords_[u]) {
+            WowtypeCandidateInfo info{};
+            info.size = sizeof(WowtypeCandidateInfo);
+            std::string txt;
+            std::string cmt;
+            if (wowtype_session_candidate_info(session_, u, &info) == 0) {
+                if (info.text) txt = info.text;
+                if (info.comment) cmt = info.comment;
+            }
+            bulkWords_[u] = std::make_unique<WowTypeCandidateWord>(engine_, u, txt, cmt);
+        }
+        return *bulkWords_[u];
+    }
+
+    bool hasPrev() const override { return hasPrev_; }
+    bool hasNext() const override { return hasNext_; }
+    void prev() override { engine_->changePage(ic_, true); }
+    void next() override { engine_->changePage(ic_, false); }
+    bool usedNextBefore() const override { return false; }
+
+    bool hasAction(const CandidateWord &candidate) const override {
+        const auto *w = dynamic_cast<const WowTypeCandidateWord *>(&candidate);
+        if (!w || !session_) return false;
+        return wowtype_session_can_forget(session_, w->globalIndex()) != 0;
+    }
+
+    std::vector<CandidateAction> candidateActions(const CandidateWord &candidate) const override {
+        std::vector<CandidateAction> actions;
+        if (hasAction(candidate)) {
+            CandidateAction act;
+            act.setId(0);
+            act.setText("忘记该词");
+            actions.push_back(std::move(act));
+        }
+        return actions;
+    }
+
+    void triggerAction(const CandidateWord &candidate, int id) override {
+        if (id != 0) return;
+        const auto *w = dynamic_cast<const WowTypeCandidateWord *>(&candidate);
+        if (!w) return;
+        engine_->forgetCandidate(ic_, w->globalIndex());
+    }
+
+private:
+    WowTypeEngine *engine_;
+    InputContext *ic_;
+    WowtypeSession *session_;
+    int total_;
+    size_t pageStart_;
+    size_t pageCount_;
+    int cursor_;
+    bool hasPrev_;
+    bool hasNext_;
+    std::vector<Text> labels_;
+    std::vector<std::unique_ptr<WowTypeCandidateWord>> pageWords_;
+    mutable std::vector<std::unique_ptr<WowTypeCandidateWord>> bulkWords_;
+};
+
+} // namespace
+
+WowTypeState::WowTypeState(WowTypeEngine *engine) {
+    WowtypeSessionConfig cfg = engine->sessionConfig();
+    session_ = wowtype_session_new(nullptr, &cfg);
+}
+
+WowTypeState::~WowTypeState() {
+    if (session_) {
+        wowtype_session_free(session_);
+        session_ = nullptr;
+    }
+}
+
+WowTypeEngine::WowTypeEngine(Instance *instance)
+        : instance_(instance),
+          factory_([this](InputContext &) { return new WowTypeState(this); }) {
+    const char *xdgData = std::getenv("XDG_DATA_HOME");
+    std::string base = (xdgData && xdgData[0]) ? std::string(xdgData) : ".";
+    dataDir_ = base + "/wowtype-data";
+    userDir_ = base + "/wowtype";
+    rimeDir_ = base + "/rime";
+
+    instance_->inputContextManager().registerProperty("wowtypeState", &factory_);
+
+    tradAction_.setShortText("简");
+    tradAction_.setLongText("简/繁切换");
+    tradAction_.setIcon("fcitx-chttrans-inactive");
+    tradAction_.setChecked(false);
+    tradAction_.connect<SimpleAction::Activated>([this](InputContext *ic) {
+        bool nextTrad = !traditional_.load(std::memory_order_acquire);
+        traditional_.store(nextTrad, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(engineMu_);
+        if (engine_) {
+            wowtype_engine_set_traditional(engine_, nextTrad ? 1 : 0);
+        }
+        updateTradAction(ic);
+    });
+    instance_->userInterfaceManager().registerAction("wowtype-trad", &tradAction_);
+
+    loaderThread_ = std::thread([this]() { loadEngineBackground(); });
+}
+
+WowTypeEngine::~WowTypeEngine() {
+    if (loaderThread_.joinable()) {
+        loaderThread_.join();
+    }
+    // 先将所有活跃 InputContext 的会话解绑，确保 WowtypeEngineHandle 释放后无会话持有悬垂指针
+    instance_->inputContextManager().foreach([this](InputContext *ic) {
+        if (auto *state = ic->propertyFor(&factory_)) {
+            if (state->session_) {
+                wowtype_session_set_engine(state->session_, nullptr);
+                state->engineAttached_ = false;
+            }
+        }
+        return true;
+    });
+
+    std::lock_guard<std::mutex> lk(engineMu_);
+    if (engine_) {
+        wowtype_engine_save_user_dict(engine_, (userDir_ + "/user.tsv").c_str());
+        wowtype_engine_save_history(engine_, (userDir_ + "/history.tsv").c_str());
+        wowtype_engine_save_wait(engine_, 2000);
+        wowtype_engine_free(engine_);
+        engine_ = nullptr;
+    }
+}
+
+WowtypeSessionConfig WowTypeEngine::sessionConfig() const {
+    WowtypeSessionConfig cfg{};
+    cfg.size = sizeof(WowtypeSessionConfig);
+    cfg.page_size = 9;
+    cfg.calculator = 1;
+    cfg.date_time = 1;
+    cfg.emoji_suggest = 1;
+    cfg.horizontal = 1;
+    cfg.page_keys = WOWTYPE_PAGE_KEYS_MINUS;
+    cfg.select_keys = WOWTYPE_SELECT_KEYS_OFF;
+    cfg.pick_char = 1;
+    cfg.punct_style = 0; // 全角中文标点
+    cfg.auto_space = 0;
+    cfg.shift_toggle = WOWTYPE_SHIFT_TOGGLE_OFF;
+    cfg.shift_tap_ms = 500;
+    cfg.translate_mode = 0;
+    cfg.toolbar = 0;
+    cfg.clipboard_history = 0;
+    cfg.shuangpin_keys = 0;
+    cfg.arrow_keys = WOWTYPE_ARROW_KEYS_CANDIDATES;
+    cfg.wubi = 0;
+    cfg.wubi_auto_commit = 1;
+    cfg.wubi_hint = 1;
+    cfg.translate_key = 0;
+    cfg.association = 0;
+    cfg.auto_pair_punct = 0;
+    cfg.shift_double_tap = 0;
+    cfg.translate_one_shot = 0;
+    return cfg;
+}
+
+void WowTypeEngine::loadEngineBackground() {
+    std::string lexPath = dataDir_ + "/lexicon.tsv";
+    std::string lmPath = dataDir_ + "/words.lm";
+    const char *lmArg = stdfs::is_regular_file(lmPath) ? lmPath.c_str() : nullptr;
+
+    FCITX_INFO() << "WowType: loading lexicon from " << lexPath;
+    WowtypeEngineHandle *eng = wowtype_engine_new(lexPath.c_str(), lmArg);
+    if (!eng) {
+        FCITX_ERROR() << "WowType: failed to load engine: " << wowtype_last_error();
+        std::lock_guard<std::mutex> lk(engineMu_);
+        loadFinished_ = true;
+        engineCv_.notify_all();
+        return;
+    }
+
+    wowtype_engine_set_max_candidates(eng, 1000);
+
+    std::string enPath = dataDir_ + "/english.txt";
+    if (stdfs::is_regular_file(enPath)) {
+        wowtype_engine_load_english(eng, enPath.c_str());
+    }
+    std::string s2tPath = dataDir_ + "/s2t.tsv";
+    if (stdfs::is_regular_file(s2tPath)) {
+        wowtype_engine_load_conversion(eng, s2tPath.c_str());
+    }
+    std::string nnlmPath = dataDir_ + "/nnlm.bin";
+    if (stdfs::is_regular_file(nnlmPath)) {
+        wowtype_engine_load_nnlm(eng, nnlmPath.c_str());
+    }
+
+    std::error_code ec;
+    stdfs::create_directories(userDir_, ec);
+    std::string userTsv = userDir_ + "/user.tsv";
+    if (stdfs::is_regular_file(userTsv)) {
+        wowtype_engine_load_user_dict(eng, userTsv.c_str());
+    }
+    std::string histTsv = userDir_ + "/history.tsv";
+    if (stdfs::is_regular_file(histTsv)) {
+        wowtype_engine_load_history(eng, histTsv.c_str());
+    }
+
+    importRimeUserdbOnceLocked(eng);
+    applyIniConfigLocked(eng);
+    loadCustomPhrasesLocked(eng);
+
+    {
+        std::lock_guard<std::mutex> lk(engineMu_);
+        engine_ = eng;
+        loadFinished_ = true;
+        engineCv_.notify_all();
+    }
+    FCITX_INFO() << "WowType: engine ready (v" << wowtype_version() << ")";
+}
+
+WowtypeEngineHandle *WowTypeEngine::waitEngineReady(int timeoutMs) {
+    std::unique_lock<std::mutex> lk(engineMu_);
+    if (!loadFinished_ && timeoutMs > 0) {
+        engineCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs),
+                           [this]() { return loadFinished_; });
+    }
+    return engine_;
+}
+
+void WowTypeEngine::applyIniConfigLocked(WowtypeEngineHandle *eng) {
+    if (!eng) return;
+    std::string schema = "rime_ice";
+    unsigned int fuzzyMask = 0;
+    bool typoCorrection = true;
+    bool trad = traditional_.load(std::memory_order_acquire);
+
+    std::ifstream in(userDir_ + "/config.ini");
+    std::string line;
+    while (std::getline(in, line)) {
+        std::string t = trim(line);
+        if (t.empty() || t[0] == '#') continue;
+        auto eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = trim(t.substr(0, eq));
+        std::string v = trim(t.substr(eq + 1));
+        if (k == "schema") {
+            schema = v;
+        } else if (k == "fuzzy_mask") {
+            fuzzyMask = static_cast<unsigned int>(std::strtoul(v.c_str(), nullptr, 10));
+        } else if (k == "typo_correction") {
+            typoCorrection = (v == "1" || v == "true");
+        } else if (k == "traditional") {
+            trad = (v == "1" || v == "true");
+        }
+    }
+
+    const char *spScheme = nullptr;
+    if (schema == "double_pinyin_flypy") spScheme = "xiaohe";
+    else if (schema == "double_pinyin") spScheme = "ziranma";
+    else if (schema == "double_pinyin_mspy") spScheme = "microsoft";
+    else if (schema == "double_pinyin_sogou") spScheme = "sogou";
+    else if (schema == "double_pinyin_abc") spScheme = "abc";
+    else if (schema == "double_pinyin_jiajia") spScheme = "pinyinjiajia";
+    else if (schema == "double_pinyin_ziguang") spScheme = "ziguang";
+
+    if (spScheme) {
+        wowtype_engine_set_shuangpin(eng, 1);
+        wowtype_engine_set_shuangpin_scheme(eng, spScheme);
+    } else {
+        wowtype_engine_set_shuangpin(eng, 0);
+    }
+
+    if (fuzzyMask != 0) {
+        wowtype_engine_set_fuzzy(eng, 1);
+        wowtype_engine_set_fuzzy_groups(eng, fuzzyMask);
+    } else {
+        wowtype_engine_set_fuzzy(eng, 0);
+    }
+
+    wowtype_engine_set_typo_correction(eng, typoCorrection ? 1 : 0);
+    traditional_.store(trad, std::memory_order_release);
+    wowtype_engine_set_traditional(eng, trad ? 1 : 0);
+}
+
+void WowTypeEngine::loadCustomPhrasesLocked(WowtypeEngineHandle *eng) {
+    if (!eng) return;
+    std::string rimePhrase = rimeDir_ + "/custom_phrase.txt";
+    std::string customTsv = userDir_ + "/custom.tsv";
+    if (stdfs::is_regular_file(rimePhrase)) {
+        std::ifstream in(rimePhrase);
+        std::ostringstream out;
+        out << "# Generated from custom_phrase.txt\n";
+        std::string line;
+        while (std::getline(in, line)) {
+            std::string t = trim(line);
+            if (t.empty() || t[0] == '#') continue;
+            auto p1 = t.find('\t');
+            if (p1 == std::string::npos) continue;
+            auto p2 = t.find('\t', p1 + 1);
+            std::string text = trim(t.substr(0, p1));
+            std::string code = trim(p2 == std::string::npos ? t.substr(p1 + 1)
+                                                            : t.substr(p1 + 1, p2 - p1 - 1));
+            long weight = 100;
+            if (p2 != std::string::npos) {
+                weight = std::strtol(trim(t.substr(p2 + 1)).c_str(), nullptr, 10);
+                if (weight <= 0) weight = 100;
+            }
+            if (!text.empty() && !code.empty()) {
+                double freq = 1000000.0 + static_cast<double>(std::min(weight, 99999L)) * 100.0;
+                out << code << '\t' << text << '\t' << static_cast<long long>(freq) << '\n';
+            }
+        }
+        std::ofstream f(customTsv);
+        f << out.str();
+    }
+    if (stdfs::is_regular_file(customTsv)) {
+        wowtype_engine_load_custom_words(eng, customTsv.c_str());
+    }
+}
+
+void WowTypeEngine::importRimeUserdbOnceLocked(WowtypeEngineHandle *eng) {
+    if (!eng) return;
+    stdfs::path marker = stdfs::path(userDir_) / ".rime_userdb_imported";
+    if (stdfs::is_regular_file(marker)) return;
+
+    size_t imported = 0;
+    std::error_code ec;
+    stdfs::path syncDir = stdfs::path(rimeDir_) / "sync";
+    if (stdfs::is_directory(syncDir, ec)) {
+        for (const auto &entry : stdfs::recursive_directory_iterator(syncDir, ec)) {
+            if (!entry.is_regular_file()) continue;
+            auto name = entry.path().filename().string();
+            if (name.size() > 11 && name.compare(name.size() - 11, 11, ".userdb.txt") == 0) {
+                imported += importRimeUserdbFile(eng, entry.path());
+            }
+        }
+    }
+    if (imported > 0) {
+        wowtype_engine_save_user_dict(eng, (userDir_ + "/user.tsv").c_str());
+    }
+    std::ofstream out(marker);
+    out << "imported=" << imported << "\n";
+}
+
+void WowTypeEngine::syncUserDataLocked(WowtypeEngineHandle *eng) {
+    if (!eng) return;
+    wowtype_engine_save_wait(eng, -1);
+    std::string userTsv = userDir_ + "/user.tsv";
+    std::string histTsv = userDir_ + "/history.tsv";
+    wowtype_engine_save_user_dict(eng, userTsv.c_str());
+    wowtype_engine_save_history(eng, histTsv.c_str());
+    learnedSinceSave_ = 0;
+
+    std::string deviceId = readDeviceIdFromInstallationYaml(rimeDir_);
+    stdfs::path syncRoot = stdfs::path(rimeDir_) / "sync";
+    stdfs::path selfDir = syncRoot / deviceId;
+    std::error_code ec;
+    stdfs::create_directories(selfDir, ec);
+
+    if (stdfs::is_regular_file(userTsv) && stdfs::file_size(userTsv, ec) > 0) {
+        stdfs::copy_file(userTsv, selfDir / "echoime_wowtype.user.tsv",
+                      stdfs::copy_options::overwrite_existing, ec);
+    }
+    if (stdfs::is_regular_file(histTsv) && stdfs::file_size(histTsv, ec) > 0) {
+        stdfs::copy_file(histTsv, selfDir / "echoime_wowtype.history.tsv",
+                      stdfs::copy_options::overwrite_existing, ec);
+    }
+
+    bool merged = false;
+    if (stdfs::is_directory(syncRoot, ec)) {
+        for (const auto &dir : stdfs::directory_iterator(syncRoot, ec)) {
+            if (!dir.is_directory()) continue;
+            std::string peer = dir.path().filename().string();
+            if (peer == deviceId || peer.empty() || peer[0] == '.') continue;
+            stdfs::path peerTsv = dir.path() / "echoime_wowtype.user.tsv";
+            if (stdfs::is_regular_file(peerTsv)) {
+                if (wowtype_engine_load_user_dict(eng, peerTsv.c_str()) > 0) {
+                    merged = true;
+                }
+            }
+            for (const auto &f : stdfs::directory_iterator(dir.path(), ec)) {
+                if (!f.is_regular_file()) continue;
+                auto fname = f.path().filename().string();
+                if (fname.size() > 11 && fname.compare(fname.size() - 11, 11, ".userdb.txt") == 0) {
+                    if (importRimeUserdbFile(eng, f.path()) > 0) {
+                        merged = true;
+                    }
+                }
+            }
+        }
+    }
+    if (merged) {
+        wowtype_engine_save_user_dict(eng, userTsv.c_str());
+    }
+    loadCustomPhrasesLocked(eng);
+}
+
+void WowTypeEngine::updateTradAction(InputContext *ic) {
+    bool trad = traditional_.load(std::memory_order_acquire);
+    tradAction_.setShortText(trad ? "繁" : "简");
+    tradAction_.setIcon(trad ? "fcitx-chttrans-active" : "fcitx-chttrans-inactive");
+    tradAction_.setChecked(trad);
+    if (ic) {
+        tradAction_.update(ic);
+        ic->updateUserInterface(UserInterfaceComponent::StatusArea);
+    }
+}
+
+void WowTypeEngine::maybePersistLearning(bool forgot, bool learned) {
+    std::lock_guard<std::mutex> lk(engineMu_);
+    if (!engine_) return;
+    if (forgot) {
+        wowtype_engine_save_user_dict_async(engine_, (userDir_ + "/user.tsv").c_str());
+        wowtype_engine_save_history_async(engine_, (userDir_ + "/history.tsv").c_str());
+        learnedSinceSave_ = 0;
+        return;
+    }
+    if (learned) {
+        learnedSinceSave_++;
+        if (learnedSinceSave_ >= 5) {
+            wowtype_engine_save_user_dict_async(engine_, (userDir_ + "/user.tsv").c_str());
+            wowtype_engine_save_history_async(engine_, (userDir_ + "/history.tsv").c_str());
+            learnedSinceSave_ = 0;
+        }
+    }
+}
+
+void WowTypeEngine::applyFrame(InputContext *ic, WowTypeState *state, const WowtypeFrame *frame) {
+    if (!ic || !state || !frame) return;
+    if (frame->commit && frame->commit[0]) {
+        ic->commitString(frame->commit);
+    }
+    auto &panel = ic->inputPanel();
+    panel.reset();
+
+    std::string preeditStr = frame->preedit ? frame->preedit : "";
+    if (!preeditStr.empty()) {
+        Text preedit;
+        preedit.append(preeditStr, TextFormatFlag::Underline);
+        preedit.setCursor(frame->preedit_cursor);
+        if (ic->capabilityFlags().test(CapabilityFlag::Preedit)) {
+            panel.setClientPreedit(preedit);
+        } else {
+            panel.setPreedit(preedit);
+        }
+    }
+
+    size_t total = wowtype_session_candidate_total(state->session_);
+    if (total > 0) {
+        panel.setCandidateList(
+                std::make_unique<WowTypeCandidateList>(this, ic, state->session_, frame));
+    }
+
+    ic->updatePreedit();
+    ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+    maybePersistLearning(frame->forgot != 0, frame->learned != 0);
+}
+
+void WowTypeEngine::activate(const InputMethodEntry &entry, InputContextEvent &event) {
+    FCITX_UNUSED(entry);
+    auto *ic = event.inputContext();
+    ic->statusArea().addAction(StatusGroup::InputMethod, &tradAction_);
+    updateTradAction(ic);
+}
+
+void WowTypeEngine::deactivate(const InputMethodEntry &entry, InputContextEvent &event) {
+    FCITX_UNUSED(entry);
+    auto *ic = event.inputContext();
+    auto *state = ic->propertyFor(&factory_);
+    if (state && state->session_) {
+        const WowtypeFrame *frame = wowtype_session_reset(state->session_, 1);
+        applyFrame(ic, state, frame);
+    }
+    ic->statusArea().clearGroup(StatusGroup::InputMethod);
+}
+
+void WowTypeEngine::reset(const InputMethodEntry &entry, InputContextEvent &event) {
+    FCITX_UNUSED(entry);
+    auto *ic = event.inputContext();
+    auto *state = ic->propertyFor(&factory_);
+    if (state && state->session_) {
+        const WowtypeFrame *frame = wowtype_session_reset(state->session_, 0);
+        applyFrame(ic, state, frame);
+    }
+}
+
+void WowTypeEngine::save() {
+    std::lock_guard<std::mutex> lk(engineMu_);
+    if (!engine_) return;
+    wowtype_engine_save_user_dict(engine_, (userDir_ + "/user.tsv").c_str());
+    wowtype_engine_save_history(engine_, (userDir_ + "/history.tsv").c_str());
+    learnedSinceSave_ = 0;
+}
+
+void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &config) {
+    FCITX_UNUSED(config);
+    WowtypeEngineHandle *eng = waitEngineReady(5000);
+    if (!eng) return;
+    std::lock_guard<std::mutex> lk(engineMu_);
+    if (path == "sync") {
+        syncUserDataLocked(eng);
+    } else if (path == "reload" || path == "deploy") {
+        applyIniConfigLocked(eng);
+        loadCustomPhrasesLocked(eng);
+    }
+}
+
+void WowTypeEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
+    FCITX_UNUSED(entry);
+    auto *ic = event.inputContext();
+    auto *state = ic->propertyFor(&factory_);
+    if (!state || !state->session_) return;
+
+    if (!state->engineAttached_) {
+        WowtypeEngineHandle *eng = waitEngineReady(3000);
+        if (eng) {
+            wowtype_session_set_engine(state->session_, eng);
+            state->engineAttached_ = true;
+        }
+    }
+
+    WowtypeKey k{};
+    k.size = sizeof(WowtypeKey);
+    k.keysym = static_cast<uint32_t>(event.key().sym());
+    k.modifiers = mapFcitxStates(event.key().states());
+    k.release = event.isRelease() ? 1u : 0u;
+    k.time_ms = monotonicMs();
+    if (ic->capabilityFlags().test(CapabilityFlag::Password) ||
+        ic->capabilityFlags().test(CapabilityFlag::Sensitive)) {
+        k.hints |= WOWTYPE_KEY_HINT_NO_LEARN;
+    }
+    if (ic->capabilityFlags().test(CapabilityFlag::SurroundingText) &&
+        ic->surroundingText().isValid()) {
+        const auto &text = ic->surroundingText().text();
+        unsigned int cursor = ic->surroundingText().cursor();
+        if (cursor > 0 && !text.empty() && utf8::validate(text)) {
+            size_t totalChars = utf8::length(text);
+            if (cursor <= totalChars) {
+                auto bytePos = utf8::ncharByteLength(text.begin(), cursor);
+                if (bytePos > 0 && static_cast<size_t>(bytePos) <= text.size()) {
+                    uint32_t cp = 0;
+                    auto it = text.begin() + static_cast<ptrdiff_t>(bytePos);
+                    while (it != text.begin()) {
+                        --it;
+                        if ((static_cast<unsigned char>(*it) & 0xC0) != 0x80) break;
+                    }
+                    utf8::getNextChar(it, text.end(), &cp);
+                    if (utf8::isValidChar(cp)) {
+                        k.prev_char = cp;
+                        k.hints |= WOWTYPE_KEY_HINT_SURROUNDING;
+                    }
+                }
+            }
+        }
+    }
+
+    const WowtypeFrame *frame = wowtype_session_key(state->session_, &k);
+    if (frame) {
+        applyFrame(ic, state, frame);
+        if (frame->handled) {
+            event.filterAndAccept();
+        }
+    }
+}
+
+void WowTypeEngine::chooseCandidate(InputContext *ic, size_t globalIndex) {
+    if (!ic) return;
+    auto *state = ic->propertyFor(&factory_);
+    if (!state || !state->session_) return;
+    const WowtypeFrame *frame = wowtype_session_choose(state->session_, globalIndex);
+    applyFrame(ic, state, frame);
+}
+
+void WowTypeEngine::forgetCandidate(InputContext *ic, size_t globalIndex) {
+    if (!ic) return;
+    auto *state = ic->propertyFor(&factory_);
+    if (!state || !state->session_) return;
+    const WowtypeFrame *frame = wowtype_session_forget(state->session_, globalIndex);
+    applyFrame(ic, state, frame);
+}
+
+void WowTypeEngine::changePage(InputContext *ic, bool backward) {
+    if (!ic) return;
+    auto *state = ic->propertyFor(&factory_);
+    if (!state || !state->session_) return;
+    WowtypeKey k{};
+    k.size = sizeof(WowtypeKey);
+    k.action = backward ? WOWTYPE_KEY_ACTION_PREV_PAGE : WOWTYPE_KEY_ACTION_NEXT_PAGE;
+    const WowtypeFrame *frame = wowtype_session_key(state->session_, &k);
+    applyFrame(ic, state, frame);
+}
+
+} // namespace fcitx
+
+FCITX_ADDON_FACTORY(fcitx::WowTypeEngineFactory);

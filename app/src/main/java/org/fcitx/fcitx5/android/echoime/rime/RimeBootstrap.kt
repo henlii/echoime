@@ -24,6 +24,9 @@ import java.util.zip.ZipInputStream
 object RimeBootstrap {
 
     private const val ASSET_RIME_ICE_ZIP = "echoime/rime-ice.zip"
+    private const val ASSET_WOWTYPE_DATA_ZIP = "echoime/wowtype-data.zip"
+    private const val FILE_WOWTYPE_READY = ".wowtype_data_ready"
+    private const val WOWTYPE_DATA_MARKER = "v0.7.18-rime-ice-2026.12.04.8"
     private const val FILE_RIME_ICE_SCHEMA = "rime_ice.schema.yaml"
     private const val FILE_RIME_ICE_READY = ".rime_ice_ready"
     private const val FILE_DEFAULT_CUSTOM = "default.custom.yaml"
@@ -50,8 +53,16 @@ object RimeBootstrap {
         return File(rimeUserDir(extDataDir), "sync")
     }
 
+    fun wowtypeDataDir(extDataDir: File = resolveExtDataDir()): File {
+        return File(extDataDir, "data/wowtype-data")
+    }
+
+    fun wowtypeUserDir(extDataDir: File = resolveExtDataDir()): File {
+        return File(extDataDir, "data/wowtype")
+    }
+
     /**
-     * 在 Fcitx5 内核启动前执行，确保雾凇拼音资源与基础配置已经就绪。
+     * 在 Fcitx5 内核启动前执行，确保内置 WowType 词库与语言模型、用户配置及同步设备 ID 已就绪。
      */
     fun ensureInitialized(
         extDataDir: File,
@@ -61,41 +72,42 @@ object RimeBootstrap {
         synchronized(lock) {
             val rimeDir = rimeUserDir(extDataDir)
             if (!rimeDir.exists() && !rimeDir.mkdirs()) {
-                Timber.w("Failed to create Rime user directory: ${rimeDir.absolutePath}")
-                return
+                Timber.w("Failed to create Rime dir: ${rimeDir.absolutePath}")
             }
 
-            val readyMarker = File(rimeDir, FILE_RIME_ICE_READY)
-            val schemaFile = File(rimeDir, FILE_RIME_ICE_SCHEMA)
-            if (!readyMarker.exists() || !schemaFile.exists()) {
-                extractBundledRimeIce(assets, rimeDir, readyMarker)
+            // 1. 解压内置 WowType 数据包（lexicon.tsv / words.lm / nnlm.bin / english.txt / s2t.tsv）
+            val wtDataDir = wowtypeDataDir(extDataDir)
+            if (!wtDataDir.exists()) wtDataDir.mkdirs()
+            val wtReady = File(wtDataDir, FILE_WOWTYPE_READY)
+            val wtLex = File(wtDataDir, "lexicon.tsv")
+            val readyContent = if (wtReady.isFile) runCatching { wtReady.readText(Charsets.UTF_8).trim() }.getOrDefault("") else ""
+            if (readyContent != WOWTYPE_DATA_MARKER || !wtLex.isFile) {
+                extractBundledArchive(assets, ASSET_WOWTYPE_DATA_ZIP, wtDataDir, wtReady, WOWTYPE_DATA_MARKER, overwrite = true)
             }
 
-            val defaultCustomFile = File(rimeDir, FILE_DEFAULT_CUSTOM)
-            if (!defaultCustomFile.exists() && schemaFile.exists()) {
-                writeDefaultCustomYaml(defaultCustomFile)
-            }
-
-            val iceCustomFile = RimeGrammarManager.customYamlFile(extDataDir)
-            if (schemaFile.exists()) {
-                val migrated = runCatching {
-                    org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance()
-                        .echoVoice.spellingCorrectionMigratedV2.getValue()
-                }.getOrDefault(true)
-                if (!migrated) {
-                    val hasLegacyTrue = iceCustomFile.isFile && runCatching {
-                        val txt = iceCustomFile.readText(Charsets.UTF_8)
-                        Regex("""["']?translator/enable_correction["']?\s*:\s*true\b""").containsMatchIn(txt)
-                    }.getOrDefault(false)
-                    if (hasLegacyTrue) {
-                        RimeGrammarManager.setSpellingCorrection(false, extDataDir)
-                    }
-                    runCatching {
-                        val prefs = org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance().echoVoice
-                        prefs.spellingCorrectionEnabled.setValue(false)
-                        prefs.spellingCorrectionMigratedV2.setValue(true)
-                    }
+            // 2. 初始化 WowType 用户目录与 config.ini（一次性迁移旧版 Rime 方案/模糊音，并恢复默认开启原生纠错）
+            val wtUserDir = wowtypeUserDir(extDataDir)
+            if (!wtUserDir.exists()) wtUserDir.mkdirs()
+            val migrated = runCatching {
+                org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance()
+                    .echoVoice.wowtypeCorrectionMigratedV1.getValue()
+            }.getOrDefault(true)
+            if (!migrated) {
+                runCatching {
+                    val prefs = org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance().echoVoice
+                    prefs.spellingCorrectionEnabled.setValue(true)
+                    prefs.wowtypeCorrectionMigratedV1.setValue(true)
                 }
+            }
+            val cfgFile = File(wtUserDir, "config.ini")
+            if (!cfgFile.isFile || !migrated) {
+                val schema = RimeGrammarManager.readActiveSchema(extDataDir)
+                val fuzzy = RimeGrammarManager.readFuzzyFlags(extDataDir)
+                val typoOn = runCatching {
+                    org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance()
+                        .echoVoice.spellingCorrectionEnabled.getValue()
+                }.getOrDefault(true)
+                RimeGrammarManager.writeWowTypeConfigIni(extDataDir, schema, fuzzy, typoOn)
             }
 
             ensureInstallationYaml(extDataDir, preferredInstallationId)
@@ -178,19 +190,26 @@ object RimeBootstrap {
         return "echoime-android-$suffix"
     }
 
-    private fun extractBundledRimeIce(assets: AssetManager, rimeDir: File, readyMarker: File) {
+    private fun extractBundledArchive(
+        assets: AssetManager,
+        assetName: String,
+        targetDir: File,
+        readyMarker: File,
+        markerText: String,
+        overwrite: Boolean
+    ) {
         val inputStream = try {
-            assets.open(ASSET_RIME_ICE_ZIP)
+            assets.open(assetName)
         } catch (_: FileNotFoundException) {
-            Timber.w("Bundled rime-ice asset not found: $ASSET_RIME_ICE_ZIP")
+            Timber.w("Bundled asset not found: $assetName")
             return
         } catch (e: Exception) {
-            Timber.w(e, "Failed to open $ASSET_RIME_ICE_ZIP")
+            Timber.w(e, "Failed to open $assetName")
             return
         }
 
-        Timber.i("Extracting bundled rime-ice archive to ${rimeDir.absolutePath}")
-        val canonicalRoot = rimeDir.canonicalFile
+        Timber.i("Extracting $assetName to ${targetDir.absolutePath}")
+        val canonicalRoot = targetDir.canonicalFile
         val rootPrefix = canonicalRoot.path + File.separator
         var extractedFiles = 0
 
@@ -211,7 +230,7 @@ object RimeBootstrap {
                         target.parentFile?.let { parent ->
                             if (!parent.exists()) parent.mkdirs()
                         }
-                        if (!target.exists()) {
+                        if (overwrite || !target.exists()) {
                             val tmpFile = File(target.parentFile, "${target.name}.tmp")
                             try {
                                 tmpFile.outputStream().buffered().use { out ->
@@ -236,10 +255,10 @@ object RimeBootstrap {
                     entry = zis.nextEntry
                 }
             }
-            atomicWriteText(readyMarker, "ok\n")
-            Timber.i("Extracted $extractedFiles rime-ice files to ${rimeDir.absolutePath}")
+            atomicWriteText(readyMarker, "$markerText\n")
+            Timber.i("Extracted $extractedFiles files from $assetName to ${targetDir.absolutePath}")
         } catch (e: Exception) {
-            Timber.e(e, "Failed to extract bundled rime-ice archive")
+            Timber.e(e, "Failed to extract $assetName")
         }
     }
 

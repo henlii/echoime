@@ -129,7 +129,10 @@ object RimeGrammarManager {
                 tmp.delete()
                 throw e
             }
-            Timber.i("Updated Rime spelling correction: enabled=%s", enabled)
+            Timber.i("Updated spelling correction: enabled=%s", enabled)
+            val schema = readActiveSchema(extDataDir)
+            val fuzzy = readFuzzyFlags(extDataDir)
+            writeWowTypeConfigIni(extDataDir, schema, fuzzy, enabled)
         }
     }
 
@@ -244,7 +247,61 @@ object RimeGrammarManager {
     private const val FUZZY_BEGIN = "# echoime-fuzzy:begin"
     private const val FUZZY_END = "# echoime-fuzzy:end"
 
+    fun fuzzyMaskForKeys(enabledKeys: Set<String>): Int {
+        var mask = 0
+        if ("zh_ch_sh" in enabledKeys) mask = mask or (1 or 2 or 4)
+        if ("l_n" in enabledKeys) mask = mask or 8
+        if ("f_h" in enabledKeys) mask = mask or 16
+        if ("r_l" in enabledKeys) mask = mask or 32
+        if ("an_ang" in enabledKeys) mask = mask or 64
+        if ("en_eng" in enabledKeys) mask = mask or 128
+        if ("in_ing" in enabledKeys) mask = mask or 256
+        if ("ian_iang" in enabledKeys) mask = mask or 512
+        if ("uan_uang" in enabledKeys) mask = mask or 1024
+        return mask
+    }
+
+    fun fuzzyKeysFromMask(mask: Int): Set<String> {
+        val out = mutableSetOf<String>()
+        if ((mask and (1 or 2 or 4)) != 0) out.add("zh_ch_sh")
+        if ((mask and 8) != 0) out.add("l_n")
+        if ((mask and 16) != 0) out.add("f_h")
+        if ((mask and 32) != 0) out.add("r_l")
+        if ((mask and 64) != 0) out.add("an_ang")
+        if ((mask and 128) != 0) out.add("en_eng")
+        if ((mask and 256) != 0) out.add("in_ing")
+        if ((mask and 512) != 0) out.add("ian_iang")
+        if ((mask and 1024) != 0) out.add("uan_uang")
+        return out
+    }
+
+    fun writeWowTypeConfigIni(
+        extDataDir: File,
+        schemaId: String,
+        enabledFuzzyKeys: Set<String>,
+        typoCorrection: Boolean
+    ) {
+        val wtDir = RimeBootstrap.wowtypeUserDir(extDataDir)
+        if (!wtDir.exists()) wtDir.mkdirs()
+        val cfgFile = File(wtDir, "config.ini")
+        val safeSchema = if (SUPPORTED_SCHEMAS.any { it.id == schemaId }) schemaId else "rime_ice"
+        val content = buildString {
+            appendLine("# EchoIME WowType runtime config")
+            appendLine("schema=$safeSchema")
+            appendLine("fuzzy_mask=${fuzzyMaskForKeys(enabledFuzzyKeys)}")
+            appendLine("typo_correction=${if (typoCorrection) 1 else 0}")
+        }
+        writeAtomic(cfgFile, content)
+    }
+
     fun readActiveSchema(extDataDir: File = RimeBootstrap.resolveExtDataDir()): String {
+        val wtCfg = File(RimeBootstrap.wowtypeUserDir(extDataDir), "config.ini")
+        if (wtCfg.isFile) {
+            val text = runCatching { wtCfg.readText(Charsets.UTF_8) }.getOrDefault("")
+            val m = Regex("""(?m)^schema\s*=\s*([A-Za-z0-9_]+)""").find(text)
+            val id = m?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (SUPPORTED_SCHEMAS.any { it.id == id }) return id
+        }
         val file = File(RimeBootstrap.rimeUserDir(extDataDir), "default.custom.yaml")
         if (!file.isFile) return "rime_ice"
         val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
@@ -254,6 +311,13 @@ object RimeGrammarManager {
     }
 
     fun readFuzzyFlags(extDataDir: File = RimeBootstrap.resolveExtDataDir()): Set<String> {
+        val wtCfg = File(RimeBootstrap.wowtypeUserDir(extDataDir), "config.ini")
+        if (wtCfg.isFile) {
+            val text = runCatching { wtCfg.readText(Charsets.UTF_8) }.getOrDefault("")
+            val m = Regex("""(?m)^fuzzy_mask\s*=\s*(\d+)""").find(text)
+            val mask = m?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (mask != null) return fuzzyKeysFromMask(mask)
+        }
         val file = customYamlFile(extDataDir)
         if (!file.isFile) return emptySet()
         val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
@@ -379,6 +443,13 @@ object RimeGrammarManager {
                     dpFile.delete()
                 }
             }
+
+            // 4. 同步写入 WowType config.ini（支持实时热重载）
+            val typoOn = runCatching {
+                org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance()
+                    .echoVoice.spellingCorrectionEnabled.getValue()
+            }.getOrDefault(true)
+            writeWowTypeConfigIni(extDataDir, safeSchema, enabledFuzzyKeys, typoOn)
         }
     }
 

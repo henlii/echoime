@@ -1731,7 +1731,7 @@ export default function App() {
                     onChange={(v) => saveUpdatePrefs({ autoUpdate: v })}
                   />
                 </SettingRow>
-                <SettingRow label="开源许可与引擎" desc="GPL-3.0-or-later · 内置 librime 1.18.0 + 雾凇拼音">
+                <SettingRow label="开源许可与引擎" desc="GPL-3.0-or-later · 内置纯 Rust 拼音引擎（WowType）+ 雾凇词库">
                   <PillButton onClick={() => invoke("open_data_dir")}>
                     <FolderOpen className="w-3.5 h-3.5" /> 打开数据目录
                   </PillButton>

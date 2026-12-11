@@ -92,31 +92,6 @@ object EchoOfflineModelCatalog {
             archiveFormat = EchoArchiveFormat.TAR_BZ2,
             asrArch = EchoAsrModelArch.ONLINE_TRANSDUCER,
             pruneNonInt8 = true
-        ),
-        EchoOfflineModelSpec(
-            id = "rime_wanxiang_lts_zh_hans",
-            category = EchoOfflineModelCategory.RIME_GRAMMAR,
-            displayName = "万象简体拼音语法模型",
-            shortBadge = "雾凇长句增强 · 推荐",
-            description = "为雾凇拼音启用 8 字内 Octagram 语境重排，显著提升长句首选准确度。",
-            downloadUrl = "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram",
-            approxSizeMb = 364,
-            archiveFormat = EchoArchiveFormat.RAW_FILE,
-            grammarFileName = "wanxiang-lts-zh-hans.gram",
-            grammarLanguage = "wanxiang-lts-zh-hans",
-            recommended = true
-        ),
-        EchoOfflineModelSpec(
-            id = "rime_wanxiang_lts_zh_hant",
-            category = EchoOfflineModelCategory.RIME_GRAMMAR,
-            displayName = "万象繁体拼音语法模型",
-            shortBadge = "繁体长句增强",
-            description = "面向繁体中文输入的万象 Octagram 语法模型，安装后自动重新部署 Rime。",
-            downloadUrl = "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hant.gram",
-            approxSizeMb = 366,
-            archiveFormat = EchoArchiveFormat.RAW_FILE,
-            grammarFileName = "wanxiang-lts-zh-hant.gram",
-            grammarLanguage = "wanxiang-lts-zh-hant"
         )
     )
 

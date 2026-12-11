@@ -471,7 +471,7 @@ class Fcitx(private val context: Context) : FcitxAPI, FcitxLifecycleOwner {
             val dataDir = DataManager.dataDir.absolutePath
             val plugins = DataManager.getLoadedPlugins()
             val nativeLibDir = StringBuilder(context.applicationInfo.nativeLibraryDir)
-            val extDomains = arrayListOf("fcitx5-rime")
+            val extDomains = arrayListOf<String>()
             plugins.forEach {
                 if (it.nativeLibraryDir.isNotBlank()) {
                     nativeLibDir.append(':')
@@ -508,13 +508,18 @@ class Fcitx(private val context: Context) : FcitxAPI, FcitxLifecycleOwner {
                     dataDir,
                     nativeLibDir.toString(),
                     extDataDir.absolutePath,
-                    (externalCacheDir ?: cacheDir).absolutePath,
+                    cacheDir.absolutePath,
                     extDomains.toTypedArray()
                 )
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !wasFirstRun) {
                 lifecycle.launchWhenReady {
+                    ensureWowTypeDefaultInputMethod()
                     SubtypeManager.syncWith(enabledIme())
+                }
+            } else if (!wasFirstRun) {
+                lifecycle.launchWhenReady {
+                    ensureWowTypeDefaultInputMethod()
                 }
             }
         }
@@ -562,30 +567,39 @@ class Fcitx(private val context: Context) : FcitxAPI, FcitxLifecycleOwner {
             // block it will also block fcitx
             onFirstRun()
             lifecycle.launchWhenReady {
-                enableDefaultRimeInputMethod()
+                ensureWowTypeDefaultInputMethod(force = true)
             }
             unregisterFcitxEventHandler(::handleFirstRunReadyEvent)
         }
     }
 
-    private suspend fun enableDefaultRimeInputMethod() {
+    private suspend fun ensureWowTypeDefaultInputMethod(force: Boolean = false) {
+        val voicePrefs = AppPrefs.getInstance().echoVoice
+        if (!force && voicePrefs.wowtypeImeMigratedV1.getValue()) {
+            return
+        }
         runCatching {
             val available = availableIme().map { it.uniqueName }.toSet()
-            if ("rime" !in available) {
-                Timber.w("Embedded rime input method is not available on first run")
+            if ("wowtype" !in available) {
+                Timber.w("Embedded wowtype input method is not available")
                 return
             }
             val enabled = enabledIme().map { it.uniqueName }
-            if ("rime" !in enabled) {
-                setEnabledIme(arrayOf("rime", "keyboard-us"))
+            if ("wowtype" !in enabled) {
+                val migrated = enabled
+                    .map { if (it == "rime") "wowtype" else it }
+                    .distinct()
+                    .let { list -> if ("wowtype" in list) list else listOf("wowtype", "keyboard-us") }
+                setEnabledIme(migrated.toTypedArray())
             }
-            activateIme("rime")
+            activateIme("wowtype")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 SubtypeManager.syncWith(enabledIme())
             }
-            Timber.i("Enabled and activated embedded Rime input method on first run")
+            voicePrefs.wowtypeImeMigratedV1.setValue(true)
+            Timber.i("Enabled and activated embedded WowType input method")
         }.onFailure {
-            Timber.w(it, "Failed to enable default Rime input method on first run")
+            Timber.w(it, "Failed to enable default WowType input method")
         }
     }
 

@@ -25,7 +25,7 @@ use crate::updater::{
 };
 use crate::weasel_config::{
     default_rime_user_dir, detect_rime_status, load_weasel_config, save_weasel_config,
-    trigger_weasel_deploy, WeaselAppearanceConfig,
+    trigger_weasel_deploy,
 };
 use crate::webdav::WebDavClient;
 use crate::webview_window::{self, WindowKind};
@@ -94,11 +94,9 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
     let tok = echoime_core::theme_tokens::resolve_theme(&cfg.ime_theme_id, system_dark_now());
 
     let rime_env_summary = if builtin_ready {
-        let has_ice = rime_dir.join("rime_ice.schema.yaml").is_file();
         format!(
-            "独立目录：{} · 内置 librime 1.18.0 · 雾凇词库：{}",
+            "内置纯 Rust 引擎（WowType 0.7.18）· 配置目录：{}",
             rime_dir.display(),
-            if has_ice { "已就绪" } else { "待引导" }
         )
     } else {
         let env_st = detect_rime_status(&rime_dir, &cfg.weasel_deployer_path);
@@ -750,7 +748,7 @@ pub fn handle_command(
             if let Some(v) = str_field(&payload, "punctToggleHotkey") {
                 wcfg.punct_toggle_hotkey = v;
             }
-            let theme_id = {
+            let (theme_id, horizontal, emoji_enabled) = {
                 let mut cfg = state.config.write().unwrap();
                 if let Some(v) = str_field(&payload, "imeThemeId") {
                     cfg.ime_theme_id = v;
@@ -770,7 +768,11 @@ pub fn handle_command(
                     cfg.ime_show_mode_pill = v;
                 }
                 cfg.save_atomic(&state.config_path)?;
-                cfg.ime_theme_id.clone()
+                (
+                    cfg.ime_theme_id.clone(),
+                    cfg.ime_horizontal,
+                    cfg.ime_emoji_enabled,
+                )
             };
             let wcfg_changed = wcfg.font_face != old_wcfg.font_face
                 || wcfg.horizontal != old_wcfg.horizontal
@@ -788,11 +790,11 @@ pub fn handle_command(
                 || wcfg.trad_toggle_hotkey != old_wcfg.trad_toggle_hotkey
                 || wcfg.punct_toggle_hotkey != old_wcfg.punct_toggle_hotkey;
             if wcfg_changed {
-                let _ = save_weasel_config(&rime_dir, &WeaselAppearanceConfig { ..wcfg });
+                let _ = save_weasel_config(&rime_dir, &wcfg);
             }
-            crate::candidate_window::update_preferences(crate::ime_server::prefs_from_state(&state));
-            crate::overlay_popups::update_theme_id(theme_id);
-            if need_rime_deploy {
+            if let Some(ref handle) = *state.builtin_ime.read().unwrap() {
+                handle.apply_weasel_settings(&wcfg, horizontal, emoji_enabled);
+            } else if need_rime_deploy {
                 let gen = DEPLOY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
                 let st = state.clone();
                 thread::spawn(move || {
@@ -800,15 +802,12 @@ pub fn handle_command(
                     if DEPLOY_GEN.load(Ordering::Acquire) != gen {
                         return;
                     }
-                    if let Some(ref handle) = *st.builtin_ime.read().unwrap() {
-                        handle.wait_until_idle(1_500, std::time::Duration::from_secs(3));
-                        let _ = handle.deploy_silent();
-                    } else {
-                        let dep = st.config.read().unwrap().weasel_deployer_path.clone();
-                        let _ = trigger_weasel_deploy(&dep);
-                    }
+                    let dep = st.config.read().unwrap().weasel_deployer_path.clone();
+                    let _ = trigger_weasel_deploy(&dep);
                 });
             }
+            crate::candidate_window::update_preferences(crate::ime_server::prefs_from_state(&state));
+            crate::overlay_popups::update_theme_id(theme_id);
             push_toast("外观设置已保存并立即生效");
             push_snapshot(&state);
             Ok(json!({}))
@@ -850,7 +849,7 @@ pub fn handle_command(
             if let Some(v) = bool_field(&payload, "enableCorrection") {
                 wcfg.enable_correction = v;
             }
-            let (emoji_on, auto_space, remember_app, offline_on) = {
+            let (emoji_on, auto_space, remember_app, offline_on, horizontal) = {
                 let mut cfg = state.config.write().unwrap();
                 if let Some(v) = bool_field(&payload, "imeEmojiEnabled") {
                     cfg.ime_emoji_enabled = v;
@@ -870,15 +869,13 @@ pub fn handle_command(
                     cfg.ime_auto_space_cn_en,
                     cfg.ime_remember_app_mode,
                     cfg.offline_privacy_mode,
+                    cfg.ime_horizontal,
                 )
             };
             if offline_on {
                 state.paused.store(true, Ordering::Relaxed);
             }
-            if let Some(ref handle) = *state.builtin_ime.read().unwrap() {
-                handle.apply_input_behavior(emoji_on, auto_space, remember_app);
-            }
-            let need_deploy = wcfg.input_schema != old_wcfg.input_schema
+            let need_save_wcfg = wcfg.input_schema != old_wcfg.input_schema
                 || wcfg.fuzzy_zh_ch_sh != old_wcfg.fuzzy_zh_ch_sh
                 || wcfg.fuzzy_l_n != old_wcfg.fuzzy_l_n
                 || wcfg.fuzzy_f_h != old_wcfg.fuzzy_f_h
@@ -889,22 +886,14 @@ pub fn handle_command(
                 || wcfg.fuzzy_ian_iang != old_wcfg.fuzzy_ian_iang
                 || wcfg.fuzzy_uan_uang != old_wcfg.fuzzy_uan_uang
                 || wcfg.enable_correction != old_wcfg.enable_correction;
-            if need_deploy {
+            if need_save_wcfg {
                 save_weasel_config(&rime_dir, &wcfg)?;
-                let gen = DEPLOY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-                let st = state.clone();
-                thread::spawn(move || {
-                    thread::sleep(std::time::Duration::from_millis(250));
-                    if DEPLOY_GEN.load(Ordering::Acquire) != gen {
-                        return;
-                    }
-                    if let Some(ref handle) = *st.builtin_ime.read().unwrap() {
-                        handle.wait_until_idle(1_500, std::time::Duration::from_secs(3));
-                        let _ = handle.deploy_silent();
-                    }
-                });
             }
-            push_toast("输入设置已保存");
+            if let Some(ref handle) = *state.builtin_ime.read().unwrap() {
+                handle.apply_input_behavior(emoji_on, auto_space, remember_app);
+                handle.apply_weasel_settings(&wcfg, horizontal, emoji_on);
+            }
+            push_toast("输入设置已保存并立即生效");
             push_snapshot(&state);
             Ok(json!({}))
         }
@@ -923,19 +912,10 @@ pub fn handle_command(
                 cfg.save_atomic(&state.config_path)?;
             }
             crate::custom_phrases::sync_custom_phrases_to_rime(&rime_dir, &phrases)?;
-            let gen = DEPLOY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-            let st = state.clone();
-            thread::spawn(move || {
-                thread::sleep(std::time::Duration::from_millis(250));
-                if DEPLOY_GEN.load(Ordering::Acquire) != gen {
-                    return;
-                }
-                if let Some(ref handle) = *st.builtin_ime.read().unwrap() {
-                    handle.wait_until_idle(1_500, std::time::Duration::from_secs(3));
-                    let _ = handle.deploy_silent();
-                }
-            });
-            push_toast("常用语已保存，空闲时自动生效");
+            if let Some(ref handle) = *state.builtin_ime.read().unwrap() {
+                handle.apply_custom_phrases(&phrases);
+            }
+            push_toast("常用语已保存并立即生效");
             push_snapshot(&state);
             Ok(json!({}))
         }

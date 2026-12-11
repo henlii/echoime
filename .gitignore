@@ -3,8 +3,10 @@
 /app/src/main/assets/usr/
 # Generated asset descriptor
 /app/src/main/assets/descriptor.json
-# On-demand bundled Rime schema archive (generated via scripts/fetch-rime-ice.sh)
+# On-demand bundled Rime / WowType lexicon archives (generated via scripts/fetch-*.sh)
 /app/src/main/assets/echoime/rime-ice.zip
+/app/src/main/assets/echoime/wowtype-data.zip
+/app/src/main/cpp/prebuilt/
 
 # Plugins
 # Installed data

@@ -28,8 +28,8 @@ android {
                     "androidfrontend",
                     "androidkeyboard",
                     "androidnotification",
-                    // embedded rime addon
-                    "rime"
+                    // embedded pure-Rust wowtype pinyin addon
+                    "wowtype"
                 )
             }
         }
@@ -75,8 +75,7 @@ fcitxComponent {
 }
 
 generateDataDescriptor {
-    excludes.add("echoime/rime-ice.zip")
-    symlinks.put("usr/share/rime-data/opencc", "usr/share/opencc")
+    excludes.add("echoime/wowtype-data.zip")
 }
 
 ksp {

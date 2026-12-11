@@ -164,7 +164,7 @@ fn main() {
         thread::spawn(move || handle_overlay_actions(st, atx, ov_rx));
     }
 
-    // 0. 后台静默启动内置独立 librime 引擎与 TSF 命名管道服务（避免首次冷编译雾凇阻塞托盘与热键）
+    // 0. 后台静默启动内置纯 Rust WowType 拼音引擎与 TSF 命名管道服务
     {
         let st = state.clone();
         let tx = action_tx.clone();
@@ -173,15 +173,15 @@ fn main() {
             for msg in models::heal_misplaced_downloads(&rime_dir, &config::models_dir()) {
                 st.log(format!("启动自愈：{msg}"));
             }
-            // 一次性回迁：关闭 v0.4.5 默认开启的 librime 邻键容错纠错，避免干扰精确候选排序
+            // 一次性迁移：切换至 WowType 纯 Rust 引擎后，恢复默认开启原生拼写纠错
             {
-                let need_migrate = !st.config.read().unwrap().correction_default_migrated_v2;
+                let need_migrate = !st.config.read().unwrap().wowtype_correction_migrated_v1;
                 if need_migrate {
-                    if weasel_config::disable_legacy_enable_correction_once(&rime_dir) {
-                        st.log("启动迁移：已将默认邻键纠错回迁为关闭，恢复精确候选排序");
+                    if weasel_config::enable_wowtype_correction_once(&rime_dir) {
+                        st.log("启动迁移：已为内置 WowType 引擎恢复默认开启拼写纠错");
                     }
                     let mut cfg_w = st.config.write().unwrap();
-                    cfg_w.correction_default_migrated_v2 = true;
+                    cfg_w.wowtype_correction_migrated_v1 = true;
                     let _ = cfg_w.save_atomic(&st.config_path);
                 }
             }

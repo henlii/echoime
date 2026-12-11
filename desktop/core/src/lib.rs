@@ -9,3 +9,4 @@ pub mod rime_bootstrap;
 pub mod rime_engine;
 pub mod rime_ffi;
 pub mod theme_tokens;
+pub mod wowtype_engine;

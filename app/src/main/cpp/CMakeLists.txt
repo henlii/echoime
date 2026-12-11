@@ -90,45 +90,5 @@ install(DIRECTORY "${PREBUILT_DIR}/libime/table" DESTINATION "${FCITX_INSTALL_PK
 install(DIRECTORY "${PREBUILT_DIR}/libime/data/" DESTINATION "${FCITX_INSTALL_DATADIR}/libime" COMPONENT prebuilt-assets)
 install(DIRECTORY "${PREBUILT_DIR}/opencc/data/" DESTINATION "${FCITX_INSTALL_DATADIR}/opencc" COMPONENT prebuilt-assets)
 
-# Embedded fcitx5-rime (EchoIME single-APK integration)
-set(Rime_VERSION "1.12.0")
-set(Rime_dependencies
-        log # glog links to android log
-        "${PREBUILT_DIR}/glog/${ANDROID_ABI}/lib/libglog.a"
-        "${PREBUILT_DIR}/leveldb/${ANDROID_ABI}/lib/libleveldb.a"
-        "${PREBUILT_DIR}/lua/${ANDROID_ABI}/lib/liblua_static.a"
-        "${PREBUILT_DIR}/marisa/${ANDROID_ABI}/lib/libmarisa.a"
-        "${PREBUILT_DIR}/opencc/${ANDROID_ABI}/lib/libopencc.a"
-        "${PREBUILT_DIR}/yaml-cpp/${ANDROID_ABI}/lib/libyaml-cpp.a"
-        )
-
-add_library(Rime_static STATIC IMPORTED)
-set_target_properties(Rime_static PROPERTIES
-        IMPORTED_LOCATION "${PREBUILT_DIR}/librime/${ANDROID_ABI}/lib/librime.a"
-        INTERFACE_INCLUDE_DIRECTORIES "${PREBUILT_DIR}/librime/${ANDROID_ABI}/include"
-        INTERFACE_LINK_LIBRARIES "${Rime_dependencies}"
-        )
-
-set(RIME_TARGET $<LINK_LIBRARY:WHOLE_ARCHIVE,Rime_static>)
-set(RIME_DATA_DIR "${CMAKE_INSTALL_DATADIR}/rime-data")
-set(PLUGIN_RIME_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../plugin/rime/src/main/cpp")
-add_subdirectory("${PLUGIN_RIME_CPP_DIR}/fcitx5-rime" "${CMAKE_CURRENT_BINARY_DIR}/fcitx5-rime")
-
-install(FILES
-        "${PLUGIN_RIME_CPP_DIR}/default.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-essay/essay.txt"
-        "${PLUGIN_RIME_CPP_DIR}/rime-prelude/key_bindings.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-prelude/punctuation.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-prelude/symbols.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-luna-pinyin/luna_pinyin_fluency.schema.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-luna-pinyin/luna_pinyin_simp.schema.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-luna-pinyin/luna_pinyin_tw.schema.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-luna-pinyin/luna_pinyin.dict.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-luna-pinyin/luna_pinyin.schema.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-luna-pinyin/luna_quanpin.schema.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-luna-pinyin/pinyin.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-stroke/stroke.dict.yaml"
-        "${PLUGIN_RIME_CPP_DIR}/rime-stroke/stroke.schema.yaml"
-        DESTINATION "${FCITX_INSTALL_DATADIR}/rime-data"
-        COMPONENT prebuilt-assets
-        )
+# Embedded pure-Rust WowType pinyin engine addon (EchoIME single-APK integration)
+add_subdirectory(wowtype)

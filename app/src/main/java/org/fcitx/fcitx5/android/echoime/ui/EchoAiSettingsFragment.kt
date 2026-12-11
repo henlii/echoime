@@ -252,7 +252,7 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                     isSingleLineTitle = false
                     title = "拼音方案"
                     val currentId = RimeGrammarManager.readActiveSchema()
-                    summary = RimeGrammarManager.SUPPORTED_SCHEMAS.firstOrNull { it.id == currentId }?.label ?: "全拼（雾凇拼音）"
+                    summary = RimeGrammarManager.SUPPORTED_SCHEMAS.firstOrNull { it.id == currentId }?.label ?: "全拼（雾凇词库）"
                     setOnPreferenceClickListener { pref ->
                         val options = RimeGrammarManager.SUPPORTED_SCHEMAS
                         val labels = options.map { it.label }.toTypedArray()
@@ -321,8 +321,8 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                 MySwitchPreference(ctx).apply {
                     isIconSpaceReserved = false
                     isSingleLineTitle = false
-                    title = "邻键容错纠错（实验性）"
-                    summary = "默认关闭。雾凇已自带常见字母错序纠错；开启此项可能让高频邻键词排在精确候选前（写入 Rime 配置并重新部署）"
+                    title = "智能拼写纠错"
+                    summary = "基于内置纯 Rust 引擎原生纠错，支持邻键误触、错序与漏打（即时生效，默认开启）"
                     isChecked = voicePrefs.spellingCorrectionEnabled.getValue()
                     setOnPreferenceChangeListener { _, newValue ->
                         val enabled = newValue as? Boolean ?: return@setOnPreferenceChangeListener false

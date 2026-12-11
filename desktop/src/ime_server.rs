@@ -2,16 +2,19 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
  *
- * Windows 命名管道 IME 服务（承载内置 EchoRimeEngine + 真静默同步/部署）。
+ * Windows 命名管道 IME 服务（承载内置纯 Rust WowTypeEngine + 静默词库同步）。
  */
 use crate::candidate_window::{self, ImeUiCommand, ImeUiPreferences};
+use crate::custom_phrases::CustomPhrase;
 use crate::platform::{self, TrayAction};
 use crate::state::AppState;
+use crate::weasel_config::{load_weasel_config, WeaselAppearanceConfig};
 use echoime_core::ipc_protocol::IpcRequest;
 #[cfg(windows)]
 use echoime_core::ipc_protocol::{pipe_name_for_user, read_frame, write_frame, IpcResponse};
-use echoime_core::rime_bootstrap::{bootstrap_rime_user_dir, default_echoime_rime_dir};
-use echoime_core::rime_engine::{EchoRimeEngine, IpcRouter};
+use echoime_core::rime_bootstrap::default_echoime_rime_dir;
+use echoime_core::rime_engine::IpcRouter;
+use echoime_core::wowtype_engine::{default_echoime_wowtype_dir, WowTypeEngine, WowTypeSettings};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -44,10 +47,10 @@ impl Drop for MaintGuard {
     }
 }
 
-/// 供 `AppState` 与 `rime_sync` 调用的内置 Rime 引擎句柄。
+/// 供 `AppState` 与 `rime_sync` 调用的内置纯 Rust 拼音引擎句柄。
 #[derive(Clone)]
 pub struct BuiltinImeHandle {
-    router: Arc<Mutex<IpcRouter<EchoRimeEngine>>>,
+    router: Arc<Mutex<IpcRouter<WowTypeEngine>>>,
     busy_maint: Arc<AtomicBool>,
     last_input_ms: Arc<AtomicU64>,
     is_composing: Arc<AtomicBool>,
@@ -134,6 +137,75 @@ impl BuiltinImeHandle {
             guard.set_remember_app_mode(remember_app_mode);
         }
     }
+
+    pub fn apply_weasel_settings(
+        &self,
+        wcfg: &WeaselAppearanceConfig,
+        horizontal: bool,
+        emoji_enabled: bool,
+    ) {
+        let settings = wowtype_settings_from_weasel(wcfg, horizontal, emoji_enabled);
+        if let Ok(mut guard) = self.router.lock() {
+            guard.backend_mut().apply_settings(settings);
+        }
+    }
+
+    pub fn apply_custom_phrases(&self, phrases: &[CustomPhrase]) {
+        let items: Vec<(String, String, i32)> = phrases
+            .iter()
+            .map(|p| (p.code.clone(), p.text.clone(), p.weight))
+            .collect();
+        if let Ok(mut guard) = self.router.lock() {
+            guard.backend_mut().set_custom_phrases(&items);
+        }
+    }
+}
+
+pub fn wowtype_settings_from_weasel(
+    wcfg: &WeaselAppearanceConfig,
+    horizontal: bool,
+    emoji_enabled: bool,
+) -> WowTypeSettings {
+    WowTypeSettings {
+        input_schema: wcfg.input_schema.clone(),
+        page_size: wcfg.page_size.clamp(3, 9) as usize,
+        horizontal,
+        page_comma_period: wcfg.page_comma_period,
+        switch_key: wcfg.switch_key.clone(),
+        shift_switch_mode: wcfg.shift_switch_mode.clone(),
+        trad_toggle_hotkey: wcfg.trad_toggle_hotkey.clone(),
+        punct_toggle_hotkey: wcfg.punct_toggle_hotkey.clone(),
+        emoji_enabled,
+        typo_correction: wcfg.enable_correction,
+        fuzzy_zh_ch_sh: wcfg.fuzzy_zh_ch_sh,
+        fuzzy_l_n: wcfg.fuzzy_l_n,
+        fuzzy_f_h: wcfg.fuzzy_f_h,
+        fuzzy_r_l: wcfg.fuzzy_r_l,
+        fuzzy_an_ang: wcfg.fuzzy_an_ang,
+        fuzzy_en_eng: wcfg.fuzzy_en_eng,
+        fuzzy_in_ing: wcfg.fuzzy_in_ing,
+        fuzzy_ian_iang: wcfg.fuzzy_ian_iang,
+        fuzzy_uan_uang: wcfg.fuzzy_uan_uang,
+    }
+}
+
+fn resolve_wowtype_data_dir(exe_dir: &std::path::Path) -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("ECHOIME_WOWTYPE_DATA_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("lexicon.tsv").is_file() {
+            return Some(p);
+        }
+    }
+    for cand in [
+        exe_dir.join("wowtype-data"),
+        exe_dir.join("data"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/wowtype-data"),
+    ] {
+        if cand.join("lexicon.tsv").is_file() {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 /// 从当前应用状态构造 IME 浮窗偏好快照。
@@ -151,7 +223,7 @@ pub fn prefs_from_state(state: &AppState) -> ImeUiPreferences {
     }
 }
 
-/// 启动内置 Rime 引擎与命名管道服务（若同目录未放 `rime.dll`，返回 `None` 降级为伴侣模式）。
+/// 启动内置纯 Rust WowType 引擎与命名管道服务（若未找到 `wowtype-data/lexicon.tsv`，返回 `None` 降级为伴侣模式）。
 pub fn try_start_builtin_ime(
     state: &Arc<AppState>,
     action_tx: mpsc::Sender<TrayAction>,
@@ -160,88 +232,72 @@ pub fn try_start_builtin_ime(
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))?;
 
-    #[cfg(windows)]
-    let dll_path = exe_dir.join("rime.dll");
-    #[cfg(not(windows))]
-    let dll_path = exe_dir.join("librime.so");
-
-    if !dll_path.is_file() {
+    let Some(data_dir) = resolve_wowtype_data_dir(&exe_dir) else {
         state.log(format!(
-            "未检测到 {}，当前以伴侣模式运行",
-            dll_path.display()
+            "未检测到 wowtype-data/lexicon.tsv（搜索目录 {}），当前以伴侣模式运行",
+            exe_dir.display()
         ));
         return None;
-    }
+    };
 
-    let device_id = state.config.read().unwrap().device_id.clone();
+    let (device_id, horizontal, emoji_enabled, auto_space, remember_app, custom_phrases) = {
+        let cfg = state.config.read().unwrap();
+        (
+            cfg.device_id.clone(),
+            cfg.ime_horizontal,
+            cfg.ime_emoji_enabled,
+            cfg.ime_auto_space_cn_en,
+            cfg.ime_remember_app_mode,
+            cfg.custom_phrases.clone(),
+        )
+    };
     let user_dir = default_echoime_rime_dir();
     let sync_dir = user_dir.join("sync");
-    let shared_candidate = exe_dir.join("rime-data");
-    let shared_dir = if shared_candidate.is_dir() || std::fs::create_dir_all(&shared_candidate).is_ok() {
-        shared_candidate
-    } else {
-        user_dir.clone()
-    };
-    let log_dir = user_dir.join("logs");
-    let rime_ice_zip = exe_dir.join("rime-ice.zip");
+    let wowtype_dir = default_echoime_wowtype_dir();
+    let _ = std::fs::create_dir_all(&user_dir);
+    let _ = std::fs::create_dir_all(&sync_dir);
 
-    match bootstrap_rime_user_dir(
-        &user_dir,
+    let wcfg = load_weasel_config(&user_dir);
+    let initial_settings = wowtype_settings_from_weasel(&wcfg, horizontal, emoji_enabled);
+
+    let mut engine = match WowTypeEngine::start(
+        &data_dir,
+        &wowtype_dir,
         &sync_dir,
         &device_id,
-        rime_ice_zip.is_file().then_some(rime_ice_zip.as_path()),
+        initial_settings,
     ) {
-        Ok(report) => {
-            if report.extracted_rime_ice || report.created_default_custom {
-                state.log(format!(
-                    "已初始化独立 EchoIME Rime 目录：{}",
-                    user_dir.display()
-                ));
-            }
-        }
-        Err(e) => {
-            state.log(format!("初始化独立 Rime 目录失败：{e}"));
-            return None;
-        }
-    }
-
-    let mut engine = match EchoRimeEngine::start(&dll_path, &shared_dir, &user_dir, &log_dir) {
         Ok(e) => {
             state.log(format!(
-                "内置 librime 引擎已静默启动（版本 {}，目录 {}）",
-                e.version(),
-                user_dir.display()
+                "{}（数据 {}，用户词库 {}）",
+                e.summary(),
+                data_dir.display(),
+                wowtype_dir.display()
             ));
             e
         }
         Err(e) => {
-            state.log(format!("启动内置 librime 失败（降级为伴侣模式）：{e}"));
+            state.log(format!("启动内置 WowType 引擎失败（降级为伴侣模式）：{e}"));
             return None;
         }
     };
 
-    let reranker_path = user_dir.join("sentence-model.safetensors");
-    if reranker_path.is_file() {
-        match echoime_core::reranker::RerankerModel::load_from_file(&reranker_path) {
-            Ok(model) => {
-                state.log(format!(
-                    "已加载 chinese-ime-lm 神经重排模型（{}）",
-                    reranker_path.display()
-                ));
-                engine.set_reranker_model(Some(model));
-            }
-            Err(e) => {
-                state.log(format!("加载神经重排模型失败（将保持 Rime 原序）：{e}"));
-            }
+    if !custom_phrases.is_empty() {
+        let items: Vec<(String, String, i32)> = custom_phrases
+            .iter()
+            .map(|p| (p.code.clone(), p.text.clone(), p.weight))
+            .collect();
+        engine.set_custom_phrases(&items);
+    } else {
+        let rime_phrase = user_dir.join("custom_phrase.txt");
+        if rime_phrase.is_file() {
+            engine.load_rime_custom_phrase_file(&rime_phrase);
         }
     }
 
     let mut ipc_router = IpcRouter::new(engine);
-    {
-        let cfg = state.config.read().unwrap();
-        ipc_router.set_input_behavior(cfg.ime_emoji_enabled, cfg.ime_auto_space_cn_en);
-        ipc_router.set_remember_app_mode(cfg.ime_remember_app_mode);
-    }
+    ipc_router.set_input_behavior(emoji_enabled, auto_space);
+    ipc_router.set_remember_app_mode(remember_app);
     let router = Arc::new(Mutex::new(ipc_router));
     let busy_maint = Arc::new(AtomicBool::new(false));
     let last_input_ms = Arc::new(AtomicU64::new(0));
@@ -278,7 +334,7 @@ pub fn try_start_builtin_ime(
 
 fn handle_ime_ui_commands(
     state: Arc<AppState>,
-    router: Arc<Mutex<IpcRouter<EchoRimeEngine>>>,
+    router: Arc<Mutex<IpcRouter<WowTypeEngine>>>,
     action_tx: mpsc::Sender<TrayAction>,
     cmd_rx: mpsc::Receiver<ImeUiCommand>,
 ) {
@@ -345,10 +401,19 @@ fn handle_ime_ui_commands(
                 }
             }
             ImeUiCommand::ToggleHorizontal => {
-                {
+                let (horizontal, emoji_enabled) = {
                     let mut cfg = state.config.write().unwrap();
                     cfg.ime_horizontal = !cfg.ime_horizontal;
                     let _ = cfg.save_atomic(&state.config_path);
+                    (cfg.ime_horizontal, cfg.ime_emoji_enabled)
+                };
+                let wcfg = load_weasel_config(&default_echoime_rime_dir());
+                if let Ok(mut guard) = router.lock() {
+                    guard.backend_mut().apply_settings(wowtype_settings_from_weasel(
+                        &wcfg,
+                        horizontal,
+                        emoji_enabled,
+                    ));
                 }
                 candidate_window::update_preferences(prefs_from_state(&state));
             }
@@ -505,7 +570,7 @@ fn foreground_process_name() -> Option<String> {
 #[cfg(windows)]
 fn run_windows_pipe_server(
     state: Arc<AppState>,
-    router: Arc<Mutex<IpcRouter<EchoRimeEngine>>>,
+    router: Arc<Mutex<IpcRouter<WowTypeEngine>>>,
     busy_maint: Arc<AtomicBool>,
     last_input_ms: Arc<AtomicU64>,
     is_composing: Arc<AtomicBool>,

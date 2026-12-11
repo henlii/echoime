@@ -1,0 +1,7 @@
+[InputMethod]
+Name=回响拼音
+Icon=fcitx-rime
+Label=中
+LangCode=zh_CN
+Addon=wowtype
+Configurable=False

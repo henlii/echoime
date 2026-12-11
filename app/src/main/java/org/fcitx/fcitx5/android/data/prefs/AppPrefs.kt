@@ -506,8 +506,10 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         )
         val llmTimeoutSec = int("echo_llm_timeout_sec", 20)
         val llmLastStatus = string("echo_llm_last_status", "")
-        val spellingCorrectionEnabled = bool("echo_spelling_correction_enabled", false)
+        val spellingCorrectionEnabled = bool("echo_spelling_correction_enabled", true)
         val spellingCorrectionMigratedV2 = bool("echo_spelling_correction_migrated_v2", false)
+        val wowtypeCorrectionMigratedV1 = bool("echo_wowtype_correction_migrated_v1", false)
+        val wowtypeImeMigratedV1 = bool("echo_wowtype_ime_migrated_v1", false)
     }
 
     inner class EchoPrediction : ManagedPreferenceInternal(sharedPreferences) {

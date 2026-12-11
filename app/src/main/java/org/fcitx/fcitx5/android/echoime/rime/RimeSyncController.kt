@@ -35,8 +35,8 @@ object RimeSyncController {
                 try {
                     withTimeout(TIMEOUT_MS) {
                         connection.runOnReady {
-                            Timber.i("Triggering Rime addon subconfig: $path")
-                            setAddonSubConfig("rime", path, RawConfig())
+                            Timber.i("Triggering WowType addon subconfig: $path")
+                            setAddonSubConfig("wowtype", path, RawConfig())
                         }
                     }
                 } finally {

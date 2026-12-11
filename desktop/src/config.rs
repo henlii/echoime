@@ -172,6 +172,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub correction_default_migrated_v2: bool,
     #[serde(default)]
+    pub wowtype_correction_migrated_v1: bool,
+    #[serde(default)]
     pub custom_phrases: Vec<crate::custom_phrases::CustomPhrase>,
 
     // 自动更新设置（每 10 分钟固定检查，开关仅控制是否自动更新）
@@ -312,6 +314,7 @@ impl Default for AppConfig {
             ime_remember_app_mode: true,
             offline_privacy_mode: false,
             correction_default_migrated_v2: false,
+            wowtype_correction_migrated_v1: false,
             custom_phrases: Vec::new(),
             auto_update: true,
             update_manifest_url: String::new(),

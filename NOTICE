@@ -22,6 +22,11 @@ EchoIME（回响输入法）以 GNU General Public License v3.0（见根目录 `
   - 上游许可：GPL-3.0
   - 使用方式：Windows 端 TSF 接入层（`desktop/tsf/`）的按键映射、组合文本编辑会话、光标定位与命名管道安全属性设计参考并派生自 `rime/weasel` 的 `WeaselTSF` 与 `WeaselIPCServer`。
 
+- **WowType（`wowtype-core`）**
+  - 上游仓库：https://github.com/Gloridust/WowType（v0.7.18，提交 `ac5b98ba`）
+  - 上游许可：MIT OR Apache-2.0（与 GPL-3.0 兼容）
+  - 使用方式：桌面端内置纯 Rust 拼音引擎核心（`desktop/third_party/wowtype-core/`），提供音节图、束搜索、原生拼写容错与纠错、双拼、模糊音、英文混输与用户学习能力。其附带的 OpenCC 简繁映射表 `s2t.tsv` 遵循 Apache-2.0（见 `desktop/third_party/wowtype-core/data/OPENCC-LICENSE`）；构建时通过 `scripts/fetch-wowtype-data.sh` 按需获取的官方数据包包含雾凇词库（GPL-3.0）、Tatoeba 语料词频（CC BY 2.0 FR）、LCCC（MIT）与中文维基百科（CC BY-SA 4.0）统计词频及 WTNN 字级语言模型（CC BY-SA 4.0）。
+
 ## 2. 词库与同步协议参考
 
 - **rime-ice（雾凇拼音）**

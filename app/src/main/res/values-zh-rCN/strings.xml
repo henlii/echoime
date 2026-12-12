@@ -509,6 +509,12 @@
     <string name="echo_toolbar_pinned_empty">点击下方功能添加到快捷栏</string>
     <string name="echo_toolbar_collapse">折叠功能区</string>
     <string name="echo_func_emoji">表情</string>
+    <string name="echo_func_layout">26/九键</string>
+    <string name="echo_keyboard_layout">中文键盘布局</string>
+    <string name="echo_keyboard_layout_qwerty">26 键全键盘</string>
+    <string name="echo_keyboard_layout_t9">九宫格键盘（T9）</string>
+    <string name="echo_keyboard_layout_switched_qwerty">已切换为 26 键全键盘</string>
+    <string name="echo_keyboard_layout_switched_t9">已切换为九宫格键盘</string>
     <string name="echo_func_clipboard">剪贴板</string>
     <string name="echo_func_editing">编辑</string>
     <string name="echo_func_undo">撤销</string>

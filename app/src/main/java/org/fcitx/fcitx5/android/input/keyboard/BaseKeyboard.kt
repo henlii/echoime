@@ -8,9 +8,11 @@ import android.content.Context
 import android.graphics.Rect
 import android.view.MotionEvent
 import android.view.View
+import android.widget.FrameLayout
 import androidx.annotation.CallSuper
 import androidx.annotation.DrawableRes
 import androidx.constraintlayout.widget.ConstraintLayout
+import androidx.constraintlayout.widget.Guideline
 import androidx.core.view.children
 import androidx.core.view.updateLayoutParams
 import org.fcitx.fcitx5.android.core.FcitxKeyMapping
@@ -29,6 +31,7 @@ import splitties.dimensions.dp
 import splitties.views.dsl.constraintlayout.above
 import splitties.views.dsl.constraintlayout.below
 import splitties.views.dsl.constraintlayout.bottomOfParent
+import splitties.views.dsl.constraintlayout.bottomToBottomOf
 import splitties.views.dsl.constraintlayout.centerHorizontally
 import splitties.views.dsl.constraintlayout.centerVertically
 import splitties.views.dsl.constraintlayout.constraintLayout
@@ -45,7 +48,8 @@ import kotlin.math.roundToInt
 abstract class BaseKeyboard(
     context: Context,
     protected val theme: Theme,
-    private val keyLayout: List<List<KeyDef>>
+    private val keyLayout: List<List<KeyDef>>,
+    private val leftSidebarWidthPercent: Float = 0f
 ) : ConstraintLayout(context) {
 
     var keyActionListener: KeyActionListener? = null
@@ -105,6 +109,9 @@ abstract class BaseKeyboard(
 
     private val keyRows: List<ConstraintLayout>
 
+    protected var leftSidebarHost: FrameLayout? = null
+        private set
+
     init {
         isMotionEventSplittingEnabled = true
         keyRows = keyLayout.map { row ->
@@ -153,13 +160,43 @@ abstract class BaseKeyboard(
                 }
             }
         }
+        val hasLeftSidebar = leftSidebarWidthPercent > 0f && keyRows.size >= 4
+        val sidebarGuideline = if (hasLeftSidebar) {
+            Guideline(context).apply {
+                id = View.generateViewId()
+            }.also { g ->
+                add(g, LayoutParams(0, 0).apply {
+                    orientation = LayoutParams.VERTICAL
+                    guidePercent = leftSidebarWidthPercent
+                })
+            }
+        } else null
+        val sidebar = if (hasLeftSidebar) {
+            FrameLayout(context).apply {
+                id = org.fcitx.fcitx5.android.R.id.left_sidebar_host
+            }.also { leftSidebarHost = it }
+        } else null
+
         keyRows.forEachIndexed { index, row ->
             add(row, lParams {
                 if (index == 0) topOfParent()
                 else below(keyRows[index - 1])
                 if (index == keyRows.size - 1) bottomOfParent()
                 else above(keyRows[index + 1])
-                centerHorizontally()
+                if (sidebarGuideline != null && index < 3) {
+                    leftToRightOf(sidebarGuideline)
+                    rightOfParent()
+                } else {
+                    centerHorizontally()
+                }
+            })
+        }
+        if (sidebar != null && sidebarGuideline != null) {
+            add(sidebar, lParams {
+                leftOfParent()
+                rightToLeftOf(sidebarGuideline)
+                topOfParent()
+                bottomToBottomOf(keyRows[2])
             })
         }
         spaceSwipeMoveCursor.registerOnChangeListener(spaceSwipeChangeListener)
@@ -614,6 +651,16 @@ abstract class BaseKeyboard(
     }
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        val sidebar = leftSidebarHost
+        if (sidebar != null && ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            val inSidebar = ev.x >= sidebar.left && ev.x <= sidebar.right &&
+                ev.y >= sidebar.top && ev.y <= sidebar.bottom
+            if (inSidebar) {
+                resetCursorSlideState()
+                cursorBlockedForGesture = true
+                return false
+            }
+        }
         if (vivoKeypressWorkaround && ev.actionMasked == MotionEvent.ACTION_DOWN) {
             return true
         }

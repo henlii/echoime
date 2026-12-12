@@ -298,6 +298,19 @@ open class TextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.Text) 
         }
     } else null
 
+    val topRightHintText: AutoScaleTextView? = if (def.topRightHint.isNotEmpty()) {
+        view(::AutoScaleTextView) {
+            isClickable = false
+            isFocusable = false
+            background = null
+            text = def.topRightHint
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            setTypeface(typeface, Typeface.NORMAL)
+            textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR
+            setTextColor(theme.keyTextColor.alpha(if (theme.isDark) 0.42f else 0.34f))
+        }
+    } else null
+
     init {
         appearanceView.apply {
             add(mainText, lParams(wrapContent, wrapContent) {
@@ -308,6 +321,14 @@ open class TextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.Text) 
                     centerInParent()
                 })
                 mainText.visibility = View.GONE
+            }
+            topRightHintText?.let { hint ->
+                add(hint, lParams(wrapContent, wrapContent) {
+                    topToTop = parentId
+                    topMargin = vMargin + dp(2)
+                    rightToRight = parentId
+                    rightMargin = hMargin + dp(5)
+                })
             }
         }
     }
@@ -359,15 +380,17 @@ class AltTextKeyView(ctx: Context, theme: Theme, def: KeyDef.Appearance.AltText)
             topToTop = parentId
             bottomToBottom = parentId
         }
+        altText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+        altText.setTypeface(altText.typeface, Typeface.NORMAL)
         altText.setTextColor(softHintColor())
         altText.visibility = View.VISIBLE
         altText.updateLayoutParams<ConstraintLayout.LayoutParams> {
             // reset
             bottomToBottom = unset; bottomToTop = unset; bottomMargin = 0
             // set
-            topToTop = parentId; topMargin = vMargin
+            topToTop = parentId; topMargin = vMargin + dp(2)
             leftToLeft = unset
-            rightToRight = parentId; rightMargin = hMargin + dp(4)
+            rightToRight = parentId; rightMargin = hMargin + dp(5)
         }
     }
 

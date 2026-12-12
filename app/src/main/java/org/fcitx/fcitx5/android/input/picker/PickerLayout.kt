@@ -30,7 +30,7 @@ class PickerLayout(context: Context, theme: Theme, switchKey: KeyDef) :
     class Keyboard(context: Context, theme: Theme, switchKey: KeyDef) : BaseKeyboard(
         context, theme, listOf(
             listOf(
-                LayoutSwitchKey("ABC", TextKeyboard.Name),
+                LayoutSwitchKey("ABC", KeyboardWindow.PrimaryLayout),
                 PunctuationKey(","),
                 switchKey,
                 SpaceKey(),

@@ -27,11 +27,13 @@ import org.fcitx.fcitx5.android.core.Action
 import org.fcitx.fcitx5.android.core.SubtypeManager
 import org.fcitx.fcitx5.android.daemon.FcitxConnection
 import org.fcitx.fcitx5.android.daemon.launchOnReady
+import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.echoime.voice.EchoVoiceController
 import org.fcitx.fcitx5.android.input.FcitxInputMethodService
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardWindow
 import org.fcitx.fcitx5.android.input.editing.TextEditingWindow
 import org.fcitx.fcitx5.android.input.editorinfo.EditorInfoWindow
+import org.fcitx.fcitx5.android.input.keyboard.KeyboardLayoutMode
 import org.fcitx.fcitx5.android.input.picker.PickerWindow
 import org.fcitx.fcitx5.android.input.status.StatusAreaEntry
 import org.fcitx.fcitx5.android.input.wm.InputWindowManager
@@ -48,6 +50,7 @@ import splitties.resources.styledColor
 object EchoToolbarCatalog {
 
     const val ID_AI_ASSISTANT = "ai_assistant"
+    const val ID_KEYBOARD_LAYOUT = "keyboard_layout"
     const val ID_EMOJI = "emoji"
     const val ID_CLIPBOARD = "clipboard"
     const val ID_TEXT_EDITING = "text_editing"
@@ -61,7 +64,8 @@ object EchoToolbarCatalog {
     const val ID_SETTINGS = "settings"
     const val ID_EDITOR_INFO = "editor_info"
 
-    const val DEFAULT_PINNED_IDS = "ai_assistant,emoji,clipboard,text_editing,undo"
+    private const val LEGACY_DEFAULT_PINNED_IDS = "ai_assistant,emoji,clipboard,text_editing,undo"
+    const val DEFAULT_PINNED_IDS = "ai_assistant,keyboard_layout,clipboard,text_editing,undo"
 
     data class ToolbarItem(
         val id: String,
@@ -74,8 +78,9 @@ object EchoToolbarCatalog {
 
     fun parsePinnedIds(raw: String): List<String> {
         if (raw.isBlank()) return emptyList()
+        val effective = if (raw.trim() == LEGACY_DEFAULT_PINNED_IDS) DEFAULT_PINNED_IDS else raw
         val seen = LinkedHashSet<String>()
-        raw.split(',').forEach { token ->
+        effective.split(',').forEach { token ->
             val id = token.trim()
             if (id.isNotEmpty()) seen.add(id)
         }
@@ -110,6 +115,7 @@ object EchoToolbarCatalog {
     ): List<ToolbarItem> {
         val list = ArrayList<ToolbarItem>(13 + actions.size)
         list.add(ToolbarItem(ID_AI_ASSISTANT, context.getString(R.string.echo_func_ai), R.drawable.ic_baseline_auto_awesome_24))
+        list.add(ToolbarItem(ID_KEYBOARD_LAYOUT, context.getString(R.string.echo_func_layout), R.drawable.ic_baseline_keyboard_24))
         list.add(ToolbarItem(ID_EMOJI, context.getString(R.string.echo_func_emoji), R.drawable.ic_baseline_tag_faces_24))
         list.add(ToolbarItem(ID_CLIPBOARD, context.getString(R.string.echo_func_clipboard), R.drawable.ic_clipboard))
         list.add(ToolbarItem(ID_TEXT_EDITING, context.getString(R.string.echo_func_editing), R.drawable.ic_cursor_move))
@@ -225,6 +231,21 @@ object EchoToolbarCatalog {
 
         when (item.id) {
             ID_AI_ASSISTANT -> windowManager.attachWindow(EchoAiAssistantWindow())
+            ID_KEYBOARD_LAYOUT -> {
+                val pref = AppPrefs.getInstance().keyboard.chineseKeyboardLayout
+                val next = if (pref.getValue() == KeyboardLayoutMode.T9) {
+                    KeyboardLayoutMode.Qwerty
+                } else {
+                    KeyboardLayoutMode.T9
+                }
+                pref.setValue(next)
+                val msg = if (next == KeyboardLayoutMode.T9) {
+                    context.getString(R.string.echo_keyboard_layout_switched_t9)
+                } else {
+                    context.getString(R.string.echo_keyboard_layout_switched_qwerty)
+                }
+                Toast.makeText(service, msg, Toast.LENGTH_SHORT).show()
+            }
             ID_EMOJI -> windowManager.attachWindow(PickerWindow.Key.Emoji)
             ID_CLIPBOARD -> windowManager.attachWindow(ClipboardWindow())
             ID_TEXT_EDITING -> windowManager.attachWindow(TextEditingWindow())

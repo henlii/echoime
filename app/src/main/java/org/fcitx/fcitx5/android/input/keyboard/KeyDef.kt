@@ -44,7 +44,8 @@ open class KeyDef(
             viewId: Int = -1,
             soundEffect: InputFeedbacks.SoundEffect = InputFeedbacks.SoundEffect.Standard,
             @DrawableRes
-            val centerIconRes: Int = 0
+            val centerIconRes: Int = 0,
+            val topRightHint: String = ""
         ) : Appearance(percentWidth, variant, border, margin, viewId, soundEffect)
 
         class AltText(

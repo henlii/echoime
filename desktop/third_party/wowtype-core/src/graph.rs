@@ -202,6 +202,11 @@ impl SyllableGraph {
         }
     }
 
+    /// 由外部（如 T9 九宫格）直接构造音节图。
+    pub(crate) fn from_parts(input: ParsedInput, edges: Vec<Vec<Edge>>, mode: GraphMode) -> Self {
+        Self { input, edges, mode }
+    }
+
     /// 输入长度（节点数 = len + 1）。
     pub fn len(&self) -> usize {
         self.input.len()

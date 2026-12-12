@@ -4,6 +4,7 @@
  */
 package org.fcitx.fcitx5.android.input.keyboard
 
+import android.content.Context
 import android.graphics.Typeface
 import androidx.annotation.DrawableRes
 import org.fcitx.fcitx5.android.R
@@ -12,6 +13,7 @@ import org.fcitx.fcitx5.android.core.KeyState
 import org.fcitx.fcitx5.android.core.KeyStates
 import org.fcitx.fcitx5.android.core.KeySym
 import org.fcitx.fcitx5.android.data.InputFeedbacks
+import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.input.keyboard.KeyDef.Appearance.Border
 import org.fcitx.fcitx5.android.input.keyboard.KeyDef.Appearance.Variant
 import org.fcitx.fcitx5.android.input.picker.PickerWindow
@@ -135,11 +137,12 @@ class LayoutSwitchKey(
     displayText: String,
     val to: String = "",
     percentWidth: Float = 0.15f,
-    variant: Variant = Variant.Alternative
+    variant: Variant = Variant.Alternative,
+    textSize: Float = 16.5f
 ) : KeyDef(
     Appearance.Text(
         displayText,
-        textSize = 15f,
+        textSize = textSize,
         textStyle = Typeface.NORMAL,
         percentWidth = percentWidth,
         variant = variant
@@ -219,11 +222,12 @@ class CommaKey(
 class SymbolSwitchKey(
     displayText: String = "符",
     percentWidth: Float = 0.115f,
-    variant: Variant = Variant.Alternative
+    variant: Variant = Variant.Alternative,
+    textSize: Float = 16.5f
 ) : KeyDef(
     Appearance.Text(
         displayText = displayText,
-        textSize = 15.5f,
+        textSize = textSize,
         textStyle = Typeface.NORMAL,
         percentWidth = percentWidth,
         variant = variant
@@ -337,7 +341,9 @@ class LanguageKey(
     )
 )
 
-class SpaceKey : KeyDef(
+class SpaceKey(
+    topRightHint: String = ""
+) : KeyDef(
     Appearance.Text(
         displayText = "空格",
         textSize = 14f,
@@ -345,7 +351,8 @@ class SpaceKey : KeyDef(
         border = Border.Special,
         viewId = R.id.button_space,
         soundEffect = InputFeedbacks.SoundEffect.SpaceBar,
-        centerIconRes = R.drawable.ic_echo_mic_24
+        centerIconRes = R.drawable.ic_echo_mic_24,
+        topRightHint = topRightHint
     ),
     setOf(
         Behavior.Press(KeyAction.SymAction(KeySym(FcitxKeyMapping.FcitxKey_space))),
@@ -353,29 +360,124 @@ class SpaceKey : KeyDef(
     )
 )
 
-class TextReturnKey(percentWidth: Float = 0.205f) : KeyDef(
+class TextReturnKey(percentWidth: Float = 0.216f) : KeyDef(
     Appearance.Text(
         displayText = "换行",
-        textSize = 15.5f,
-        textStyle = Typeface.BOLD,
+        textSize = 16.5f,
+        textStyle = Typeface.NORMAL,
         percentWidth = percentWidth,
-        variant = Variant.Accent,
+        variant = Variant.Alternative,
         border = Border.Special,
         viewId = R.id.button_return,
         soundEffect = InputFeedbacks.SoundEffect.Return
     ),
     setOf(
         Behavior.Press(KeyAction.SymAction(KeySym(FcitxKeyMapping.FcitxKey_Return)))
+    )
+)
+
+/**
+ * 微信风格回车键外观：普通换行/下一项/上一项为灰底常规字，发送/搜索/前往/完成为绿底白字粗体。
+ */
+fun applyWeChatReturnKeyStyle(
+    keyView: TextKeyView,
+    returnDrawable: Int,
+    theme: Theme,
+    context: Context
+) {
+    val (labelRes, isAccent) = when (returnDrawable) {
+        R.drawable.ic_baseline_send_24 -> R.string.echo_return_send to true
+        R.drawable.ic_baseline_search_24 -> R.string.echo_return_search to true
+        R.drawable.ic_baseline_arrow_forward_24 -> R.string.echo_return_go to true
+        R.drawable.ic_baseline_done_24 -> R.string.echo_return_done to true
+        R.drawable.ic_baseline_keyboard_tab_24 -> R.string.echo_return_next to false
+        R.drawable.ic_baseline_keyboard_tab_reverse_24 -> R.string.echo_return_previous to false
+        else -> R.string.echo_return_newline to false
+    }
+    val variant = if (isAccent) Variant.Accent else Variant.Alternative
+    keyView.mainText.text = context.getString(labelRes)
+    keyView.mainText.setTypeface(
+        keyView.mainText.typeface,
+        if (isAccent) Typeface.BOLD else Typeface.NORMAL
+    )
+    keyView.mainText.setTextColor(
+        if (isAccent) theme.accentKeyTextColor else theme.altKeyTextColor
+    )
+    keyView.applyKeyBackground(variant)
+}
+
+class NumberSpaceKey(
+    percentWidth: Float = 0.22699f,
+    variant: Variant = Variant.Alternative
+) : KeyDef(
+    Appearance.Text(
+        displayText = "空格",
+        textSize = 16.5f,
+        textStyle = Typeface.NORMAL,
+        percentWidth = percentWidth,
+        variant = variant,
+        viewId = R.id.button_mini_space,
+        soundEffect = InputFeedbacks.SoundEffect.SpaceBar
+    ),
+    setOf(
+        Behavior.Press(KeyAction.SymAction(KeySym(FcitxKeyMapping.FcitxKey_space)))
+    )
+)
+
+class T9DigitKey(
+    label: String,
+    digit: Char,
+    percentWidth: Float = 0.25767f
+) : KeyDef(
+    Appearance.AltText(
+        displayText = label,
+        altText = digit.toString(),
+        textSize = 19.5f,
+        percentWidth = percentWidth,
+        variant = Variant.Normal,
+        altOnTop = true
+    ),
+    setOf(
+        Behavior.Press(KeyAction.FcitxKeyAction(digit.toString())),
+        Behavior.SwipeUp(KeyAction.SymAction(KeySym(FcitxKeyMapping.FcitxKey_KP_0 + (digit - '0')), NumLockState))
+    )
+)
+
+class T9SeparatorKey(
+    percentWidth: Float = 0.25767f
+) : KeyDef(
+    Appearance.AltText(
+        displayText = "@#",
+        altText = "1",
+        textSize = 19.5f,
+        percentWidth = percentWidth,
+        variant = Variant.Normal,
+        viewId = R.id.button_t9_sep,
+        altOnTop = true
+    ),
+    setOf(
+        Behavior.Press(KeyAction.FcitxKeyAction("'")),
+        Behavior.SwipeUp(KeyAction.SymAction(KeySym(FcitxKeyMapping.FcitxKey_KP_1), NumLockState))
     ),
     arrayOf(
-        Popup.Menu(
-            arrayOf(
-                Popup.Menu.Item(
-                    "Emoji", R.drawable.ic_baseline_tag_faces_24, KeyAction.PickerSwitchAction()
-                )
-            )
-        )
+        Popup.Keyboard.Explicit(arrayOf("@", "#", "/", ":", ";", "_", "-", "~"))
+    )
+)
+
+class T9ResetKey(
+    percentWidth: Float = 0.22699f
+) : KeyDef(
+    Appearance.Text(
+        displayText = "重输",
+        textSize = 16.5f,
+        textStyle = Typeface.NORMAL,
+        percentWidth = percentWidth,
+        variant = Variant.Alternative,
+        viewId = R.id.button_t9_reset
     ),
+    setOf(
+        Behavior.Press(KeyAction.ResetComposingAction)
+    )
 )
 
 class ReturnKey(percentWidth: Float = 0.15f) : KeyDef(

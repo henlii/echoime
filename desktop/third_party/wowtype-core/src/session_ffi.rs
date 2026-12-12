@@ -775,6 +775,40 @@ pub unsafe extern "C" fn wowtype_session_set_right_context(
     handle.session.set_right_context(s);
 }
 
+/// 开关九宫格（T9）拼音输入模式。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_session_set_t9(session: *mut WowtypeSession, on: c_int) {
+    let Some(handle) = (unsafe { session.as_mut() }) else {
+        return;
+    };
+    handle.session.set_t9(on != 0);
+}
+
+/// 返回当前 T9 首个未锁定数字段的候选音节列表（`\n` 分隔）。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_session_t9_syllables(
+    session: *mut WowtypeSession,
+) -> *const c_char {
+    let Some(handle) = (unsafe { session.as_mut() }) else {
+        return EMPTY.as_ptr();
+    };
+    let joined = handle.session.t9_syllables().join("\n");
+    handle.text(&joined)
+}
+
+/// 在 T9 左侧音节栏点选一个音节，锁定对应前缀并刷新候选帧。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_session_t9_pick_syllable(
+    session: *mut WowtypeSession,
+    syllable: *const c_char,
+) -> *const WowtypeFrame {
+    let Some(handle) = (unsafe { session.as_mut() }) else {
+        return ptr::null();
+    };
+    let syl = unsafe { arg(syllable) };
+    handle.run("t9_pick_syllable", |s| s.t9_pick_syllable(&syl))
+}
+
 /// 改设置。config 为 NULL 时全用默认。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_configure(

@@ -509,6 +509,12 @@
     <string name="echo_toolbar_pinned_empty">Tap functions below to add to quick bar</string>
     <string name="echo_toolbar_collapse">Collapse panel</string>
     <string name="echo_func_emoji">Emoji</string>
+    <string name="echo_func_layout">26/T9</string>
+    <string name="echo_keyboard_layout">Chinese Keyboard Layout</string>
+    <string name="echo_keyboard_layout_qwerty">26-Key QWERTY</string>
+    <string name="echo_keyboard_layout_t9">9-Key T9</string>
+    <string name="echo_keyboard_layout_switched_qwerty">Switched to 26-Key QWERTY</string>
+    <string name="echo_keyboard_layout_switched_t9">Switched to 9-Key T9</string>
     <string name="echo_func_clipboard">Clipboard</string>
     <string name="echo_func_editing">Edit</string>
     <string name="echo_func_undo">Undo</string>

@@ -19,6 +19,7 @@ import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.echoime.ai.EchoPredictionHistoryStore
 import org.fcitx.fcitx5.android.echoime.rime.EchoDictPackManager
 import org.fcitx.fcitx5.android.echoime.rime.RimeGrammarManager
+import org.fcitx.fcitx5.android.input.keyboard.KeyboardLayoutMode
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
 import org.fcitx.fcitx5.android.ui.main.modified.MySwitchPreference
 import org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute
@@ -35,6 +36,7 @@ class EchoInputDictFragment : PaddingPreferenceFragment() {
     private val voicePrefs get() = AppPrefs.getInstance().echoVoice
     private val predPrefs get() = AppPrefs.getInstance().echoPrediction
 
+    private var layoutPref: Preference? = null
     private var schemaPref: Preference? = null
     private var fuzzyPref: Preference? = null
     private var dictPacksEntryPref: Preference? = null
@@ -45,6 +47,29 @@ class EchoInputDictFragment : PaddingPreferenceFragment() {
         preferenceScreen = preferenceManager.createPreferenceScreen(ctx).apply {
             addCategory("拼音与纠错") {
                 isIconSpaceReserved = false
+                layoutPref = Preference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    setTitle(R.string.echo_keyboard_layout)
+                    setOnPreferenceClickListener { pref ->
+                        val options = KeyboardLayoutMode.entries
+                        val labels = options.map { getString(it.stringRes) }.toTypedArray()
+                        val cur = AppPrefs.getInstance().keyboard.chineseKeyboardLayout.getValue()
+                        val checkedIdx = options.indexOf(cur).coerceAtLeast(0)
+                        AlertDialog.Builder(requireContext())
+                            .setTitle(R.string.echo_keyboard_layout)
+                            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                                val chosen = options[which]
+                                dialog.dismiss()
+                                AppPrefs.getInstance().keyboard.chineseKeyboardLayout.setValue(chosen)
+                                pref.summary = getString(chosen.stringRes)
+                            }
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .show()
+                        true
+                    }
+                }.also { addPreference(it) }
+
                 schemaPref = Preference(ctx).apply {
                     isIconSpaceReserved = false
                     isSingleLineTitle = false
@@ -216,6 +241,7 @@ class EchoInputDictFragment : PaddingPreferenceFragment() {
 
     private fun refreshStatuses() {
         if (!isAdded) return
+        layoutPref?.summary = getString(AppPrefs.getInstance().keyboard.chineseKeyboardLayout.getValue().stringRes)
         val dictEnabled = EchoDictPackManager.enabledCount()
         val dictAuto = AppPrefs.getInstance().internal.dictAutoUpdate.getValue()
         dictPacksEntryPref?.summary =

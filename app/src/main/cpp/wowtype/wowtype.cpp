@@ -728,6 +728,36 @@ void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &confi
         hasSyncedContext_ = true;
         return;
     }
+    if (path == "t9_mode") {
+        const auto *enVal = config.valueByPath("Enabled");
+        bool on = enVal && (*enVal == "1" || *enVal == "true");
+        bool prev = t9Mode_.exchange(on, std::memory_order_acq_rel);
+        if (auto *ic = instance_->mostRecentInputContext()) {
+            auto *state = ic->propertyFor(&factory_);
+            if (state && state->session_) {
+                wowtype_session_set_t9(state->session_, on ? 1 : 0);
+                if (prev != on) {
+                    const WowtypeFrame *frame = wowtype_session_reset(state->session_, 0);
+                    applyFrame(ic, state, frame);
+                }
+            }
+        }
+        return;
+    }
+    if (path == "t9_pick_syllable") {
+        const auto *sylVal = config.valueByPath("Syllable");
+        if (sylVal && !sylVal->empty()) {
+            if (auto *ic = instance_->mostRecentInputContext()) {
+                auto *state = ic->propertyFor(&factory_);
+                if (state && state->session_) {
+                    const WowtypeFrame *frame =
+                            wowtype_session_t9_pick_syllable(state->session_, sylVal->c_str());
+                    applyFrame(ic, state, frame);
+                }
+            }
+        }
+        return;
+    }
     WowtypeEngineHandle *eng = waitEngineReady(5000);
     if (!eng) return;
     std::lock_guard<std::mutex> lk(engineMu_);
@@ -741,6 +771,20 @@ void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &confi
 }
 
 const Configuration *WowTypeEngine::getSubConfig(const std::string &path) const {
+    if (path == "t9_syllables") {
+        std::string items;
+        if (auto *ic = instance_->mostRecentInputContext()) {
+            auto *state = ic->propertyFor(&factory_);
+            if (state && state->session_) {
+                const char *s = wowtype_session_t9_syllables(state->session_);
+                if (s && s[0]) {
+                    items = s;
+                }
+            }
+        }
+        lastT9SyllablesResult_.items.setValue(items);
+        return &lastT9SyllablesResult_;
+    }
     if (path.rfind("associate?", 0) != 0) {
         return nullptr;
     }
@@ -806,6 +850,7 @@ void WowTypeEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
             state->engineAttached_ = true;
         }
     }
+    wowtype_session_set_t9(state->session_, t9Mode_.load(std::memory_order_acquire) ? 1 : 0);
 
     WowtypeKey k{};
     k.size = sizeof(WowtypeKey);

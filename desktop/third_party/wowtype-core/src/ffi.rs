@@ -1351,7 +1351,7 @@ pub extern "C" fn wowtype_abi_version() -> c_int {
 
 /// C 接口版本，和 `wowtype_core.h` 里的 `WOWTYPE_ABI_VERSION_*` 一致（测试会比对）。
 pub const ABI_VERSION_MAJOR: c_int = 1;
-pub const ABI_VERSION_MINOR: c_int = 20;
+pub const ABI_VERSION_MINOR: c_int = 21;
 
 /// WowType 版本号字符串。
 #[no_mangle]
@@ -1408,7 +1408,7 @@ mod tests {
         };
         assert_eq!(read("WOWTYPE_ABI_VERSION_MAJOR"), ABI_VERSION_MAJOR);
         assert_eq!(read("WOWTYPE_ABI_VERSION_MINOR"), ABI_VERSION_MINOR);
-        assert_eq!(wowtype_abi_version(), 1020);
+        assert_eq!(wowtype_abi_version(), 1021);
     }
 
     #[test]

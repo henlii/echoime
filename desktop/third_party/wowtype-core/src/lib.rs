@@ -35,6 +35,7 @@ pub mod stats;
 pub mod stats_ffi;
 pub mod syllable;
 pub mod symbols;
+pub mod t9;
 #[cfg(feature = "sync")]
 pub mod sync_ffi;
 #[cfg(not(feature = "sync"))]
@@ -1538,6 +1539,149 @@ impl Engine {
     /// 可返回错误的版本，供 CLI/FFI 使用。
     pub fn try_input(&self, raw: &str) -> Result<Vec<Candidate>> {
         self.try_input_at(raw, now_ms())
+    }
+
+    /// 九宫格（T9）输入解码，复用全拼的束搜索、双向上下文 NNLM 重排、个人词库与学习历史。
+    pub fn try_t9_input(&self, raw: &str) -> Result<Vec<Candidate>> {
+        self.try_t9_input_at(raw, now_ms())
+    }
+
+    pub fn try_t9_input_at(&self, raw: &str, at_ms: u64) -> Result<Vec<Candidate>> {
+        let display = raw.trim();
+        let normalized = display.to_ascii_lowercase();
+        let Some(full_graph) = crate::t9::build_t9_graph(&normalized, true, false) else {
+            return Ok(Vec::new());
+        };
+        let fuzzy = self.config.fuzzy;
+        let mut merged: Vec<Candidate> = Vec::new();
+        if full_graph.has_complete_path() {
+            merged.extend(self.query_once(&full_graph, at_ms, fuzzy)?);
+        }
+        let need_jianpin = crate::t9::digit_count(&normalized) <= 5 || merged.is_empty();
+        if need_jianpin {
+            if let Some(jp_graph) = crate::t9::build_t9_graph(&normalized, false, true) {
+                if jp_graph.has_complete_path() {
+                    let mut jp_found = self.query_once(&jp_graph, at_ms, fuzzy)?;
+                    jp_found.retain(|c| c.words.iter().all(|w| w.known));
+                    merged.extend(jp_found);
+                }
+            }
+        }
+        let mut result = dedupe_by_text(merged);
+        result.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.text.cmp(&b.text))
+        });
+        result.truncate(self.config.max_candidates.max(1));
+
+        promote_picked(&mut result);
+        self.promote_custom(&mut result);
+        if self.config.traditional {
+            self.apply_traditional(&mut result);
+        }
+        for candidate in &mut result {
+            candidate.consumed = raw.len();
+        }
+        // 句首前缀词候选（例如 64426 中先选「你」消耗 64，剩余 426）
+        let leading = raw.len() - raw.trim_start().len();
+        if self.config.prefix_candidates > 0 && full_graph.len() >= 2 {
+            let fuzzy_view;
+            let lexicon: &dyn Lexicon = if fuzzy {
+                fuzzy_view = FuzzyLexicon::new(
+                    self.lexicon.as_ref(),
+                    self.config.fuzzy_groups,
+                    self.config.fuzzy_penalty,
+                );
+                &fuzzy_view
+            } else {
+                self.lexicon.as_ref()
+            };
+            let words = crate::beam::first_words(
+                &full_graph,
+                lexicon,
+                &self.config.beam,
+                self.config.prefix_candidates,
+            );
+            let prefix: Vec<Candidate> = words
+                .into_iter()
+                .map(|(word, cost)| Candidate {
+                    text: self.shown_text(&word.text),
+                    pinyin: word.pinyin.clone(),
+                    score: -cost,
+                    features: Feature::default(),
+                    consumed: leading + crate::t9::t9_chars_to_bytes(display, word.end),
+                    words: vec![CandidateWord {
+                        text: word.text,
+                        pinyin: word.pinyin,
+                        freq: word.freq,
+                        known: true,
+                    }],
+                })
+                .collect();
+            compose_candidates(&mut result, prefix, self.config.max_candidates.max(1));
+        }
+        // 翻页长尾：补齐首音节常用单字，便于逐字选词
+        if self.config.more_candidates && result.len() < self.config.max_candidates.max(1) {
+            let fuzzy_view;
+            let lexicon: &dyn Lexicon = if fuzzy {
+                fuzzy_view = FuzzyLexicon::new(
+                    self.lexicon.as_ref(),
+                    self.config.fuzzy_groups,
+                    self.config.fuzzy_penalty,
+                );
+                &fuzzy_view
+            } else {
+                self.lexicon.as_ref()
+            };
+            let more = crate::beam::all_first_words(
+                &full_graph,
+                lexicon,
+                &self.config.beam,
+                self.config.max_candidates.max(1),
+            );
+            let max = self.config.max_candidates.max(1);
+            for (word, cost) in more {
+                if result.len() >= max {
+                    break;
+                }
+                let shown = self.shown_text(&word.text);
+                if result.iter().any(|r| r.text == shown) {
+                    continue;
+                }
+                let consumed = if word.end >= full_graph.len() {
+                    raw.len()
+                } else {
+                    leading + crate::t9::t9_chars_to_bytes(display, word.end)
+                };
+                result.push(Candidate {
+                    text: shown,
+                    pinyin: word.pinyin.clone(),
+                    score: -cost,
+                    features: Feature::default(),
+                    consumed,
+                    words: vec![CandidateWord {
+                        text: word.text,
+                        pinyin: word.pinyin,
+                        freq: word.freq,
+                        known: true,
+                    }],
+                });
+            }
+        }
+        if let Ok(mut last) = self.last_words.write() {
+            last.clear();
+            for c in &result {
+                if !is_raw_candidate(c) {
+                    let words: Vec<String> = c.words.iter().map(|w| w.text.clone()).collect();
+                    if self.config.traditional {
+                        last.insert(words.concat(), words.clone());
+                    }
+                    last.insert(c.text.clone(), words);
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn try_input_at(&self, raw: &str, at_ms: u64) -> Result<Vec<Candidate>> {

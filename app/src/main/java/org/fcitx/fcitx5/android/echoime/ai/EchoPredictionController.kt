@@ -300,14 +300,13 @@ class EchoPredictionController :
                 val wowtypeCands = runCatching {
                     val encLeft = URLEncoder.encode(beforeStr, "UTF-8")
                     val encRight = URLEncoder.encode(afterStr, "UTF-8")
-                    var raw: RawConfig? = null
-                    fcitx.runIfReady {
-                        raw = getAddonSubConfig(
+                    val raw = fcitx.runOnReady {
+                        getAddonSubConfig(
                             "wowtype",
                             "associate?limit=8&left=$encLeft&right=$encRight"
                         )
                     }
-                    raw?.findByName("cfg")?.findByName("Items")?.value
+                    raw.findByName("cfg")?.findByName("Items")?.value
                         ?.lines()
                         ?.map { it.trim() }
                         ?.filter { it.isNotEmpty() }

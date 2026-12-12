@@ -89,8 +89,10 @@ private:
     std::string syncedRightContext_;
     bool hasSyncedContext_ = false;
     mutable WowTypeAssociateResult lastAssociateResult_;
+    mutable WowTypeAssociateResult lastT9SyllablesResult_;
 
     std::atomic<bool> traditional_{false};
+    std::atomic<bool> t9Mode_{false};
     int learnedSinceSave_ = 0;
 };
 

@@ -7,4 +7,7 @@
     <item name="button_space" type="id"/>
     <item name="button_punctuation" type="id"/>
     <item name="button_return" type="id"/>
+    <item name="button_t9_sep" type="id"/>
+    <item name="button_t9_reset" type="id"/>
+    <item name="left_sidebar_host" type="id"/>
 </resources>

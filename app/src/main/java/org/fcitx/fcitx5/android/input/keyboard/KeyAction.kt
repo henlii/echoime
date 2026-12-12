@@ -48,4 +48,8 @@ sealed class KeyAction {
     data class VoiceHoldMoveAction(val inCancelZone: Boolean) : KeyAction()
 
     data class VoiceHoldEndAction(val cancel: Boolean) : KeyAction()
+
+    data object ResetComposingAction : KeyAction()
+
+    data class T9PickSyllableAction(val syllable: String) : KeyAction()
 }

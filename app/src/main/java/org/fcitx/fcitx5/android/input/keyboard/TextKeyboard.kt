@@ -81,12 +81,12 @@ class TextKeyboard(
                 BackspaceKey()
             ),
             listOf(
-                SymbolSwitchKey("符", 0.115f, KeyDef.Appearance.Variant.Alternative),
-                LayoutSwitchKey("123", NumberKeyboard.Name, 0.115f, KeyDef.Appearance.Variant.Alternative),
-                PeriodCommaKey(0.10f, KeyDef.Appearance.Variant.Normal),
+                LayoutSwitchKey("123", NumberKeyboard.Name, 0.152f, KeyDef.Appearance.Variant.Alternative, textSize = 16.5f),
+                SymbolSwitchKey("符", 0.098f, KeyDef.Appearance.Variant.Alternative, textSize = 16.5f),
+                PeriodCommaKey(0.097f, KeyDef.Appearance.Variant.Normal),
                 SpaceKey(),
-                LanguageKey(0.12f, KeyDef.Appearance.Variant.Alternative),
-                TextReturnKey(0.205f)
+                LanguageKey(0.110f, KeyDef.Appearance.Variant.Normal),
+                TextReturnKey(0.216f)
             )
         )
     }
@@ -114,8 +114,8 @@ class TextKeyboard(
     private val keepLettersUppercase by AppPrefs.getInstance().keyboard.keepLettersUppercase
 
     init {
-        caps.layoutMarginRight = 0.10f
-        backspace.layoutMarginLeft = 0.10f
+        caps.layoutMarginRight = 0.08f
+        backspace.layoutMarginLeft = 0.08f
         updateLangSwitchKey(showLangSwitchKey.getValue())
         showLangSwitchKey.registerOnChangeListener(showLangSwitchKeyListener)
         updateSpaceAppearance()
@@ -184,25 +184,7 @@ class TextKeyboard(
     }
 
     override fun onReturnDrawableUpdate(returnDrawable: Int) {
-        val (labelRes, isAccent) = when (returnDrawable) {
-            R.drawable.ic_baseline_send_24 -> R.string.echo_return_send to true
-            R.drawable.ic_baseline_search_24 -> R.string.echo_return_search to true
-            R.drawable.ic_baseline_arrow_forward_24 -> R.string.echo_return_go to true
-            R.drawable.ic_baseline_done_24 -> R.string.echo_return_done to true
-            R.drawable.ic_baseline_keyboard_tab_24 -> R.string.echo_return_next to false
-            R.drawable.ic_baseline_keyboard_tab_reverse_24 -> R.string.echo_return_previous to false
-            else -> R.string.echo_return_newline to true
-        }
-        val variant = if (isAccent) {
-            KeyDef.Appearance.Variant.Accent
-        } else {
-            KeyDef.Appearance.Variant.Alternative
-        }
-        `return`.mainText.text = context.getString(labelRes)
-        `return`.mainText.setTextColor(
-            if (isAccent) theme.accentKeyTextColor else theme.altKeyTextColor
-        )
-        `return`.applyKeyBackground(variant)
+        applyWeChatReturnKeyStyle(`return`, returnDrawable, theme, context)
     }
 
     private fun updateSpaceAppearance() {
@@ -227,7 +209,7 @@ class TextKeyboard(
         } else {
             R.drawable.ic_echo_lang_en_24
         }
-        lang.img.imageTintList = ColorStateList.valueOf(theme.altKeyTextColor)
+        lang.img.imageTintList = ColorStateList.valueOf(theme.keyTextColor)
         updatePeriodCommaKey()
         if (capsState != CapsState.None) {
             resetCapsState()

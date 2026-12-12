@@ -16,7 +16,7 @@
  * 删函数或改参数含义时升主版本。外壳启动时用 wowtype_abi_version() 比对主版本。
  * 规则见 docs/ABI.md。 */
 #define WOWTYPE_ABI_VERSION_MAJOR 1
-#define WOWTYPE_ABI_VERSION_MINOR 20
+#define WOWTYPE_ABI_VERSION_MINOR 21
 
 #ifdef __cplusplus
 extern "C" {
@@ -581,6 +581,11 @@ void wowtype_session_set_engine(WowtypeSession *session, WowtypeEngineHandle *en
 /* 同步宿主输入框的光标前后文到会话。 */
 void wowtype_session_set_context(WowtypeSession *session, const char *text);
 void wowtype_session_set_right_context(WowtypeSession *session, const char *text);
+
+/* 九宫格（T9）拼音模式开关、候选首音节列表（\n 分隔）与音节锁定（ABI 1.21）。 */
+void wowtype_session_set_t9(WowtypeSession *session, int on);
+const char *wowtype_session_t9_syllables(WowtypeSession *session);
+const WowtypeFrame *wowtype_session_t9_pick_syllable(WowtypeSession *session, const char *syllable);
 /* 改设置；config 为 NULL 全用默认。 */
 void wowtype_session_configure(WowtypeSession *session, const WowtypeSessionConfig *config);
 /* 现在的编辑区（不处理按键，handled 为 0）。session 为 NULL 时返回 NULL。 */

@@ -10,6 +10,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.FcitxAPI
+import org.fcitx.fcitx5.android.core.RawConfig
 import org.fcitx.fcitx5.android.daemon.launchOnReady
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.echoime.voice.EchoVoiceController
@@ -38,6 +39,8 @@ import org.fcitx.fcitx5.android.input.keyboard.KeyAction.UnicodeAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.VoiceHoldEndAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.VoiceHoldMoveAction
 import org.fcitx.fcitx5.android.input.keyboard.KeyAction.VoiceHoldStartAction
+import org.fcitx.fcitx5.android.input.keyboard.KeyAction.ResetComposingAction
+import org.fcitx.fcitx5.android.input.keyboard.KeyAction.T9PickSyllableAction
 import org.fcitx.fcitx5.android.input.picker.PickerWindow
 import org.fcitx.fcitx5.android.input.wm.InputWindowManager
 import org.fcitx.fcitx5.android.utils.InputMethodUtil
@@ -211,6 +214,16 @@ class CommonKeyActionListener :
                 is VoiceHoldStartAction -> echoVoice.onVoiceHoldStart()
                 is VoiceHoldMoveAction -> echoVoice.onVoiceHoldMove(action.inCancelZone)
                 is VoiceHoldEndAction -> echoVoice.onVoiceHoldEnd(action.cancel)
+                is ResetComposingAction -> service.postFcitxJob {
+                    reset()
+                }
+                is T9PickSyllableAction -> service.postFcitxJob {
+                    setAddonSubConfig(
+                        "wowtype",
+                        "t9_pick_syllable",
+                        RawConfig(arrayOf(RawConfig("Syllable", action.syllable)))
+                    )
+                }
                 else -> {}
             }
         }

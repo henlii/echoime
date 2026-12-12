@@ -777,6 +777,8 @@ pub struct Session<'e> {
     pairs: Vec<Pair>,
     /// 光标后文本（右文），用于句子中间插字/改词时的双向上下文评估。
     right_context: String,
+    /// 九宫格（T9）拼音输入模式（仅在中文模式下把主键盘 2..9 作为 T9 拼音键）。
+    t9: bool,
     /// 这次调用以后外壳要挪的应用光标（frame 取走）。
     cursor_delta: i32,
     /// 这次的退格要外壳连光标后的右标点一起删（frame 取走）。
@@ -806,6 +808,7 @@ impl Default for Session<'_> {
             config: Config::default(),
             context: String::new(),
             right_context: String::new(),
+            t9: false,
             clock: system_time,
             candidates: Vec::new(),
             fresh: false,
@@ -871,6 +874,77 @@ impl<'e> Session<'e> {
             engine: Some(engine),
             ..Self::default()
         }
+    }
+
+    /// 开关九宫格（T9）拼音模式；状态变化且正在组词时清空未上屏输入。
+    pub fn set_t9(&mut self, on: bool) {
+        if self.t9 != on {
+            if self.composing() {
+                self.clear();
+            }
+            self.t9 = on;
+            self.fresh = false;
+        }
+    }
+
+    pub fn is_t9(&self) -> bool {
+        self.t9
+    }
+
+    /// 仅匹配主键盘区 ASCII `'2'..='9'`，绝不拦截小键盘 `KP_0..KP_9`（0xffb0..0xffb9）。
+    fn t9_digit(&self, sym: u32) -> Option<char> {
+        if self.t9 && self.mode == Mode::Chinese && (u32::from(b'2')..=u32::from(b'9')).contains(&sym) {
+            Some(char::from(sym as u8))
+        } else {
+            None
+        }
+    }
+
+    /// 返回当前九键组词首个未锁定数字段的候选音节列表（供左侧音节筛选栏显示）。
+    pub fn t9_syllables(&mut self) -> Vec<String> {
+        if !self.t9 || !self.composing() {
+            return Vec::new();
+        }
+        let Some(engine) = self.engine else {
+            return Vec::new();
+        };
+        let rest = self.remaining().to_owned();
+        let pinyins: Vec<String> = self
+            .candidates()
+            .iter()
+            .take(24)
+            .map(|c| c.pinyin.clone())
+            .collect();
+        crate::t9::leading_syllables(&rest, &pinyins, engine.lexicon().as_ref())
+    }
+
+    /// 在九键左侧音节栏点选一个音节，锁定当前首个未锁定数字段的前缀。
+    pub fn t9_pick_syllable(&mut self, syllable: &str) -> Frame {
+        self.last_choice = None;
+        let syl = syllable.trim().to_ascii_lowercase();
+        if !self.t9 || !self.composing() || syl.is_empty() {
+            return self.frame(false);
+        }
+        let code = crate::t9::encode_syllable(&syl);
+        if code.is_empty() {
+            return self.frame(false);
+        }
+        let rest_start = self.rest_start();
+        let rest = &self.input[rest_start..];
+        let Some((span_start, span_end)) = crate::t9::first_digit_span(rest) else {
+            return self.frame(false);
+        };
+        let digits = &rest[span_start..span_end];
+        if !digits.starts_with(&code) {
+            return self.frame(false);
+        }
+        let replace_start = rest_start + span_start;
+        let replace_end = replace_start + code.len();
+        let replacement = format!("{syl}'");
+        self.input.replace_range(replace_start..replace_end, &replacement);
+        self.caret = None;
+        self.fresh = false;
+        self.frame(true)
     }
 
     /// 换引擎（外壳的词库在后台载入好了）。
@@ -1501,6 +1575,11 @@ impl<'e> Session<'e> {
             && char::from_u32(sym).is_some_and(|c| c.is_ascii_graphic())
         {
             return self.english_key(key);
+        }
+        // 九宫格（T9）中文模式：主键盘 2..9 直接进组词，不走符号/数字直出
+        if let Some(d) = self.t9_digit(sym) {
+            self.push_input(d);
+            return true;
         }
         // 打拼音途中的隔音符（xi'an）下面单独处理；打五笔码时它是标点
         if let Some(c) = visible_symbol(sym).filter(|&c| !(c == '\'' && self.composing() && !self.wubi_code())) {
@@ -2626,7 +2705,15 @@ impl<'e> Session<'e> {
                         self.pop_selection();
                     }
                 } else if !self.pop_selection() {
-                    self.input.pop();
+                    if self.t9 {
+                        if let Some(unlocked) = crate::t9::unlock_trailing_syllable(&self.input) {
+                            self.input = unlocked;
+                        } else {
+                            self.input.pop();
+                        }
+                    } else {
+                        self.input.pop();
+                    }
                 }
                 self.fresh = false;
                 if self.input.is_empty() {
@@ -2685,13 +2772,15 @@ impl<'e> Session<'e> {
             }
             return None;
         }
-        if let Some(digit) = key.digit() {
-            // 数字按当前页选词
-            let (start, len) = self.page_range(n);
-            if (1..=len).contains(&digit) {
-                self.choose_now(start + digit - 1);
+        if self.t9_digit(sym).is_none() {
+            if let Some(digit) = key.digit() {
+                // 数字按当前页选词
+                let (start, len) = self.page_range(n);
+                if (1..=len).contains(&digit) {
+                    self.choose_now(start + digit - 1);
+                }
+                return Some(true);
             }
-            return Some(true);
         }
         if sym == keysym::SEMICOLON && self.semicolon_is_key() {
             // 微软、搜狗、紫光双拼用分号当 ing：等第二个键时分号进编辑区，不当标点
@@ -3482,7 +3571,11 @@ impl<'e> Session<'e> {
         let context = self.context.clone() + &self.selected_text();
         engine.set_context(utf8_tail(&context, CONTEXT_BYTES));
         engine.set_right_context(utf8_head(&self.right_context, RIGHT_CONTEXT_BYTES));
-        let Ok(found) = engine.try_input(pinyin) else {
+        let Ok(found) = (if self.t9 {
+            engine.try_t9_input(pinyin)
+        } else {
+            engine.try_input(pinyin)
+        }) else {
             return Vec::new();
         };
         let mut all: Vec<Candidate> = found
@@ -3662,6 +3755,14 @@ impl<'e> Session<'e> {
                     .filter(|shown| !shown.is_empty())
                     .unwrap_or(input);
             }
+        }
+        if self.t9 {
+            let full = self
+                .candidates()
+                .iter()
+                .find(|c| c.consumed >= input.len() && !c.pinyin.is_empty())
+                .map(|c| c.pinyin.replace(' ', "'"));
+            return full.unwrap_or(input);
         }
         let full = self
             .candidates()

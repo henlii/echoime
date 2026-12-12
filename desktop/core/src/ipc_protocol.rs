@@ -101,6 +101,12 @@ pub enum IpcRequest {
         session_id: u64,
         keycode: i32,
         mask: i32,
+        #[serde(default)]
+        has_surrounding: bool,
+        #[serde(default)]
+        left_context: String,
+        #[serde(default)]
+        right_context: String,
     },
     CommitComposition {
         session_id: u64,
@@ -231,6 +237,9 @@ mod tests {
             session_id: 42,
             keycode: 0x61,
             mask: 0,
+            has_surrounding: true,
+            left_context: "我把".to_string(),
+            right_context: "寄出去了".to_string(),
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &req).unwrap();

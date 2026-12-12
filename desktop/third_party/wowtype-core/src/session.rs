@@ -653,10 +653,13 @@ impl Candidate {
 /// 读本地时间的函数（测试里换成固定时间）。
 pub type Clock = fn() -> Option<LocalTime>;
 
-/// 选了开头的词以后，拿已上屏的字 + 已选的词当上文，最多这么多字节。
-const CONTEXT_BYTES: usize = 24;
-/// 会话自己记的上文最多留几个字（排序用的上文、学搭配都只看最后几个字）。
-const CONTEXT_CHARS: usize = 20;
+/// 选了开头的词以后，拿已上屏的字 + 已选的词当上文，最多这么多字节（256 个 UTF-8 汉字，
+/// 供 NNLM 按句末/32 字块对齐稳定 KV 缓存）。
+const CONTEXT_BYTES: usize = 768;
+/// 会话自己记的上文最多留几个字。
+const CONTEXT_CHARS: usize = 160;
+/// 传给引擎的右文（光标后文本）最多这么多字节（24 个 UTF-8 汉字）。
+const RIGHT_CONTEXT_BYTES: usize = 72;
 /// emoji 推荐插在第几个（首选和次选后面）。
 const EMOJI_SLOT: usize = 2;
 /// 五笔的逐码提示最多列几个（只打一码时以它开头的有四五千条，列多了没用）。
@@ -772,6 +775,8 @@ pub struct Session<'e> {
     /// 自动配对补上、还没跳过的右标点，外面的在前（可以套着：（“”））。光标一直在最后一个的右半边前面；
     /// 光标可能挪走了（方向键、回车、快捷键、失去焦点、重置）就清空。
     pairs: Vec<Pair>,
+    /// 光标后文本（右文），用于句子中间插字/改词时的双向上下文评估。
+    right_context: String,
     /// 这次调用以后外壳要挪的应用光标（frame 取走）。
     cursor_delta: i32,
     /// 这次的退格要外壳连光标后的右标点一起删（frame 取走）。
@@ -800,6 +805,7 @@ impl Default for Session<'_> {
             engine: None,
             config: Config::default(),
             context: String::new(),
+            right_context: String::new(),
             clock: system_time,
             candidates: Vec::new(),
             fresh: false,
@@ -905,6 +911,15 @@ impl<'e> Session<'e> {
         if self.context != text {
             self.context.clear();
             self.context.push_str(text);
+            self.fresh = false;
+        }
+    }
+
+    /// 光标后的文本（右文），用于句子中间插字/改词时的双向上下文重排。
+    pub fn set_right_context(&mut self, text: &str) {
+        if self.right_context != text {
+            self.right_context.clear();
+            self.right_context.push_str(text);
             self.fresh = false;
         }
     }
@@ -3466,6 +3481,7 @@ impl<'e> Session<'e> {
         // 已经选了开头的词时，把它当上文，剩下的部分排序更准
         let context = self.context.clone() + &self.selected_text();
         engine.set_context(utf8_tail(&context, CONTEXT_BYTES));
+        engine.set_right_context(utf8_head(&self.right_context, RIGHT_CONTEXT_BYTES));
         let Ok(found) = engine.try_input(pinyin) else {
             return Vec::new();
         };
@@ -4107,6 +4123,17 @@ fn utf8_tail(text: &str, max_bytes: usize) -> &str {
         start += 1;
     }
     &text[start..]
+}
+
+fn utf8_head(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// 本地时间（日期时间候选用）。

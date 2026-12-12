@@ -17,11 +17,13 @@ import org.fcitx.fcitx5.android.core.CapabilityFlag
 import org.fcitx.fcitx5.android.core.CapabilityFlags
 import org.fcitx.fcitx5.android.core.FcitxEvent
 import org.fcitx.fcitx5.android.core.InputMethodEntry
+import org.fcitx.fcitx5.android.core.RawConfig
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent
 import org.fcitx.fcitx5.android.input.broadcast.InputBroadcastReceiver
 import org.fcitx.fcitx5.android.input.candidates.horizontal.HorizontalCandidateComponent
+import org.fcitx.fcitx5.android.input.dependency.fcitx
 import org.fcitx.fcitx5.android.input.dependency.inputMethodService
 import org.fcitx.fcitx5.android.input.keyboard.KeyboardWindow
 import org.fcitx.fcitx5.android.input.wm.InputWindow
@@ -32,6 +34,7 @@ import org.mechdancer.dependency.manager.managedHandler
 import org.mechdancer.dependency.manager.must
 import splitties.bitflags.hasFlag
 import timber.log.Timber
+import java.net.URLEncoder
 
 /**
  * EchoIME 四层综合短句预测控制器：
@@ -46,11 +49,12 @@ class EchoPredictionController :
     InputBroadcastReceiver {
 
     private val service by manager.inputMethodService()
+    private val fcitx by manager.fcitx()
     private val horizontalCandidate: HorizontalCandidateComponent by manager.must()
     private val kawaiiBar: KawaiiBarComponent by manager.must()
 
     private val prefs = AppPrefs.getInstance()
-    private val localPredictionEnabled by prefs.keyboard.localPrediction
+    private val localPredictionEnabled by prefs.echoPrediction.localPrediction
     private val predPrefs get() = prefs.echoPrediction
     private val voicePrefs get() = prefs.echoVoice
 
@@ -99,9 +103,43 @@ class EchoPredictionController :
         lastRecordedDraftHash = 0
         dismissedRawBefore = null
         clearPredictions()
+        syncSurroundingContextFromEditor(forceClear = isPasswordOrSensitive || isPrivateMode)
     }
 
     private var lastObservedBefore: String = ""
+    private var lastSyncedLeft: String? = null
+    private var lastSyncedRight: String? = null
+
+    private fun pushSurroundingContext(left: String, right: String) {
+        if (left == lastSyncedLeft && right == lastSyncedRight) return
+        lastSyncedLeft = left
+        lastSyncedRight = right
+        service.lifecycleScope.launch {
+            runCatching {
+                fcitx.runIfReady {
+                    setAddonSubConfig(
+                        "wowtype",
+                        "context",
+                        RawConfig(arrayOf(RawConfig("Left", left), RawConfig("Right", right)))
+                    )
+                }
+            }
+        }
+    }
+
+    private fun syncSurroundingContextFromEditor(forceClear: Boolean = false) {
+        if (forceClear || isPasswordOrSensitive || isPrivateMode) {
+            pushSurroundingContext("", "")
+            return
+        }
+        if (!preeditEmpty) return
+        val ic = service.currentInputConnection ?: return
+        val left = runCatching { ic.getTextBeforeCursor(CONTEXT_FETCH_CHARS, 0)?.toString().orEmpty() }
+            .getOrDefault("")
+        val right = runCatching { ic.getTextAfterCursor(AFTER_FETCH_CHARS, 0)?.toString().orEmpty() }
+            .getOrDefault("")
+        pushSurroundingContext(left, right)
+    }
 
     override fun onImeUpdate(ime: InputMethodEntry) {
         val isLatinSubMode = ime.subMode.label.equals("Latin", ignoreCase = true) ||
@@ -123,8 +161,11 @@ class EchoPredictionController :
         preeditEmpty = empty
         if (!empty) {
             clearPredictions()
-        } else if (wasComposing && canPredict()) {
-            schedulePredict(POST_COMMIT_DELAY_MS)
+        } else {
+            syncSurroundingContextFromEditor()
+            if (wasComposing && canPredict()) {
+                schedulePredict(POST_COMMIT_DELAY_MS)
+            }
         }
     }
 
@@ -155,8 +196,10 @@ class EchoPredictionController :
     override fun onSelectionUpdate(start: Int, end: Int) {
         if (start != end) {
             clearPredictions()
+            syncSurroundingContextFromEditor()
             return
         }
+        syncSurroundingContextFromEditor()
         if (!canPredict()) {
             clearPredictions()
             return
@@ -199,6 +242,11 @@ class EchoPredictionController :
             val after = runCatching { ic.getTextAfterCursor(AFTER_FETCH_CHARS, 0) }.getOrNull()
 
             val beforeStr = before?.toString().orEmpty()
+            val afterStr = after?.toString().orEmpty()
+            pushSurroundingContext(
+                if (isPasswordOrSensitive || isPrivateMode) "" else beforeStr,
+                if (isPasswordOrSensitive || isPrivateMode) "" else afterStr
+            )
             val isBackspaceShrink = beforeStr.isNotEmpty() &&
                 lastObservedBefore.startsWith(beforeStr) &&
                 beforeStr.length < lastObservedBefore.length
@@ -249,7 +297,25 @@ class EchoPredictionController :
                     emptyList()
                 }
                 val colloquial = EchoColloquialPhraseBank.predict(ctx, maxResults = 2)
-                val libime = if (ctx.trailingPunctuation == TrailingPunctuation.NONE && ctx.currentClause.isNotEmpty()) {
+                val wowtypeCands = runCatching {
+                    val encLeft = URLEncoder.encode(beforeStr, "UTF-8")
+                    val encRight = URLEncoder.encode(afterStr, "UTF-8")
+                    var raw: RawConfig? = null
+                    fcitx.runIfReady {
+                        raw = getAddonSubConfig(
+                            "wowtype",
+                            "associate?limit=8&left=$encLeft&right=$encRight"
+                        )
+                    }
+                    raw?.findByName("cfg")?.findByName("Items")?.value
+                        ?.lines()
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotEmpty() }
+                        .orEmpty()
+                }.getOrDefault(emptyList())
+                val libime = if (wowtypeCands.isNotEmpty()) {
+                    wowtypeCands
+                } else if (ctx.trailingPunctuation == TrailingPunctuation.NONE && ctx.currentClause.isNotEmpty()) {
                     EchoLocalPredictor.predict(
                         context = ctx.currentClause,
                         afterPunctuation = false,
@@ -525,7 +591,7 @@ class EchoPredictionController :
     )
 
     companion object {
-        private const val CONTEXT_FETCH_CHARS = 120
+        private const val CONTEXT_FETCH_CHARS = 160
         private const val AFTER_FETCH_CHARS = 24
         private const val MAX_PREDICTIONS = 10
         private const val POST_COMMIT_DELAY_MS = 45L

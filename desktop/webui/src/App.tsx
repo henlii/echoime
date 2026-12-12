@@ -611,7 +611,7 @@ export default function App() {
     badge?: boolean;
   }[] = [
     { id: "appearance", label: "常用与外观", icon: Palette },
-    { id: "input", label: "输入与常用语", icon: Sparkles },
+    { id: "input", label: "输入与词库", icon: Sparkles },
     { id: "models", label: "模型配置", icon: Cpu },
     { id: "voice", label: "语音与快捷键", icon: Mic },
     { id: "ai", label: "AI 助手", icon: Wand2 },

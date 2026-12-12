@@ -41,7 +41,6 @@ import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelManager
 import org.fcitx.fcitx5.android.echoime.ai.EchoOnlineEndpointKind
 import org.fcitx.fcitx5.android.echoime.ai.EchoOnlinePresetStore
 import org.fcitx.fcitx5.android.echoime.ai.EchoPredictionHistoryStore
-import org.fcitx.fcitx5.android.echoime.rime.RimeGrammarManager
 import org.fcitx.fcitx5.android.echoime.voice.EchoOfflineAsrClient
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
 import org.fcitx.fcitx5.android.ui.main.modified.MySwitchPreference
@@ -58,7 +57,6 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
 
     private val voicePrefs get() = AppPrefs.getInstance().echoVoice
     private val predPrefs get() = AppPrefs.getInstance().echoPrediction
-    private val keyboardPrefs get() = AppPrefs.getInstance().keyboard
 
     private var micPermPref: Preference? = null
     private var asrModePref: Preference? = null
@@ -71,8 +69,6 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
     private var cloudPredModelPref: Preference? = null
     private var cloudPredClipboardPref: MySwitchPreference? = null
     private var cloudPredDebouncePref: EditTextPreference? = null
-    private var predHistoryClearPref: Preference? = null
-    private var dictPacksEntryPref: Preference? = null
 
     private val requestMicLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -199,149 +195,7 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                 }.also { addPreference(it) }
             }
 
-            addHelpCategory(R.string.echo_pred_category, EchoHelpCatalog.SMART_PREDICTION) {
-                Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    title = "拼音方案"
-                    val currentId = RimeGrammarManager.readActiveSchema()
-                    summary = RimeGrammarManager.SUPPORTED_SCHEMAS.firstOrNull { it.id == currentId }?.label ?: "全拼（雾凇词库）"
-                    setOnPreferenceClickListener { pref ->
-                        val options = RimeGrammarManager.SUPPORTED_SCHEMAS
-                        val labels = options.map { it.label }.toTypedArray()
-                        val cur = RimeGrammarManager.readActiveSchema()
-                        val checkedIdx = options.indexOfFirst { it.id == cur }.coerceAtLeast(0)
-                        AlertDialog.Builder(ctx)
-                            .setTitle("选择拼音方案")
-                            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
-                                val chosen = options[which]
-                                dialog.dismiss()
-                                pref.summary = chosen.label
-                                viewLifecycleOwner.lifecycleScope.launch {
-                                    val fuzzy = withContext(Dispatchers.IO) { RimeGrammarManager.readFuzzyFlags() }
-                                    val res = withContext(Dispatchers.IO) {
-                                        RimeGrammarManager.applySchemaAndFuzzyAndDeploy(chosen.id, fuzzy)
-                                    }
-                                    if (res.isSuccess) {
-                                        ctx.toast("已切换为 ${chosen.label}")
-                                    } else {
-                                        ctx.toast("切换方案失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
-                                    }
-                                }
-                            }
-                            .setNegativeButton(android.R.string.cancel, null)
-                            .show()
-                        true
-                    }
-                }.also { addPreference(it) }
-
-                Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    title = "模糊音设置"
-                    val initCount = RimeGrammarManager.readFuzzyFlags().size
-                    summary = if (initCount == 0) "未开启" else "已开启 $initCount 组模糊音"
-                    setOnPreferenceClickListener { pref ->
-                        val pairs = RimeGrammarManager.FUZZY_PAIRS
-                        val labels = pairs.map { it.label }.toTypedArray()
-                        val curSet = RimeGrammarManager.readFuzzyFlags().toMutableSet()
-                        val checked = BooleanArray(pairs.size) { pairs[it].key in curSet }
-                        AlertDialog.Builder(ctx)
-                            .setTitle("模糊音设置")
-                            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                                if (isChecked) curSet.add(pairs[which].key) else curSet.remove(pairs[which].key)
-                            }
-                            .setPositiveButton(android.R.string.ok) { _, _ ->
-                                pref.summary = if (curSet.isEmpty()) "未开启" else "已开启 ${curSet.size} 组模糊音"
-                                viewLifecycleOwner.lifecycleScope.launch {
-                                    val schema = withContext(Dispatchers.IO) { RimeGrammarManager.readActiveSchema() }
-                                    val res = withContext(Dispatchers.IO) {
-                                        RimeGrammarManager.applySchemaAndFuzzyAndDeploy(schema, curSet)
-                                    }
-                                    if (res.isSuccess) {
-                                        ctx.toast("模糊音设置已生效")
-                                    } else {
-                                        ctx.toast("保存模糊音失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
-                                    }
-                                }
-                            }
-                            .setNegativeButton(android.R.string.cancel, null)
-                            .show()
-                        true
-                    }
-                }.also { addPreference(it) }
-
-                dictPacksEntryPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    title = "分类词库"
-                    setOnPreferenceClickListener {
-                        findNavController().navigate(SettingsRoute.EchoDictPacks)
-                        true
-                    }
-                }.also { addPreference(it) }
-
-                MySwitchPreference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    title = "智能拼写纠错"
-                    summary = "支持邻键误触、错序与漏打，默认开启"
-                    isChecked = voicePrefs.spellingCorrectionEnabled.getValue()
-                    setOnPreferenceChangeListener { _, newValue ->
-                        val enabled = newValue as? Boolean ?: return@setOnPreferenceChangeListener false
-                        voicePrefs.spellingCorrectionEnabled.setValue(enabled)
-                        viewLifecycleOwner.lifecycleScope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                RimeGrammarManager.setSpellingCorrectionAndDeploy(enabled)
-                            }
-                            if (res.isSuccess) {
-                                ctx.toast(if (enabled) "已开启智能拼写纠错" else "已关闭智能拼写纠错")
-                            } else {
-                                ctx.toast("更新拼写纠错失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
-                            }
-                        }
-                        true
-                    }
-                }.also { addPreference(it) }
-                addSwitchPref(
-                    title = R.string.echo_local_prediction,
-                    summary = R.string.echo_local_prediction_summary,
-                    pref = keyboardPrefs.localPrediction
-                )
-                addSwitchPref(
-                    title = R.string.echo_pred_history_enabled,
-                    summary = R.string.echo_pred_history_enabled_summary,
-                    pref = predPrefs.historyLearningEnabled
-                ) {
-                    refreshStatuses()
-                }
-                predHistoryClearPref = Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSingleLineTitle = false
-                    setTitle(R.string.echo_pred_history_clear)
-                    setOnPreferenceClickListener {
-                        AlertDialog.Builder(ctx)
-                            .setTitle(R.string.echo_pred_history_clear)
-                            .setMessage(R.string.echo_pred_history_clear_confirm)
-                            .setPositiveButton(android.R.string.ok) { _, _ ->
-                                viewLifecycleOwner.lifecycleScope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        EchoPredictionHistoryStore.getInstance(ctx).clearAll()
-                                    }
-                                    refreshStatuses()
-                                    ctx.toast(R.string.echo_pred_history_cleared_toast)
-                                }
-                            }
-                            .setNegativeButton(android.R.string.cancel, null)
-                            .show()
-                        true
-                    }
-                }.also { addPreference(it) }
-                addSwitchPref(
-                    title = R.string.echo_pred_clipboard_enabled,
-                    summary = R.string.echo_pred_clipboard_enabled_summary,
-                    pref = predPrefs.clipboardAssistEnabled
-                )
+            addHelpCategory(R.string.echo_cloud_pred_category, EchoHelpCatalog.SMART_PREDICTION) {
                 addSwitchPref(
                     title = R.string.echo_pred_cloud_enabled,
                     summary = R.string.echo_pred_cloud_enabled_summary,
@@ -413,10 +267,6 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
         val customAiCount = EchoAiActionStore.loadCustom(voicePrefs).size
         customAiActionsPref?.summary = getString(R.string.echo_ai_custom_actions_summary, customAiCount)
 
-        val dictEnabled = org.fcitx.fcitx5.android.echoime.rime.EchoDictPackManager.enabledCount()
-        val dictAuto = AppPrefs.getInstance().internal.dictAutoUpdate.getValue()
-        dictPacksEntryPref?.summary = "已启用 $dictEnabled 个分类 · ${if (dictAuto) "自动更新" else "手动更新"}"
-
         val hasWork = voicePrefs.styleProfileWork.getValue().isNotBlank()
         val hasCasual = voicePrefs.styleProfileCasual.getValue().isNotBlank()
         styleProfilePref?.summary = when {
@@ -441,23 +291,12 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
         val ctx = context ?: return
         if (view == null) return
         viewLifecycleOwner.lifecycleScope.launch {
-            val (phrases, transitions, activeAsr) = withContext(Dispatchers.IO) {
-                val (p, t) = EchoPredictionHistoryStore.getInstance(ctx).stats()
-                val active = EchoOfflineModelManager.resolveActiveAsrModel(ctx)?.first
-                Triple(p, t, active)
+            val activeAsr = withContext(Dispatchers.IO) {
+                EchoOfflineModelManager.resolveActiveAsrModel(ctx)?.first
             }
-            if (isAdded) {
-                predHistoryClearPref?.isVisible =
-                    predPrefs.historyLearningEnabled.getValue() || phrases > 0 || transitions > 0
-                predHistoryClearPref?.summary = getString(
-                    R.string.echo_pred_history_stats_summary,
-                    phrases,
-                    transitions
-                )
-                if (voicePrefs.asrEngineMode.getValue() == "offline") {
-                    activeAsrTargetPref?.summary = activeAsr?.displayName
-                        ?: getString(R.string.echo_voice_offline_model_none)
-                }
+            if (isAdded && voicePrefs.asrEngineMode.getValue() == "offline") {
+                activeAsrTargetPref?.summary = activeAsr?.displayName
+                    ?: getString(R.string.echo_voice_offline_model_none)
             }
         }
     }

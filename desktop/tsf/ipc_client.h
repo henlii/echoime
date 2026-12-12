@@ -30,7 +30,11 @@ class IpcClient {
   bool StartSession(const std::string& app_name);
   void EndSession();
 
-  IpcKeyReply ProcessKey(int32_t keycode, int32_t mask);
+  IpcKeyReply ProcessKey(int32_t keycode,
+                         int32_t mask,
+                         bool has_surrounding = false,
+                         const std::string& left_context = "",
+                         const std::string& right_context = "");
   IpcKeyReply CommitComposition();
   IpcKeyReply ClearComposition();
   bool FocusIn(bool inline_preedit);

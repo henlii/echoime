@@ -84,6 +84,7 @@ class EchoImeTsf : public ITfTextInputProcessorEx,
   bool IsAsciiMode() const { return ipc_.is_ascii_mode(); }
   void ApplyKeyReplyInSession(TfEditCookie ec, ITfContext* ctx, const echoime::IpcKeyReply& reply);
   void QueryCaretInSession(TfEditCookie ec, ITfContext* ctx, ITfContextView* view);
+  void ReadSurroundingInSession(TfEditCookie ec, ITfContext* ctx);
   void EndCompositionInSession(TfEditCookie ec, ITfContext* ctx, ITfComposition* comp, bool clear_text);
 
  private:
@@ -121,6 +122,10 @@ class EchoImeTsf : public ITfTextInputProcessorEx,
   bool test_key_down_pending_ = false;
   bool test_key_up_pending_ = false;
   BYTE key_state_[256] = {0};
+
+  std::string cached_left_ctx_;
+  std::string cached_right_ctx_;
+  bool has_cached_surrounding_ = false;
 
   echoime::IpcClient ipc_;
 };

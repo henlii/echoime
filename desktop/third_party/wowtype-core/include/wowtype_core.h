@@ -159,8 +159,11 @@ int wowtype_engine_record_selection(WowtypeEngineHandle *engine, const char *wor
 int wowtype_engine_record_selection_ex(WowtypeEngineHandle *engine,
                                        const char *word, const char *pinyin);
 
-/* 设置光标前文本，参与上下文 bigram 特征。返回 0 成功，-1 失败。 */
+/* 设置光标前文本，参与上下文 bigram 与神经语言模型特征。返回 0 成功，-1 失败。 */
 int wowtype_engine_set_context(WowtypeEngineHandle *engine, const char *text);
+
+/* 设置光标后文本（右文），参与双向上下文重排。返回 0 成功，-1 失败。 */
+int wowtype_engine_set_right_context(WowtypeEngineHandle *engine, const char *text);
 
 /* 用户词库 */
 int wowtype_engine_add_user_word(WowtypeEngineHandle *engine, const char *pinyin,
@@ -207,6 +210,13 @@ WowtypeCandidates *wowtype_engine_input(WowtypeEngineHandle *engine, const char 
 WowtypeCandidates *wowtype_engine_predict_next(const WowtypeEngineHandle *engine,
                                                const char *prev_word,
                                                size_t limit);
+
+/* 结合光标前文（before）与光标后文（right）的神经联想预测；结果用 wowtype_candidates_free 释放。 */
+WowtypeCandidates *wowtype_engine_associate(const WowtypeEngineHandle *engine,
+                                            const char *before,
+                                            const char *just,
+                                            const char *right,
+                                            size_t limit);
 
 /* 候选数量。 */
 size_t wowtype_candidates_len(const WowtypeCandidates *candidates);
@@ -567,6 +577,10 @@ WowtypeSession *wowtype_session_new(WowtypeEngineHandle *engine, const WowtypeSe
 void wowtype_session_free(WowtypeSession *session);
 /* 换引擎，可以传 NULL。 */
 void wowtype_session_set_engine(WowtypeSession *session, WowtypeEngineHandle *engine);
+
+/* 同步宿主输入框的光标前后文到会话。 */
+void wowtype_session_set_context(WowtypeSession *session, const char *text);
+void wowtype_session_set_right_context(WowtypeSession *session, const char *text);
 /* 改设置；config 为 NULL 全用默认。 */
 void wowtype_session_configure(WowtypeSession *session, const WowtypeSessionConfig *config);
 /* 现在的编辑区（不处理按键，handled 为 0）。session 为 NULL 时返回 NULL。 */

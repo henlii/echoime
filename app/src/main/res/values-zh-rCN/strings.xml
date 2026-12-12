@@ -653,10 +653,13 @@
     <string name="echo_home_chip_voice_offline">离线端侧</string>
     <string name="echo_home_chip_sync_on">云同步已开</string>
     <string name="echo_home_chip_sync_off">云同步未开</string>
-    <string name="echo_home_cat_appearance">外观与输入</string>
+    <string name="echo_home_cat_appearance">输入与外观</string>
     <string name="echo_home_cat_voice_ai">语音与 AI 模型</string>
     <string name="echo_home_cat_sync">跨端协同</string>
+    <string name="echo_home_cat_system">高级与关于</string>
     <string name="echo_home_cat_engine">输入引擎与高级</string>
+    <string name="echo_input_dict">输入与词库</string>
+    <string name="echo_cloud_pred_category">云端 AI 预测</string>
     <string name="echo_home_sum_keyboard">26 键布局、滑移光标、按键震动与高度</string>
     <string name="echo_home_sum_candidates">候选栏样式、智能联想与分页</string>
     <string name="echo_home_sum_symbol">表情、符号与常用短语</string>

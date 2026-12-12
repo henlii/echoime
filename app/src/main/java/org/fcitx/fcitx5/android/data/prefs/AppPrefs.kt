@@ -359,13 +359,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             expandedCandidateGridSpanCountLandscape = secondary
         }
 
-        val localPrediction = switch(
-            R.string.echo_local_prediction,
-            "echo_local_prediction",
-            true,
-            summary = R.string.echo_local_prediction_summary
-        )
-
     }
 
     inner class Candidates :
@@ -533,6 +526,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
     }
 
     inner class EchoPrediction : ManagedPreferenceInternal(sharedPreferences) {
+        val localPrediction = bool("echo_local_prediction", true)
         val historyLearningEnabled = bool("echo_pred_history_enabled", true)
         val clipboardAssistEnabled = bool("echo_pred_clipboard_enabled", true)
         val cloudPredictionEnabled = bool("echo_pred_cloud_enabled", false)

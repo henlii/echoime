@@ -21,6 +21,7 @@ import org.fcitx.fcitx5.android.data.quickphrase.QuickPhrase
 import org.fcitx.fcitx5.android.echoime.ui.EchoAdvancedHubFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoAiSettingsFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoDictPacksFragment
+import org.fcitx.fcitx5.android.echoime.ui.EchoInputDictFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoOfflineModelsFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoOnboardingFragment
 import org.fcitx.fcitx5.android.echoime.ui.EchoOnlineModelsFragment
@@ -108,6 +109,9 @@ sealed class SettingsRoute : Parcelable {
 
     @Serializable
     data object EchoDictPacks : SettingsRoute()
+
+    @Serializable
+    data object EchoInputDict : SettingsRoute()
 
     @Serializable
     data object Symbol : SettingsRoute()
@@ -271,6 +275,9 @@ sealed class SettingsRoute : Parcelable {
             }
             fragment<EchoDictPacksFragment, EchoDictPacks> {
                 label = "分类词库"
+            }
+            fragment<EchoInputDictFragment, EchoInputDict> {
+                label = ctx.getString(R.string.echo_input_dict)
             }
             fragment<SymbolSettingsFragment, Symbol> {
                 label = ctx.getString(R.string.emoji_and_symbols)

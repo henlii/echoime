@@ -26,7 +26,7 @@ const K_RELEASE_MASK: i32 = 1 << 30;
 const CTRL_L_KEYSYM: u32 = 0xffe3;
 const CTRL_R_KEYSYM: u32 = 0xffe4;
 const SHIFT_TAP_MAX_MS: u64 = 500;
-const MAX_CONTEXT_CHARS: usize = 32;
+const MAX_CONTEXT_CHARS: usize = 160;
 const SAVE_EVERY_COMMITS: u32 = 5;
 const SAVE_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -505,8 +505,9 @@ impl WowTypeEngine {
             let _ = fs::copy(&history_tsv, self_sync_dir.join("echoime_wowtype.history.tsv"));
         }
 
-        // 合并其他设备目录的 WowType 词库与 Android Rime *.userdb.txt
-        let mut merged_any = false;
+        // 合并其他设备目录的 WowType 词库与输入习惯（若他机尚未升级 WowType 则兼容导入 *.userdb.txt）
+        let mut merged_user = false;
+        let mut merged_hist = false;
         if let Ok(entries) = fs::read_dir(&self.sync_dir) {
             for entry in entries.flatten() {
                 let dir = entry.path();
@@ -520,10 +521,15 @@ impl WowTypeEngine {
                     continue;
                 }
                 let peer_tsv = dir.join("echoime_wowtype.user.tsv");
-                if peer_tsv.is_file() && merge_wowtype_user_tsv(eng, &peer_tsv) > 0 {
-                    merged_any = true;
-                }
-                if let Ok(files) = fs::read_dir(&dir) {
+                let peer_hist = dir.join("echoime_wowtype.history.tsv");
+                if peer_tsv.is_file() {
+                    if merge_wowtype_user_tsv(eng, &peer_tsv) > 0 {
+                        merged_user = true;
+                    }
+                    if peer_hist.is_file() && eng.load_history(&peer_hist).unwrap_or(0) > 0 {
+                        merged_hist = true;
+                    }
+                } else if let Ok(files) = fs::read_dir(&dir) {
                     for f in files.flatten() {
                         let p = f.path();
                         if p.is_file()
@@ -532,7 +538,7 @@ impl WowTypeEngine {
                                 .is_some_and(|n| n.ends_with(".userdb.txt"))
                         {
                             if import_rime_userdb_file(eng, &p) > 0 {
-                                merged_any = true;
+                                merged_user = true;
                             }
                         }
                     }
@@ -540,8 +546,11 @@ impl WowTypeEngine {
             }
         }
 
-        if merged_any {
+        if merged_user {
             let _ = eng.save_user_dict(&user_tsv);
+        }
+        if merged_hist {
+            let _ = eng.save_history(&history_tsv);
         }
         Ok(())
     }
@@ -772,6 +781,26 @@ impl ImeBackend for WowTypeEngine {
         self.sessions.contains_key(&session_id)
     }
 
+    fn update_surrounding_context(&mut self, session_id: u64, left: &str, right: &str) {
+        let Some(st) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        if !st.session.input().is_empty() {
+            return;
+        }
+        let char_count = left.chars().count();
+        st.context_tail = if char_count > MAX_CONTEXT_CHARS {
+            left.chars().skip(char_count - MAX_CONTEXT_CHARS).collect()
+        } else {
+            left.to_string()
+        };
+        st.session.set_context(&st.context_tail);
+        st.session.set_right_context(right);
+        let eng = unsafe { self.engine.as_ref() };
+        eng.set_context(&st.context_tail);
+        eng.set_right_context(right);
+    }
+
     fn process_key(&mut self, session_id: u64, keycode: i32, mask: i32) -> KeyProcessOutput {
         if !self.sessions.contains_key(&session_id) {
             return KeyProcessOutput::default();
@@ -945,9 +974,13 @@ impl ImeBackend for WowTypeEngine {
         let frame = {
             let st = self.sessions.get_mut(&session_id).unwrap();
             let f = st.session.key(&key);
-            if !f.handled
-                && !release
-                && ((mods & (modifier::CTRL | modifier::ALT | modifier::SUPER)) != 0
+            if !f.handled && !release {
+                if (mods & (modifier::CTRL | modifier::ALT | modifier::SUPER)) == 0
+                    && sym == keysym::BACKSPACE
+                {
+                    st.context_tail.pop();
+                    st.session.set_context(&st.context_tail);
+                } else if (mods & (modifier::CTRL | modifier::ALT | modifier::SUPER)) != 0
                     || matches!(
                         sym,
                         keysym::RETURN
@@ -961,10 +994,12 @@ impl ImeBackend for WowTypeEngine {
                             | keysym::HOME
                             | keysym::END
                             | keysym::DELETE
-                    ))
-            {
-                st.context_tail.clear();
-                st.session.set_context("");
+                    )
+                {
+                    st.context_tail.clear();
+                    st.session.set_context("");
+                    st.session.set_right_context("");
+                }
             }
             f
         };
@@ -1261,6 +1296,9 @@ mod tests {
                 session_id: sid,
                 keycode: ch as i32,
                 mask: 0,
+                has_surrounding: false,
+                left_context: String::new(),
+                right_context: String::new(),
             });
             if let IpcResponse::KeyResult { context, .. } = resp {
                 last = context;
@@ -1357,6 +1395,9 @@ mod tests {
             session_id: sid,
             keycode: 0x20,
             mask: 0,
+            has_surrounding: false,
+            left_context: String::new(),
+            right_context: String::new(),
         });
         match resp {
             IpcResponse::KeyResult { eaten, commit, .. } => {
@@ -1420,11 +1461,17 @@ mod tests {
             session_id: sid,
             keycode: keysym::SHIFT_L as i32,
             mask: modifier::SHIFT as i32,
+            has_surrounding: false,
+            left_context: String::new(),
+            right_context: String::new(),
         });
         let (resp, _) = router.handle(IpcRequest::ProcessKey {
             session_id: sid,
             keycode: keysym::SHIFT_L as i32,
             mask: K_RELEASE_MASK,
+            has_surrounding: false,
+            left_context: String::new(),
+            right_context: String::new(),
         });
         match resp {
             IpcResponse::KeyResult { status, .. } => {

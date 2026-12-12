@@ -296,14 +296,27 @@ static IpcKeyReply ParseKeyReply(const std::string& resp, bool& ascii_out) {
   return r;
 }
 
-IpcKeyReply IpcClient::ProcessKey(int32_t keycode, int32_t mask) {
+IpcKeyReply IpcClient::ProcessKey(int32_t keycode,
+                                  int32_t mask,
+                                  bool has_surrounding,
+                                  const std::string& left_context,
+                                  const std::string& right_context) {
   if (session_id_ == 0 && !StartSession("")) return {};
-  char buf[160];
-  std::snprintf(buf, sizeof(buf),
-                "{\"cmd\":\"process_key\",\"session_id\":%llu,\"keycode\":%d,\"mask\":%d}",
+  char head[160];
+  std::snprintf(head, sizeof(head),
+                "{\"cmd\":\"process_key\",\"session_id\":%llu,\"keycode\":%d,\"mask\":%d",
                 static_cast<unsigned long long>(session_id_), keycode, mask);
+  std::string req(head);
+  if (has_surrounding) {
+    req += ",\"has_surrounding\":true,\"left_context\":\"";
+    req += EscapeJson(left_context);
+    req += "\",\"right_context\":\"";
+    req += EscapeJson(right_context);
+    req += "\"";
+  }
+  req.push_back('}');
   std::string resp;
-  if (!SendAndRecv(buf, resp)) return {};
+  if (!SendAndRecv(req, resp)) return {};
   return ParseKeyReply(resp, is_ascii_mode_);
 }
 

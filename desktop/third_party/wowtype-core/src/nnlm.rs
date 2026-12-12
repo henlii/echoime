@@ -28,10 +28,13 @@ const LAYERS: usize = 3;
 pub const UNK: u32 = 1;
 pub const BOS: u32 = 2;
 
-/// 上下文最多取光标前多少个字。
-const MAX_CONTEXT: usize = 24;
+/// 上下文最多取光标前多少个字（与块式截断配合，保证前缀 KV 缓存高命中）。
+const MAX_CONTEXT: usize = 96;
+/// 块式截断保留下限与步长（`KEEP_MIN + STRIDE == MAX_CONTEXT`）。
+const CONTEXT_KEEP_MIN: usize = 64;
+const CONTEXT_STRIDE: usize = 32;
 /// 前缀缓存最多存多少个状态（每个约 7 KB）。
-const CACHE_CAP: usize = 6000;
+const CACHE_CAP: usize = 8000;
 
 struct Layer {
     ln1_g: Vec<f32>,
@@ -257,15 +260,67 @@ impl Nnlm {
         self.vocab.contains_key(&ch)
     }
 
-    /// 光标前的文本转成编号前缀：`<s>` + 最后至多 24 个字。遇到换行就从换行后开始。
+    /// 光标前的文本转成编号前缀：`<s>` + 至多 96 个字。
+    /// 保留跨行语境（换行归一为 `。`），超长时优先按句末标点或 32 字块对齐截断以稳定前缀 KV 缓存。
     pub fn context_tokens(&self, context: &str) -> Vec<u32> {
-        let tail = context.rsplit('\n').next().unwrap_or("").trim_start();
-        let chars: Vec<char> = tail.chars().filter(|c| !c.is_whitespace()).collect();
-        let start = chars.len().saturating_sub(MAX_CONTEXT);
-        let mut out = Vec::with_capacity(chars.len() - start + 1);
+        let mut chars: Vec<char> = Vec::with_capacity(context.chars().count().min(256));
+        let mut pending_break = false;
+        for ch in context.chars() {
+            if ch == '\n' || ch == '\r' {
+                if !chars.is_empty() {
+                    pending_break = true;
+                }
+                continue;
+            }
+            if ch.is_whitespace() {
+                continue;
+            }
+            if pending_break {
+                pending_break = false;
+                if let Some(&prev) = chars.last() {
+                    if !matches!(
+                        prev,
+                        '。' | '！' | '？' | '；' | '，' | '：' | '.' | '!' | '?' | ';' | ',' | ':'
+                    ) {
+                        chars.push('。');
+                    }
+                }
+            }
+            chars.push(ch);
+        }
+        let n = chars.len();
+        let start = if n <= MAX_CONTEXT {
+            0
+        } else {
+            let win_start = n - MAX_CONTEXT;
+            let win_end = n - CONTEXT_STRIDE;
+            if let Some(rel) = chars[win_start..win_end]
+                .iter()
+                .position(|&c| matches!(c, '。' | '！' | '？' | '!' | '?'))
+            {
+                win_start + rel + 1
+            } else {
+                ((n - CONTEXT_KEEP_MIN) / CONTEXT_STRIDE) * CONTEXT_STRIDE
+            }
+        };
+        let mut out = Vec::with_capacity(n - start + 1);
         out.push(BOS);
         out.extend(chars[start..].iter().map(|&c| self.token(c)));
         out
+    }
+
+    /// 光标后文本（右文）转成编号：仅取当前行首部至多 `max_chars` 个非空白字。
+    pub fn right_context_tokens(&self, right: &str, max_chars: usize) -> Vec<u32> {
+        if max_chars == 0 || right.is_empty() {
+            return Vec::new();
+        }
+        let first_line = right.split(['\n', '\r']).next().unwrap_or("");
+        first_line
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .take(max_chars)
+            .map(|c| self.token(c))
+            .collect()
     }
 
     /// log P(text | prefix)，逐字相加（自然对数）。prefix 必须以 `<s>` 开头。
@@ -299,6 +354,98 @@ impl Nnlm {
             .collect();
         let refs: Vec<&[u32]> = tokens.iter().map(Vec::as_slice).collect();
         self.score_tokens_many(prefix, &refs)
+    }
+
+    /// 结合右文（光标后文本）联合打分，分别返回 `(left_sum, right_sum)`，
+    /// 供候选重排与联想分别按需加权/归一化；单次批量前向复用同一份 KV 缓存。
+    pub fn score_many_split_right(
+        &self,
+        prefix: &[u32],
+        texts: &[&str],
+        right_tokens: &[u32],
+    ) -> Vec<(f64, f64)> {
+        if right_tokens.is_empty() {
+            return self
+                .score_many(prefix, texts)
+                .into_iter()
+                .map(|l| (l, 0.0))
+                .collect();
+        }
+        let mut out = vec![(0.0f64, 0.0f64); texts.len()];
+        let mut combined: Vec<(usize, usize, Vec<u32>)> = Vec::with_capacity(texts.len());
+        let mut seqs: Vec<(usize, Vec<u32>)> = Vec::with_capacity(texts.len());
+        for (i, text) in texts.iter().enumerate() {
+            let mut toks: Vec<u32> = text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .map(|c| self.token(c))
+                .collect();
+            let cand_len = toks.len();
+            if prefix.is_empty() || cand_len == 0 {
+                continue;
+            }
+            toks.extend_from_slice(right_tokens);
+            let mut seq: Vec<u32> = prefix.to_vec();
+            let over = (seq.len() + toks.len()).saturating_sub(MAX_POS);
+            if over > 0 {
+                let keep = seq.len().saturating_sub(over).max(1);
+                let cut = seq.len() - keep;
+                seq.drain(1..1 + cut.min(seq.len() - 1));
+                if seq.len() + toks.len() > MAX_POS {
+                    continue;
+                }
+            }
+            seq.extend_from_slice(&toks[..toks.len() - 1]);
+            let idx = combined.len();
+            combined.push((i, cand_len, toks));
+            seqs.push((idx, seq));
+        }
+        if seqs.is_empty() {
+            return out;
+        }
+        let Ok(mut cache) = self.cache.lock() else {
+            return out;
+        };
+        cache.clock += 1;
+        let all: Vec<&[u32]> = seqs.iter().map(|(_, s)| s.as_slice()).collect();
+        self.ensure_many(&mut cache, &all);
+        for (idx, seq) in &seqs {
+            let (out_i, cand_len, ref toks) = combined[*idx];
+            let base = seq.len() + 1 - toks.len();
+            let mut left_sum = 0.0f64;
+            let mut right_sum = 0.0f64;
+            for (j, &tok) in toks.iter().enumerate() {
+                let state = cache.states.get(&seq[..base + j]).expect("刚算过");
+                let lp = (self.logit(tok, &state.y) - state.lse) as f64;
+                if j < cand_len {
+                    left_sum += lp;
+                } else {
+                    right_sum += lp;
+                }
+            }
+            out[out_i] = (left_sum, right_sum);
+        }
+        if cache.states.len() > CACHE_CAP {
+            cache.evict();
+        }
+        out
+    }
+
+    /// 结合右文（光标后文本）联合打分：`log P(text | prefix) + right_weight * log P(right | prefix + text)`。
+    pub fn score_many_with_right(
+        &self,
+        prefix: &[u32],
+        texts: &[&str],
+        right_tokens: &[u32],
+        right_weight: f64,
+    ) -> Vec<f64> {
+        if right_tokens.is_empty() || right_weight <= 0.0 {
+            return self.score_many(prefix, texts);
+        }
+        self.score_many_split_right(prefix, texts, right_tokens)
+            .into_iter()
+            .map(|(l, r)| l + right_weight * r)
+            .collect()
     }
 
     fn score_tokens_many(&self, prefix: &[u32], texts: &[&[u32]]) -> Vec<f64> {
@@ -371,6 +518,9 @@ impl Nnlm {
 
     /// 下一个字的 log 概率分布里最大的几个（调试用）。
     pub fn top_next(&self, prefix: &[u32], k: usize) -> Vec<(char, f32)> {
+        if prefix.is_empty() || prefix.len() >= MAX_POS || k == 0 {
+            return Vec::new();
+        }
         let Ok(mut cache) = self.cache.lock() else {
             return Vec::new();
         };
@@ -1048,5 +1198,41 @@ mod tests {
         m.cache.lock().unwrap().states.clear();
         let fresh = m.score(&ctx, "一起去吃饭");
         assert!((first - fresh).abs() < 1e-4);
+    }
+
+    #[test]
+    fn context_tokens_preserves_cross_line_and_anchors_cache() {
+        let model = Nnlm::from_bytes(&random_wtnn()).unwrap();
+        let multi = model.context_tokens("我说\n你好");
+        assert!(multi.len() >= 5, "should keep tokens across newline: {multi:?}");
+        // 超长文本按 32 字块对齐截断，连续新增 1..20 字时前缀起点保持稳定
+        let base: String = "我说你好".repeat(25); // 100 chars > 96
+        let t1 = model.context_tokens(&base);
+        let t2 = model.context_tokens(&format!("{base}你"));
+        assert!(t1.len() <= MAX_CONTEXT + 1);
+        assert!(t2.len() <= MAX_CONTEXT + 1);
+        assert_eq!(t1[..], t2[..t1.len()], "prefix should stay anchored for KV cache hit");
+    }
+
+    #[test]
+    fn score_many_with_right_matches_separate_scores() {
+        let model = Nnlm::from_bytes(&random_wtnn()).unwrap();
+        let prefix = model.context_tokens("我说");
+        let right = model.right_context_tokens("你好\n忽略", 6);
+        assert_eq!(right.len(), 2);
+        let combined = model.score_many_with_right(&prefix, &["你", "我"], &right, 0.7);
+        for (i, cand) in ["你", "我"].iter().enumerate() {
+            let left_s = model.score(&prefix, cand);
+            let mut full_prefix = prefix.clone();
+            full_prefix.extend(cand.chars().map(|c| model.token(c)));
+            let right_s = model.score(&full_prefix, "你好");
+            let expected = left_s + 0.7 * right_s;
+            assert!(
+                (combined[i] - expected).abs() < 1e-4,
+                "cand={cand}: got {} expected {}",
+                combined[i],
+                expected
+            );
+        }
     }
 }

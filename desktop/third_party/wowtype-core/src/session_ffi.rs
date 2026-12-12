@@ -741,6 +741,40 @@ pub unsafe extern "C" fn wowtype_session_set_engine(
     }
 }
 
+/// 同步宿主输入框的光标前文（左文）到会话。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_session_set_context(
+    session: *mut WowtypeSession,
+    text: *const c_char,
+) {
+    let Some(handle) = (unsafe { session.as_mut() }) else {
+        return;
+    };
+    let s = if text.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
+    };
+    handle.session.set_context(s);
+}
+
+/// 同步宿主输入框的光标后文（右文）到会话。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_session_set_right_context(
+    session: *mut WowtypeSession,
+    text: *const c_char,
+) {
+    let Some(handle) = (unsafe { session.as_mut() }) else {
+        return;
+    };
+    let s = if text.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
+    };
+    handle.session.set_right_context(s);
+}
+
 /// 改设置。config 为 NULL 时全用默认。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_configure(

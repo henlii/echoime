@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include <fcitx-config/configuration.h>
 #include <fcitx/action.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
@@ -22,6 +23,9 @@
 #include "wowtype_core.h"
 
 namespace fcitx {
+
+FCITX_CONFIGURATION(WowTypeAssociateResult,
+                    Option<std::string> items{this, "Items", "Items", ""};);
 
 class Instance;
 class WowTypeEngine;
@@ -47,6 +51,7 @@ public:
     void reset(const InputMethodEntry &entry, InputContextEvent &event) override;
     void save() override;
     void setSubConfig(const std::string &path, const RawConfig &config) override;
+    const Configuration *getSubConfig(const std::string &path) const override;
 
     void chooseCandidate(InputContext *ic, size_t globalIndex);
     void forgetCandidate(InputContext *ic, size_t globalIndex);
@@ -74,11 +79,16 @@ private:
     std::string userDir_;
     std::string rimeDir_;
 
-    std::mutex engineMu_;
+    mutable std::mutex engineMu_;
     std::condition_variable engineCv_;
     WowtypeEngineHandle *engine_ = nullptr;
     bool loadFinished_ = false;
     std::thread loaderThread_;
+
+    std::string syncedLeftContext_;
+    std::string syncedRightContext_;
+    bool hasSyncedContext_ = false;
+    mutable WowTypeAssociateResult lastAssociateResult_;
 
     std::atomic<bool> traditional_{false};
     int learnedSinceSave_ = 0;

@@ -653,10 +653,13 @@
     <string name="echo_home_chip_voice_offline">Offline Voice</string>
     <string name="echo_home_chip_sync_on">Sync On</string>
     <string name="echo_home_chip_sync_off">Sync Off</string>
-    <string name="echo_home_cat_appearance">Appearance &amp; Input</string>
+    <string name="echo_home_cat_appearance">Input &amp; Appearance</string>
     <string name="echo_home_cat_voice_ai">Voice &amp; AI Models</string>
     <string name="echo_home_cat_sync">Cross-Device Sync</string>
+    <string name="echo_home_cat_system">Advanced &amp; About</string>
     <string name="echo_home_cat_engine">Engine &amp; Advanced</string>
+    <string name="echo_input_dict">Input &amp; Dictionaries</string>
+    <string name="echo_cloud_pred_category">Cloud AI Prediction</string>
     <string name="echo_home_sum_keyboard">26-key layout, swipe cursor, haptics &amp; height</string>
     <string name="echo_home_sum_candidates">Candidate bar style, suggestions &amp; paging</string>
     <string name="echo_home_sum_symbol">Emoji, symbols &amp; quick phrases</string>

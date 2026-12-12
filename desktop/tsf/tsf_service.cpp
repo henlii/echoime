@@ -12,7 +12,7 @@ namespace {
 
 class LambdaEditSession : public ITfEditSession {
  public:
-  enum class Mode { ApplyReply, QueryCaret, EndComp };
+  enum class Mode { ApplyReply, QueryCaret, QuerySurrounding, EndComp };
 
   LambdaEditSession(EchoImeTsf* svc, ITfContext* ctx, Mode mode)
       : svc_(svc), ctx_(ctx), mode_(mode) {
@@ -50,6 +50,9 @@ class LambdaEditSession : public ITfEditSession {
         break;
       case Mode::QueryCaret:
         if (view) svc_->QueryCaretInSession(ec, ctx_.Get(), view.Get());
+        break;
+      case Mode::QuerySurrounding:
+        svc_->ReadSurroundingInSession(ec, ctx_.Get());
         break;
       case Mode::EndComp:
         svc_->EndCompositionInSession(ec, ctx_.Get(), comp.Get(), clear_text);
@@ -255,6 +258,9 @@ STDMETHODIMP EchoImeTsf::OnInitDocumentMgr(ITfDocumentMgr*) { return S_OK; }
 STDMETHODIMP EchoImeTsf::OnUninitDocumentMgr(ITfDocumentMgr*) { return S_OK; }
 
 STDMETHODIMP EchoImeTsf::OnSetFocus(ITfDocumentMgr* pDocMgrFocus, ITfDocumentMgr*) {
+  cached_left_ctx_.clear();
+  cached_right_ctx_.clear();
+  has_cached_surrounding_ = false;
   InitTextEditSink(pDocMgrFocus);
   if (pDocMgrFocus) {
     ipc_.FocusIn(true);
@@ -288,6 +294,9 @@ STDMETHODIMP EchoImeTsf::OnEndEdit(ITfContext* pic, TfEditCookie ecReadOnly, ITf
       }
     }
   }
+  if (!composition_) {
+    ReadSurroundingInSession(ecReadOnly, pic);
+  }
   return S_OK;
 }
 
@@ -302,6 +311,9 @@ STDMETHODIMP EchoImeTsf::OnSetFocus(BOOL fForeground) {
   if (fForeground) {
     ipc_.FocusIn(true);
   } else {
+    cached_left_ctx_.clear();
+    cached_right_ctx_.clear();
+    has_cached_surrounding_ = false;
     ipc_.FocusOut();
     if (text_edit_ctx_) AbortComposition(text_edit_ctx_.Get());
   }
@@ -316,8 +328,18 @@ void EchoImeTsf::ProcessKey(ITfContext* pContext, WPARAM wParam, LPARAM lParam, 
     return;
   }
 
+  // 非组合态按下键时，若尚未拿到当前输入框的前后文，尝试一次只读同步会话读取（宿主拒绝时自动回退）
+  if (pContext && !composition_ && !has_cached_surrounding_ && (ke.mask & (1 << 30)) == 0) {
+    auto* ses = new LambdaEditSession(this, pContext, LambdaEditSession::Mode::QuerySurrounding);
+    HRESULT hr = S_OK;
+    pContext->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READ, &hr);
+    ses->Release();
+  }
+
   bool prev_ascii = ipc_.is_ascii_mode();
-  echoime::IpcKeyReply reply = ipc_.ProcessKey(ke.keycode, ke.mask);
+  bool send_surrounding = !composition_ && has_cached_surrounding_;
+  echoime::IpcKeyReply reply = ipc_.ProcessKey(
+      ke.keycode, ke.mask, send_surrounding, cached_left_ctx_, cached_right_ctx_);
   if (!reply.ok) {
     return;
   }
@@ -394,6 +416,9 @@ STDMETHODIMP EchoImeTsf::OnSetThreadFocus() {
 }
 
 STDMETHODIMP EchoImeTsf::OnKillThreadFocus() {
+  cached_left_ctx_.clear();
+  cached_right_ctx_.clear();
+  has_cached_surrounding_ = false;
   ipc_.FocusOut();
   return S_OK;
 }
@@ -500,6 +525,10 @@ void EchoImeTsf::ApplyKeyReplyInSession(TfEditCookie ec, ITfContext* ctx, const 
     ComPtr<ITfComposition> old = composition_;
     EndCompositionInSession(ec, ctx, old.Get(), true);
   }
+
+  if (!reply.is_composing && !composition_) {
+    ReadSurroundingInSession(ec, ctx);
+  }
 }
 
 void EchoImeTsf::EndCompositionInSession(TfEditCookie ec, ITfContext* ctx, ITfComposition* comp, bool clear_text) {
@@ -552,6 +581,66 @@ void EchoImeTsf::QueryCaretInSession(TfEditCookie ec, ITfContext* ctx, ITfContex
       }
     }
     ReportCaretRect(rc);
+  }
+  if (!composition_) {
+    ReadSurroundingInSession(ec, ctx);
+  }
+}
+
+void EchoImeTsf::ReadSurroundingInSession(TfEditCookie ec, ITfContext* ctx) {
+  if (!ctx) return;
+  HWND focus = GetFocus();
+  if (focus && (GetWindowLongW(focus, GWL_STYLE) & ES_PASSWORD) != 0) {
+    cached_left_ctx_.clear();
+    cached_right_ctx_.clear();
+    has_cached_surrounding_ = true;
+    return;
+  }
+  ComPtr<ITfRange> anchor;
+  if (composition_ && composition_->GetRange(anchor.Put()) == S_OK && anchor) {
+    // 使用当前组合区间作为锚点
+  } else {
+    TF_SELECTION sel{};
+    ULONG fetched = 0;
+    if (ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched) != S_OK || fetched != 1 ||
+        !sel.range) {
+      return;
+    }
+    anchor.Attach(sel.range);
+  }
+  if (!anchor) return;
+
+  auto read_range_utf8 = [&](ITfRange* rng, LONG delta, bool is_left, std::string& out) -> bool {
+    ComPtr<ITfRange> r;
+    if (FAILED(rng->Clone(r.Put())) || !r) return false;
+    if (FAILED(r->Collapse(ec, is_left ? TF_ANCHOR_START : TF_ANCHOR_END))) return false;
+    LONG shifted = 0;
+    HRESULT shr = is_left ? r->ShiftStart(ec, delta, &shifted, nullptr)
+                          : r->ShiftEnd(ec, delta, &shifted, nullptr);
+    if (FAILED(shr)) return false;
+    WCHAR wbuf[168] = {0};
+    ULONG cap = is_left ? 160 : 24;
+    ULONG got = 0;
+    if (FAILED(r->GetText(ec, 0, wbuf, cap, &got))) return false;
+    std::wstring clean;
+    clean.reserve(got);
+    for (ULONG i = 0; i < got; ++i) {
+      if (wbuf[i] != 0xFFFC && wbuf[i] != L'\0') {
+        clean.push_back(wbuf[i]);
+      }
+    }
+    out = echoime::WideToUtf8(clean);
+    return true;
+  };
+
+  std::string left;
+  std::string right;
+  bool ok_l = read_range_utf8(anchor.Get(), -160, true, left);
+  bool ok_r = read_range_utf8(anchor.Get(), 24, false, right);
+  if (ok_l || ok_r) {
+    if (ok_l) cached_left_ctx_ = std::move(left);
+    if (ok_r) cached_right_ctx_ = std::move(right);
+    has_cached_surrounding_ = true;
   }
 }
 

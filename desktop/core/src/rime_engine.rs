@@ -28,6 +28,7 @@ pub trait ImeBackend {
     fn create_session(&mut self, app_name: &str) -> Result<(u64, ImeStatus), String>;
     fn destroy_session(&mut self, session_id: u64);
     fn has_session(&self, session_id: u64) -> bool;
+    fn update_surrounding_context(&mut self, _session_id: u64, _left: &str, _right: &str) {}
     fn process_key(&mut self, session_id: u64, keycode: i32, mask: i32) -> KeyProcessOutput;
     fn commit_composition(&mut self, session_id: u64) -> KeyProcessOutput;
     fn clear_composition(&mut self, session_id: u64) -> KeyProcessOutput;
@@ -344,8 +345,15 @@ impl<B: ImeBackend> IpcRouter<B> {
                 session_id,
                 keycode,
                 mask,
+                has_surrounding,
+                left_context,
+                right_context,
             } => {
                 self.focused_session = Some(session_id);
+                if has_surrounding {
+                    self.backend
+                        .update_surrounding_context(session_id, &left_context, &right_context);
+                }
                 let out = self.backend.process_key(session_id, keycode, mask);
                 let commit = self.apply_commit_spacing(session_id, out.commit);
                 if !out.eaten && (mask & 0x4000_0000) == 0 {
@@ -1636,6 +1644,9 @@ mod tests {
                 session_id: sid,
                 keycode: ch as i32,
                 mask: 0,
+                has_surrounding: false,
+                left_context: String::new(),
+                right_context: String::new(),
             });
             last_ev = ev;
         }

@@ -153,6 +153,17 @@ const ASSOCIATE_POOL: usize = 2000;
 const ASSOCIATE_RESCORE: usize = 12;
 /// 字级模型认为「下一个字是这个词的第一个字」的 log 概率低于这个（约 1/400）就不拿来联想（学到的搭配不受限）。
 const ASSOCIATE_MIN_LOGPROB: f64 = -6.0;
+/// 候选重排时纳入联合打分的右文（光标后文本）最大字数与权重。
+const MAX_RIGHT_SCORE_CHARS: usize = 3;
+const RIGHT_CONTEXT_WEIGHT: f64 = 0.9;
+const RIGHT_RERANK_TOP: usize = 4;
+const ASSOCIATE_RIGHT_WEIGHT: f64 = 0.5;
+const ASSOCIATE_RIGHT_RESCORE: usize = 6;
+/// 标点后的高频自然衔接候选种子（20 个核心词，兼顾准确度与低延迟）。
+const POST_PUNCT_SEEDS: &[&str] = &[
+    "但是", "所以", "不过", "而且", "因为", "然后", "还有", "如果", "其实", "我觉得",
+    "我们", "现在", "今天", "明天", "可以", "应该", "还是", "没关系", "好的", "谢谢",
+];
 
 fn associable(word: &str) -> bool {
     let n = word.chars().count();
@@ -184,7 +195,7 @@ impl Default for EngineConfig {
             typo_correction: true,
             prefix_candidates: 16,
             more_candidates: true,
-            nnlm_rerank: 8,
+            nnlm_rerank: 10,
         }
     }
 }
@@ -220,8 +231,10 @@ pub struct Engine {
     config: EngineConfig,
     /// 用户选词历史：候选文本 -> (次数, 上次时间)。
     history: RwLock<HashMap<String, HistoryEntry>>,
-    /// 光标前已上屏的文本，用于上下文 bigram 特征。
+    /// 光标前已上屏的文本，用于上下文 bigram 与神经语言模型特征。
     context: RwLock<String>,
+    /// 光标后文本（右文），用于句子中间插字/改词时的双向上下文重排与联想去重。
+    right_context: RwLock<String>,
     /// 用户学到的词搭配（上一个词 -> 这个词）。
     pairs: RwLock<UserPairs>,
     /// 最近一次选的词的最后一个词；光标前的文本以它结尾时，下一个词和它组成搭配。
@@ -261,6 +274,7 @@ impl Engine {
             config: EngineConfig::default(),
             history: RwLock::new(HashMap::new()),
             context: RwLock::new(String::new()),
+            right_context: RwLock::new(String::new()),
             pairs: RwLock::new(UserPairs::default()),
             last_word: RwLock::new(String::new()),
             last_words: RwLock::new(HashMap::new()),
@@ -318,6 +332,21 @@ impl Engine {
 
     pub fn context(&self) -> String {
         self.context.read().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// 设置光标后的文本（右文），用于句子中间输入时的双向上下文评估。
+    pub fn set_right_context(&self, text: &str) {
+        if let Ok(mut slot) = self.right_context.write() {
+            slot.clear();
+            slot.push_str(text);
+        }
+    }
+
+    pub fn right_context(&self) -> String {
+        self.right_context
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_default()
     }
 
     /// 记录一次选词，用于历史特征。时间戳取当前时间。
@@ -1302,25 +1331,98 @@ impl Engine {
 
     /// 上屏以后的联想（会话用）：before 是光标前已上屏的字（末尾是刚上屏的 just），返回最多 limit 个
     /// 常跟在后面的词（词库里的写法）。
-    ///
-    /// 按上文末尾的词查 [`Engine::predict_next`]：先试最近一次选的词（光标前正好以它结尾），再试末尾 4、3、2、1 个字，
-    /// 用第一个查得到的（短的字查出来的多半接不上，不拿来凑数）。去掉标点、符号、单个字母，和刚上屏的一样的。
     pub fn associate(&self, before: &str, just: &str, limit: usize) -> Vec<String> {
+        self.associate_with_right(before, just, "", limit)
+    }
+
+    /// 结合光标前文（before）与光标后文（right）的下一词联想：
+    /// - 自动过滤已出现在右文开头的重复词；
+    /// - 标点后由 NNLM 结合完整前文对高频衔接词重排；
+    /// - 句中由用户搭配 + 词级 LM 召回，再经 NNLM 结合左右文联合打分，不足时由 NNLM top_next 补齐。
+    pub fn associate_with_right(
+        &self,
+        before: &str,
+        just: &str,
+        right: &str,
+        limit: usize,
+    ) -> Vec<String> {
+        if limit == 0 || before.trim().is_empty() {
+            return Vec::new();
+        }
+        let right_head: String = right
+            .split(['\n', '\r'])
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .take(12)
+            .collect();
+        let not_dup_right = |word: &str| -> bool {
+            if right_head.is_empty() {
+                return true;
+            }
+            !right_head.starts_with(word)
+        };
+        let just_plain = self.lexicon_form(just);
+        let nnlm = self.nnlm.read().ok().and_then(|m| m.clone());
+        let right_tokens = nnlm
+            .as_ref()
+            .map(|m| m.right_context_tokens(&right_head, MAX_RIGHT_SCORE_CHARS))
+            .unwrap_or_default();
+
+        // 1. 标点后承接预测：由 NNLM 结合完整前文（含标点）对自然衔接种子打分
+        let trimmed_before = before.trim_end();
+        let ends_with_punct = trimmed_before.chars().last().is_some_and(|c| {
+            matches!(
+                c,
+                '，' | '、' | '；' | '：' | '。' | '！' | '？' | ',' | ';' | ':' | '.' | '!' | '?'
+            )
+        });
+        if ends_with_punct {
+            let before_no_punct = trimmed_before.trim_end_matches(|c: char| {
+                matches!(
+                    c,
+                    '，' | '、' | '；' | '：' | '。' | '！' | '？' | ',' | ';' | ':' | '.' | '!' | '?'
+                ) || c.is_whitespace()
+            });
+            let mut pool: Vec<String> = POST_PUNCT_SEEDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .filter(|w| not_dup_right(w) && !before_no_punct.ends_with(w.as_str()))
+                .collect();
+            if let Some(model) = &nnlm {
+                let context = model.context_tokens(trimmed_before);
+                let texts: Vec<&str> = pool.iter().map(String::as_str).collect();
+                let split = model.score_many_split_right(&context, &texts, &right_tokens);
+                let mut scored: Vec<(String, f64)> = pool
+                    .into_iter()
+                    .zip(split)
+                    .map(|(w, (l, r))| {
+                        let n = w.chars().count().max(1) as f64;
+                        (w, l / n.sqrt() + ASSOCIATE_RIGHT_WEIGHT * r)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                scored.truncate(limit);
+                return scored.into_iter().map(|(w, _)| w).collect();
+            }
+            pool.truncate(limit);
+            return pool;
+        }
+
         let mut keys: Vec<String> = Vec::new();
         if let Ok(last) = self.last_word.read() {
             if !last.is_empty() && before.ends_with(&self.shown_text(&last)) {
                 keys.push(last.clone());
             }
         }
-        let chars: Vec<char> = before.chars().collect();
+        let chars: Vec<char> = trimmed_before.chars().collect();
         for n in (1..=chars.len().min(4)).rev() {
             let tail: String = chars[chars.len() - n..].iter().collect();
             if !keys.contains(&tail) {
                 keys.push(tail);
             }
         }
-        let just_plain = self.lexicon_form(just);
-        let nnlm = self.nnlm.read().ok().and_then(|m| m.clone());
         let learned: Vec<String> = self
             .pairs
             .read()
@@ -1331,11 +1433,19 @@ impl Engine {
             .map(|(w, _)| w)
             .collect();
         for key in &keys {
-            // 有字级模型时多取一些再按它重排（见 ASSOCIATE_POOL）
-            let pool = if nnlm.is_some() { ASSOCIATE_POOL.max(limit) } else { limit.saturating_mul(2) };
+            let pool = if nnlm.is_some() {
+                ASSOCIATE_POOL.max(limit)
+            } else {
+                limit.saturating_mul(2)
+            };
             let mut out: Vec<(String, f64)> = Vec::new();
             for (word, score) in self.predict_next(key, pool) {
-                if !associable(&word) || word == *key || word == just || word == just_plain {
+                if !associable(&word)
+                    || word == *key
+                    || word == just
+                    || word == just_plain
+                    || !not_dup_right(&word)
+                {
                     continue;
                 }
                 if out.iter().any(|(w, _)| *w == word) {
@@ -1344,10 +1454,7 @@ impl Engine {
                 out.push((word, score));
             }
             if let Some(model) = &nnlm {
-                // 词级模型给的是 ln(P(词|前词) / P(词))，按它排偏向罕见的固定搭配（你好 -> 久放、谢谢 -> 抬爱）；
-                // 字级模型给的是真正的条件概率：按「光标前的字接这个词的第一个字」重排，学到的搭配照旧在前
-                // 先按第一个字的概率粗筛（一次前向，之后每个词只是一次点积），再给留下的算整词的概率
-                let context = model.context_tokens(before);
+                let context = model.context_tokens(trimmed_before);
                 let mut scored: Vec<(String, f64, bool)> = out
                     .into_iter()
                     .map(|(w, _)| {
@@ -1359,21 +1466,62 @@ impl Engine {
                     .filter(|(_, r, mine)| *mine || *r >= ASSOCIATE_MIN_LOGPROB)
                     .collect();
                 scored.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.total_cmp(&a.1)));
-                scored.truncate(ASSOCIATE_RESCORE);
-                // 整词的 log 概率按字数的平方根折算：不全按总和（总偏向单字）也不全按平均（总偏向长词）
+                let cap = if right_tokens.is_empty() {
+                    ASSOCIATE_RESCORE
+                } else {
+                    ASSOCIATE_RIGHT_RESCORE
+                };
+                scored.truncate(cap);
                 let texts: Vec<&str> = scored.iter().map(|(w, _, _)| w.as_str()).collect();
-                let whole = model.score_many(&context, &texts);
-                for ((w, r, _), s) in scored.iter_mut().zip(whole) {
+                let split = model.score_many_split_right(&context, &texts, &right_tokens);
+                for ((w, r, _), (l, rs)) in scored.iter_mut().zip(split) {
                     let n = w.chars().count().max(1) as f64;
-                    *r = s / n.sqrt();
+                    *r = l / n.sqrt() + ASSOCIATE_RIGHT_WEIGHT * rs;
                 }
                 scored.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.total_cmp(&a.1)));
                 out = scored.into_iter().map(|(w, r, _)| (w, r)).collect();
             }
             out.truncate(limit);
             if !out.is_empty() {
-                return out.into_iter().map(|(w, _)| w).collect();
+                let mut res: Vec<String> = out.into_iter().map(|(w, _)| w).collect();
+                if res.len() < limit {
+                    if let Some(model) = &nnlm {
+                        let context = model.context_tokens(trimmed_before);
+                        for (ch, lp) in model.top_next(&context, 12) {
+                            if res.len() >= limit {
+                                break;
+                            }
+                            if lp < -4.5 {
+                                break;
+                            }
+                            let w = ch.to_string();
+                            if associable(&w)
+                                && not_dup_right(&w)
+                                && w != just
+                                && w != just_plain
+                                && !res.contains(&w)
+                            {
+                                res.push(w);
+                            }
+                        }
+                    }
+                }
+                return res;
             }
+        }
+        if let Some(model) = &nnlm {
+            let context = model.context_tokens(trimmed_before);
+            let mut res = Vec::new();
+            for (ch, lp) in model.top_next(&context, 12) {
+                if res.len() >= limit || lp < -4.5 {
+                    break;
+                }
+                let w = ch.to_string();
+                if associable(&w) && not_dup_right(&w) && w != just && w != just_plain {
+                    res.push(w);
+                }
+            }
+            return res;
         }
         Vec::new()
     }
@@ -2498,28 +2646,60 @@ impl Engine {
         order.sort_by(|&a, &b| paths[b].score.total_cmp(&paths[a].score));
         // 没有上文时只给长输入重排：单独一个词（kexue、jieran）时字级模型只会比较「哪串字常见」，
         // 盖过词库对整词的判断；几个词连起来顺不顺才是它擅长的。见 NNLM_MIN_SYLLABLES
+        let left_ctx = self.context();
+        let right_ctx = self.right_context();
+        let right_tokens = model.right_context_tokens(&right_ctx, MAX_RIGHT_SCORE_CHARS);
         let syllables: usize = paths[order[0]]
             .words
             .iter()
             .map(|w| w.pinyin.split_whitespace().count())
             .sum();
-        if syllables < NNLM_MIN_SYLLABLES && self.context().trim().is_empty() {
+        if syllables < NNLM_MIN_SYLLABLES && left_ctx.trim().is_empty() && right_tokens.is_empty() {
             return out;
         }
         // 长输入里一半以上的音节是只打了声母、纠错出来或词库不认识的（sdsjdsdsd、asdfghjkl 这类乱按）：
         // 束搜索的整句是硬凑的，字级模型挑哪串更顺也没有意义，每键却要多算几十个字（#227）。
-        // 短输入（带上文时也会重排）照算，代价小
+        // 短输入（带前后文时也会重排）照算，代价小
         if syllables >= NNLM_MIN_SYLLABLES && weak_syllables(&paths[order[0]]) * 2 > syllables {
             return out;
         }
         let picked = nnlm_picks(paths, &order, limit);
-        let context = model.context_tokens(&self.context());
+        let context = model.context_tokens(&left_ctx);
         let texts: Vec<&str> = picked.iter().map(|&i| paths[i].text.as_str()).collect();
-        let scored: Vec<(usize, f64)> = picked
-            .iter()
-            .copied()
-            .zip(model.score_many(&context, &texts))
-            .collect();
+        let left_scores = model.score_many(&context, &texts);
+        let mut scored: Vec<(usize, f64)> = picked.iter().copied().zip(left_scores).collect();
+        if !right_tokens.is_empty() && !scored.is_empty() {
+            // 两阶段右文重排：仅对左文综合靠前的 Top-4 候选计算 3 字右文续接，延迟压到 ~20-40ms
+            let mut top_pos: Vec<usize> = (0..scored.len()).collect();
+            top_pos.sort_by(|&a, &b| {
+                let sa = paths[scored[a].0].score + 1.5 * scored[a].1;
+                let sb = paths[scored[b].0].score + 1.5 * scored[b].1;
+                sb.total_cmp(&sa)
+            });
+            top_pos.truncate(RIGHT_RERANK_TOP);
+            let top_texts: Vec<&str> = top_pos
+                .iter()
+                .map(|&p| paths[scored[p].0].text.as_str())
+                .collect();
+            let split = model.score_many_split_right(&context, &top_texts, &right_tokens);
+            let mut min_right = f64::INFINITY;
+            for (&pos, &(_, rs)) in top_pos.iter().zip(split.iter()) {
+                scored[pos].1 += RIGHT_CONTEXT_WEIGHT * rs;
+                if rs < min_right {
+                    min_right = rs;
+                }
+            }
+            let fallback_right = if min_right.is_finite() {
+                RIGHT_CONTEXT_WEIGHT * min_right - 1.0
+            } else {
+                0.0
+            };
+            for (pos, entry) in scored.iter_mut().enumerate() {
+                if !top_pos.contains(&pos) {
+                    entry.1 += fallback_right;
+                }
+            }
+        }
         let max_of = |it: &mut dyn Iterator<Item = f64>| it.fold(f64::NEG_INFINITY, f64::max);
         let fewest = typed.iter().flatten().copied().min();
         let typed_best = max_of(
@@ -2553,7 +2733,8 @@ impl Engine {
     /// 语料分词时它们被并成了一个词，这个搭配从没被计过数，模型给的是「没见过」的负分，
     /// 还不如偶然见过几次的「我腰」「我悔」。这时按见过的常用搭配算，至少给 [`MERGED_PAIR_SCORE`]。
     fn word_lm_context_score(&self, context: &str, word: &str) -> f32 {
-        let chars: Vec<char> = context.chars().collect();
+        let mut chars: Vec<char> = context.chars().rev().take(4).collect();
+        chars.reverse();
         let merged_floor = MERGED_PAIR_SCORE;
         let mut best: Option<f64> = None;
         for n in 1..=chars.len().min(4) {

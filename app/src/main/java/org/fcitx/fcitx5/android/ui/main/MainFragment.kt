@@ -27,6 +27,8 @@ import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.echoime.ai.EchoConfiguredModelStore
 import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineModelManager
+import org.fcitx.fcitx5.android.echoime.rime.EchoDictPackManager
+import org.fcitx.fcitx5.android.echoime.rime.RimeGrammarManager
 import org.fcitx.fcitx5.android.echoime.ui.EchoHomeHeroPreference
 import org.fcitx.fcitx5.android.echoime.ui.EchoUpdateDialog
 import org.fcitx.fcitx5.android.echoime.update.EchoUpdateManager
@@ -42,6 +44,7 @@ class MainFragment : PaddingPreferenceFragment() {
     private var heroPref: EchoHomeHeroPreference? = null
     private var updatePref: Preference? = null
     private var onboardingPref: Preference? = null
+    private var inputDictPref: Preference? = null
     private var themePref: Preference? = null
     private var voiceAiPref: Preference? = null
     private var onlineModelsPref: Preference? = null
@@ -140,6 +143,12 @@ class MainFragment : PaddingPreferenceFragment() {
                     SettingsRoute.EchoOnboarding,
                     0xFF2563EB.toInt()
                 )
+                inputDictPref = addDestinationPreference(
+                    R.string.echo_input_dict,
+                    R.drawable.ic_baseline_spellcheck_24,
+                    SettingsRoute.EchoInputDict,
+                    0xFF0D9488.toInt()
+                )
                 themePref = addDestinationPreference(
                     R.string.theme,
                     R.drawable.ic_baseline_palette_24,
@@ -208,6 +217,10 @@ class MainFragment : PaddingPreferenceFragment() {
                     SettingsRoute.EchoTransfer,
                     0xFF14B8A6.toInt()
                 )
+            }
+
+            addCategory(R.string.echo_home_cat_system) {
+                isIconSpaceReserved = false
                 addDestinationPreference(
                     R.string.echo_home_cat_engine,
                     R.drawable.ic_baseline_tune_24,
@@ -278,11 +291,20 @@ class MainFragment : PaddingPreferenceFragment() {
 
         val ctx = context ?: return
         if (view == null) return
+        val correctionOn = voicePrefs.spellingCorrectionEnabled.getValue()
+        val dictCount = EchoDictPackManager.enabledCount()
         viewLifecycleOwner.lifecycleScope.launch {
-            val installedCount = withContext(Dispatchers.IO) {
-                EchoOfflineModelManager.installedAsrModels(ctx).size
+            val (installedCount, schemaShort) = withContext(Dispatchers.IO) {
+                val installed = EchoOfflineModelManager.installedAsrModels(ctx).size
+                val activeId = RimeGrammarManager.readActiveSchema()
+                val fullLabel = RimeGrammarManager.SUPPORTED_SCHEMAS
+                    .firstOrNull { it.id == activeId }?.label ?: "全拼"
+                val shortLabel = fullLabel.substringBefore('（').substringBefore('(').trim().ifEmpty { "全拼" }
+                installed to shortLabel
             }
             if (isAdded) {
+                inputDictPref?.summary =
+                    "$schemaShort · ${if (correctionOn) "纠错已开" else "纠错已关"} · $dictCount 个分类词库"
                 offlineModelsPref?.summary = if (installedCount > 0) {
                     "已下载 $installedCount 个离线语音模型"
                 } else {

@@ -227,6 +227,46 @@ pub unsafe extern "C" fn wowtype_engine_predict_next(
     }
 }
 
+/// 结合光标前文（before）与光标后文（right）的神经联想预测。
+/// 结果用 wowtype_candidates_len / wowtype_candidates_text 读取并用 wowtype_candidates_free 释放。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_associate(
+    engine: *const WowtypeEngineHandle,
+    before: *const c_char,
+    just: *const c_char,
+    right: *const c_char,
+    limit: usize,
+) -> *mut WowtypeCandidates {
+    let outcome = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        if engine.is_null() {
+            set_last_error("engine is null");
+            return ptr::null_mut();
+        }
+        let before_s = unsafe { cstr_to_str(before) }.unwrap_or("");
+        let just_s = unsafe { cstr_to_str(just) }.unwrap_or("");
+        let right_s = unsafe { cstr_to_str(right) }.unwrap_or("");
+        let items = unsafe { &*engine }
+            .engine
+            .associate_with_right(before_s, just_s, right_s, limit);
+        let mut texts = Vec::with_capacity(items.len());
+        let mut scores = Vec::with_capacity(items.len());
+        for (i, word) in items.into_iter().enumerate() {
+            if let Ok(text) = CString::new(word) {
+                texts.push(text);
+                scores.push(-(i as f64));
+            }
+        }
+        Box::into_raw(Box::new(WowtypeCandidates::plain(texts, scores)))
+    }));
+    match outcome {
+        Ok(candidates) => candidates,
+        Err(_) => {
+            set_last_error("panic in wowtype_engine_associate");
+            ptr::null_mut()
+        }
+    }
+}
+
 /// 记录一次选词，用于历史特征。返回 0 表示成功。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_engine_record_selection(
@@ -260,6 +300,24 @@ pub unsafe extern "C" fn wowtype_engine_set_context(
         return -1;
     };
     unsafe { &*engine }.engine.set_context(text);
+    0
+}
+
+/// 设置光标后文本（右文），参与双向上下文重排。返回 0 表示成功。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_set_right_context(
+    engine: *mut WowtypeEngineHandle,
+    text: *const c_char,
+) -> c_int {
+    if engine.is_null() {
+        set_last_error("engine is null");
+        return -1;
+    }
+    let Some(text) = (unsafe { cstr_to_str(text) }) else {
+        set_last_error("right context is null or not utf8");
+        return -1;
+    };
+    unsafe { &*engine }.engine.set_right_context(text);
     0
 }
 

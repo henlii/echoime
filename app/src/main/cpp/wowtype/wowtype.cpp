@@ -552,31 +552,41 @@ void WowTypeEngine::syncUserDataLocked(WowtypeEngineHandle *eng) {
                       stdfs::copy_options::overwrite_existing, ec);
     }
 
-    bool merged = false;
+    bool mergedUser = false;
+    bool mergedHist = false;
     if (stdfs::is_directory(syncRoot, ec)) {
         for (const auto &dir : stdfs::directory_iterator(syncRoot, ec)) {
             if (!dir.is_directory()) continue;
             std::string peer = dir.path().filename().string();
             if (peer == deviceId || peer.empty() || peer[0] == '.') continue;
             stdfs::path peerTsv = dir.path() / "echoime_wowtype.user.tsv";
+            stdfs::path peerHist = dir.path() / "echoime_wowtype.history.tsv";
             if (stdfs::is_regular_file(peerTsv)) {
                 if (wowtype_engine_load_user_dict(eng, peerTsv.c_str()) > 0) {
-                    merged = true;
+                    mergedUser = true;
                 }
-            }
-            for (const auto &f : stdfs::directory_iterator(dir.path(), ec)) {
-                if (!f.is_regular_file()) continue;
-                auto fname = f.path().filename().string();
-                if (fname.size() > 11 && fname.compare(fname.size() - 11, 11, ".userdb.txt") == 0) {
-                    if (importRimeUserdbFile(eng, f.path()) > 0) {
-                        merged = true;
+                if (stdfs::is_regular_file(peerHist) &&
+                    wowtype_engine_load_history(eng, peerHist.c_str()) > 0) {
+                    mergedHist = true;
+                }
+            } else {
+                for (const auto &f : stdfs::directory_iterator(dir.path(), ec)) {
+                    if (!f.is_regular_file()) continue;
+                    auto fname = f.path().filename().string();
+                    if (fname.size() > 11 && fname.compare(fname.size() - 11, 11, ".userdb.txt") == 0) {
+                        if (importRimeUserdbFile(eng, f.path()) > 0) {
+                            mergedUser = true;
+                        }
                     }
                 }
             }
         }
     }
-    if (merged) {
+    if (mergedUser) {
         wowtype_engine_save_user_dict(eng, userTsv.c_str());
+    }
+    if (mergedHist) {
+        wowtype_engine_save_history(eng, histTsv.c_str());
     }
     loadCustomPhrasesLocked(eng);
 }
@@ -658,6 +668,9 @@ void WowTypeEngine::deactivate(const InputMethodEntry &entry, InputContextEvent 
         applyFrame(ic, state, frame);
     }
     ic->statusArea().clearGroup(StatusGroup::InputMethod);
+    syncedLeftContext_.clear();
+    syncedRightContext_.clear();
+    hasSyncedContext_ = false;
 }
 
 void WowTypeEngine::reset(const InputMethodEntry &entry, InputContextEvent &event) {
@@ -678,8 +691,43 @@ void WowTypeEngine::save() {
     learnedSinceSave_ = 0;
 }
 
+static std::string urlDecodeParam(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '+') {
+            out.push_back(' ');
+        } else if (s[i] == '%' && i + 2 < s.size()) {
+            int hi = hexVal(s[i + 1]);
+            int lo = hexVal(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+            } else {
+                out.push_back(s[i]);
+            }
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
 void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &config) {
-    FCITX_UNUSED(config);
+    if (path == "context") {
+        const auto *leftVal = config.valueByPath("Left");
+        const auto *rightVal = config.valueByPath("Right");
+        syncedLeftContext_ = leftVal ? *leftVal : "";
+        syncedRightContext_ = rightVal ? *rightVal : "";
+        hasSyncedContext_ = true;
+        return;
+    }
     WowtypeEngineHandle *eng = waitEngineReady(5000);
     if (!eng) return;
     std::lock_guard<std::mutex> lk(engineMu_);
@@ -690,6 +738,59 @@ void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &confi
         loadCustomPhrasesLocked(eng);
         loadExtraDictsLocked(eng);
     }
+}
+
+const Configuration *WowTypeEngine::getSubConfig(const std::string &path) const {
+    if (path.rfind("associate?", 0) != 0) {
+        return nullptr;
+    }
+    std::string left;
+    std::string right;
+    size_t limit = 8;
+    std::string query = path.substr(10);
+    size_t start = 0;
+    while (start <= query.size()) {
+        size_t amp = query.find('&', start);
+        std::string part = (amp == std::string::npos) ? query.substr(start)
+                                                      : query.substr(start, amp - start);
+        size_t eq = part.find('=');
+        if (eq != std::string::npos) {
+            std::string k = part.substr(0, eq);
+            std::string v = urlDecodeParam(part.substr(eq + 1));
+            if (k == "left") {
+                left = std::move(v);
+            } else if (k == "right") {
+                right = std::move(v);
+            } else if (k == "limit") {
+                long n = std::strtol(v.c_str(), nullptr, 10);
+                if (n >= 1 && n <= 16) limit = static_cast<size_t>(n);
+            }
+        }
+        if (amp == std::string::npos) break;
+        start = amp + 1;
+    }
+
+    std::string joined;
+    {
+        std::lock_guard<std::mutex> lk(engineMu_);
+        if (engine_) {
+            WowtypeCandidates *cands =
+                    wowtype_engine_associate(engine_, left.c_str(), "", right.c_str(), limit);
+            if (cands) {
+                size_t len = wowtype_candidates_len(cands);
+                for (size_t i = 0; i < len; ++i) {
+                    const char *t = wowtype_candidates_text(cands, i);
+                    if (t && t[0]) {
+                        if (!joined.empty()) joined.push_back('\n');
+                        joined.append(t);
+                    }
+                }
+                wowtype_candidates_free(cands);
+            }
+        }
+    }
+    lastAssociateResult_.items.setValue(joined);
+    return &lastAssociateResult_;
 }
 
 void WowTypeEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
@@ -712,11 +813,35 @@ void WowTypeEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
     k.modifiers = mapFcitxStates(event.key().states());
     k.release = event.isRelease() ? 1u : 0u;
     k.time_ms = monotonicMs();
-    if (ic->capabilityFlags().test(CapabilityFlag::Password) ||
-        ic->capabilityFlags().test(CapabilityFlag::Sensitive)) {
+    bool isSensitive = ic->capabilityFlags().test(CapabilityFlag::Password) ||
+                       ic->capabilityFlags().test(CapabilityFlag::Sensitive);
+    if (isSensitive) {
         k.hints |= WOWTYPE_KEY_HINT_NO_LEARN;
+        wowtype_session_set_context(state->session_, "");
+        wowtype_session_set_right_context(state->session_, "");
+    } else {
+        const char *curInput = wowtype_session_input(state->session_);
+        bool isComposing = curInput && curInput[0] != '\0';
+        if (!isComposing && hasSyncedContext_) {
+            wowtype_session_set_context(state->session_, syncedLeftContext_.c_str());
+            wowtype_session_set_right_context(state->session_, syncedRightContext_.c_str());
+            if (!syncedLeftContext_.empty() && utf8::validate(syncedLeftContext_)) {
+                uint32_t cp = 0;
+                auto it = syncedLeftContext_.end();
+                while (it != syncedLeftContext_.begin()) {
+                    --it;
+                    if ((static_cast<unsigned char>(*it) & 0xC0) != 0x80) break;
+                }
+                utf8::getNextChar(it, syncedLeftContext_.end(), &cp);
+                if (utf8::isValidChar(cp)) {
+                    k.prev_char = cp;
+                    k.hints |= WOWTYPE_KEY_HINT_SURROUNDING;
+                }
+            }
+        }
     }
-    if (ic->capabilityFlags().test(CapabilityFlag::SurroundingText) &&
+    if (!isSensitive &&
+        ic->capabilityFlags().test(CapabilityFlag::SurroundingText) &&
         ic->surroundingText().isValid()) {
         const auto &text = ic->surroundingText().text();
         unsigned int cursor = ic->surroundingText().cursor();

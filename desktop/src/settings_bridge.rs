@@ -25,7 +25,6 @@ use crate::updater::{
 };
 use crate::weasel_config::{
     default_rime_user_dir, detect_rime_status, load_weasel_config, save_weasel_config,
-    trigger_weasel_deploy,
 };
 use crate::webdav::WebDavClient;
 use crate::webview_window::{self, WindowKind};
@@ -99,7 +98,7 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
             rime_dir.display(),
         )
     } else {
-        let env_st = detect_rime_status(&rime_dir, &cfg.weasel_deployer_path);
+        let env_st = detect_rime_status(&rime_dir);
         format!(
             "Rime 目录：{}（{}） · 雾凇词库：{}",
             env_st.rime_dir.display(),
@@ -387,6 +386,11 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "dictAutoUpdate": cfg.dict_auto_update,
         "dictManifestUrl": cfg.dict_manifest_url,
         "lastDictCheckMs": cfg.last_dict_check_ms,
+        "explorerContextMenuEnabled": if cfg!(windows) {
+            crate::platform::is_explorer_context_menu_enabled()
+        } else {
+            cfg.explorer_context_menu_enabled
+        },
         "fontFace": wcfg.font_face,
         "cornerRadius": wcfg.corner_radius,
         "roundCorner": wcfg.round_corner,
@@ -790,18 +794,8 @@ pub fn handle_command(
             }
             if let Some(ref handle) = *state.builtin_ime.read().unwrap() {
                 handle.apply_weasel_settings(&wcfg, horizontal, emoji_enabled);
-            } else if need_rime_deploy {
-                let gen = DEPLOY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-                let st = state.clone();
-                thread::spawn(move || {
-                    thread::sleep(std::time::Duration::from_millis(250));
-                    if DEPLOY_GEN.load(Ordering::Acquire) != gen {
-                        return;
-                    }
-                    let dep = st.config.read().unwrap().weasel_deployer_path.clone();
-                    let _ = trigger_weasel_deploy(&dep);
-                });
             }
+            let _ = need_rime_deploy;
             crate::candidate_window::update_preferences(crate::ime_server::prefs_from_state(&state));
             crate::overlay_popups::update_theme_id(theme_id);
             push_toast("外观设置已保存并立即生效");
@@ -1628,13 +1622,7 @@ pub fn handle_command(
                     Ok(_) => {
                         st.log(format!("模型下载完成：{}", spec.display_name));
                         if spec.grammar_language.is_some() {
-                            let has_builtin = st.builtin_ime.read().unwrap().is_some();
-                            let deployer = if has_builtin {
-                                String::new()
-                            } else {
-                                st.config.read().unwrap().weasel_deployer_path.clone()
-                            };
-                            match apply_grammar_and_deploy(&rime_dir, &deployer, spec.grammar_language) {
+                            match apply_grammar_and_deploy(&rime_dir, spec.grammar_language) {
                                 Ok(()) => {
                                     if let Some(ref handle) = *st.builtin_ime.read().unwrap() {
                                         handle.wait_until_idle(1_500, std::time::Duration::from_secs(3));
@@ -1671,15 +1659,9 @@ pub fn handle_command(
             };
             if spec.grammar_language.is_some() {
                 let rime_dir = active_rime_user_dir(&state);
-                let has_builtin = state.builtin_ime.read().unwrap().is_some();
-                let deployer = if has_builtin {
-                    String::new()
-                } else {
-                    state.config.read().unwrap().weasel_deployer_path.clone()
-                };
                 let st = state.clone();
                 thread::spawn(move || {
-                    let res = apply_grammar_and_deploy(&rime_dir, &deployer, spec.grammar_language);
+                    let res = apply_grammar_and_deploy(&rime_dir, spec.grammar_language);
                     if res.is_ok() {
                         if let Some(ref handle) = *st.builtin_ime.read().unwrap() {
                             handle.wait_until_idle(1_500, std::time::Duration::from_secs(3));
@@ -1710,14 +1692,8 @@ pub fn handle_command(
                 return Err("未找到模型".to_string());
             };
             let rime_dir = active_rime_user_dir(&state);
-            let has_builtin = state.builtin_ime.read().unwrap().is_some();
-            let deployer = if has_builtin {
-                String::new()
-            } else {
-                state.config.read().unwrap().weasel_deployer_path.clone()
-            };
             let mroot = models_dir();
-            delete_model(spec, &rime_dir, &deployer, &mroot)?;
+            delete_model(spec, &rime_dir, &mroot)?;
             if spec.grammar_language.is_some() {
                 {
                     let mut cfg = state.config.write().unwrap();
@@ -2343,6 +2319,22 @@ pub fn handle_command(
             });
             Ok(json!({}))
         }
+        "set_explorer_context_menu" => {
+            let enabled = bool_field(&payload, "enabled").unwrap_or(false);
+            crate::platform::set_explorer_context_menu_enabled(enabled)?;
+            {
+                let mut cfg = state.config.write().unwrap();
+                cfg.explorer_context_menu_enabled = enabled;
+                let _ = cfg.save_atomic(&state.config_path);
+            }
+            push_snapshot(&state);
+            push_toast(if enabled {
+                "已添加右键菜单「使用回响输入法传输」"
+            } else {
+                "已移除右键菜单「使用回响输入法传输」"
+            });
+            Ok(json!({ "enabled": enabled }))
+        }
         "transfer_send_files" => {
             let peer_id = str_field(&payload, "peerNodeId").unwrap_or_default();
             let mut paths: Vec<String> = payload
@@ -2350,15 +2342,22 @@ pub fn handle_command(
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
                 .unwrap_or_default();
-            if paths.is_empty() {
-                paths = state.queued_send_files.lock().unwrap().drain(..).collect();
-            }
-            if peer_id.is_empty() || paths.is_empty() {
+            let use_queued = paths.is_empty();
+            if peer_id.is_empty()
+                || (use_queued && state.queued_send_files.lock().unwrap().is_empty())
+            {
                 return Err("请选择目标设备与文件".to_string());
             }
             if let Err(msg) = ensure_peer_connected(&state, &peer_id) {
                 push_toast(&msg);
                 return Err(msg);
+            }
+            if use_queued {
+                paths = state.queued_send_files.lock().unwrap().drain(..).collect();
+                push_snapshot(&state);
+                if paths.is_empty() {
+                    return Err("请选择目标设备与文件".to_string());
+                }
             }
             let st = state.clone();
             thread::spawn(move || {

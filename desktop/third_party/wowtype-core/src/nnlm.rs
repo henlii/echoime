@@ -35,6 +35,8 @@ const CONTEXT_KEEP_MIN: usize = 64;
 const CONTEXT_STRIDE: usize = 32;
 /// 前缀缓存最多存多少个状态（每个约 7 KB）。
 const CACHE_CAP: usize = 8000;
+/// 每个缓存状态预留的下一字 Top-K 数量（用于 O(1) 联想与批量束搜索）。
+const TOP_CACHE_K: usize = 24;
 
 struct Layer {
     ln1_g: Vec<f32>,
@@ -57,11 +59,13 @@ struct State {
     kv: Vec<f32>, // [LAYERS][2][D]
     y: Vec<f32>,  // [D]
     lse: f32,
+    top: Vec<(char, f32)>,
     used: u64,
 }
 
 pub struct Nnlm {
     vocab: HashMap<char, u32>,
+    id_to_char: Vec<Option<char>>,
     wte: Vec<f32>, // [V, D]
     wpe: Vec<f32>, // [MAX_POS, D]
     layers: Vec<Layer>,
@@ -151,8 +155,10 @@ impl Nnlm {
         }
         let lnf_g = take(&[&format!("{P}ln_f/batchnorm/mul/")], &[D])?;
         let lnf_b = take(&[&format!("{P}ln_f/batchnorm/ReadVariableOp/")], &[D])?;
+        let id_to_char = build_id_to_char(&vocab, vocab_size);
         Ok(Self {
             vocab,
+            id_to_char,
             wte,
             wpe,
             layers,
@@ -229,8 +235,10 @@ impl Nnlm {
         if [&wte, &wpe, &lnf_g].iter().any(|w| w.iter().any(|v| !v.is_finite())) {
             bail!("WTNN 权重里有非有限数");
         }
+        let id_to_char = build_id_to_char(&vocab, vocab_size);
         Ok(Self {
             vocab,
+            id_to_char,
             wte,
             wpe,
             layers,
@@ -516,7 +524,7 @@ impl Nnlm {
         lp
     }
 
-    /// 下一个字的 log 概率分布里最大的几个（调试用）。
+    /// 下一个字的 log 概率分布里最大的几个。
     pub fn top_next(&self, prefix: &[u32], k: usize) -> Vec<(char, f32)> {
         if prefix.is_empty() || prefix.len() >= MAX_POS || k == 0 {
             return Vec::new();
@@ -526,16 +534,65 @@ impl Nnlm {
         };
         cache.clock += 1;
         self.ensure(&mut cache, prefix);
-        let state = cache.states.get(prefix).expect("刚算过");
-        let inverse: HashMap<u32, char> = self.vocab.iter().map(|(&c, &i)| (i, c)).collect();
-        let mut all: Vec<(u32, f32)> = (0..self.vocab_size as u32)
-            .map(|t| (t, self.logit(t, &state.y) - state.lse))
+        let res = cache
+            .states
+            .get(prefix)
+            .map(|state| self.top_from_state(state, k))
+            .unwrap_or_default();
+        if cache.states.len() > CACHE_CAP {
+            cache.evict();
+        }
+        res
+    }
+
+    /// 批量查询多个前缀的下一字 Top-K：同长度前缀共享一次前向与权重读取，并直接复用缓存的 `state.top`。
+    pub fn top_next_many(&self, prefixes: &[&[u32]], k: usize) -> Vec<Vec<(char, f32)>> {
+        let mut out = vec![Vec::new(); prefixes.len()];
+        if prefixes.is_empty() || k == 0 {
+            return out;
+        }
+        let valid: Vec<(usize, &[u32])> = prefixes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.is_empty() && p.len() < MAX_POS)
+            .map(|(i, p)| (i, *p))
             .collect();
-        all.sort_by(|a, b| b.1.total_cmp(&a.1));
-        all.into_iter()
-            .filter_map(|(t, lp)| inverse.get(&t).map(|&c| (c, lp)))
-            .take(k)
-            .collect()
+        if valid.is_empty() {
+            return out;
+        }
+        let Ok(mut cache) = self.cache.lock() else {
+            return out;
+        };
+        cache.clock += 1;
+        let all: Vec<&[u32]> = valid.iter().map(|(_, p)| *p).collect();
+        self.ensure_many(&mut cache, &all);
+        for (i, prefix) in valid {
+            if let Some(state) = cache.states.get(prefix) {
+                out[i] = self.top_from_state(state, k);
+            }
+        }
+        if cache.states.len() > CACHE_CAP {
+            cache.evict();
+        }
+        out
+    }
+
+    fn top_from_state(&self, state: &State, k: usize) -> Vec<(char, f32)> {
+        if k <= state.top.len() {
+            return state.top[..k].to_vec();
+        }
+        let mut all: Vec<(char, f32)> = self
+            .id_to_char
+            .iter()
+            .enumerate()
+            .filter_map(|(t, ch)| {
+                let c = (*ch)?;
+                Some((c, self.logit(t as u32, &state.y) - state.lse))
+            })
+            .collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        all.truncate(k);
+        all
     }
 
     fn logit(&self, tok: u32, y: &[f32]) -> f32 {
@@ -692,15 +749,52 @@ impl Nnlm {
             .enumerate()
             .map(|(b, (kv, y))| {
                 let sum: f32 = logits[b].iter().map(|v| (v - max[b]).exp()).sum();
+                let lse = max[b] + sum.ln();
+                let top = extract_top_k(&logits[b], lse, &self.id_to_char, TOP_CACHE_K);
                 State {
                     kv,
                     y,
-                    lse: max[b] + sum.ln(),
+                    lse,
+                    top,
                     used: clock,
                 }
             })
             .collect()
     }
+}
+
+fn build_id_to_char(vocab: &HashMap<char, u32>, vocab_size: usize) -> Vec<Option<char>> {
+    let mut table = vec![None; vocab_size];
+    for (&ch, &id) in vocab {
+        if let Some(slot) = table.get_mut(id as usize) {
+            *slot = Some(ch);
+        }
+    }
+    table
+}
+
+fn extract_top_k(logits: &[f32], lse: f32, id_to_char: &[Option<char>], k: usize) -> Vec<(char, f32)> {
+    let mut top: Vec<(char, f32)> = Vec::with_capacity(k);
+    for (t, &raw) in logits.iter().enumerate() {
+        let Some(ch) = id_to_char.get(t).copied().flatten() else {
+            continue;
+        };
+        let lp = raw - lse;
+        if top.len() == k && lp <= top[k - 1].1 {
+            continue;
+        }
+        let pos = top
+            .iter()
+            .position(|&(ec, elp)| lp > elp || (lp == elp && ch < ec))
+            .unwrap_or(top.len());
+        if top.len() < k {
+            top.insert(pos, (ch, lp));
+        } else {
+            top.pop();
+            top.insert(pos, (ch, lp));
+        }
+    }
+    top
 }
 
 /// 第 l 层一步的自注意力：q、k、v 是这一步的，past 是前面各字的状态；结果写进 o。
@@ -1233,6 +1327,23 @@ mod tests {
                 combined[i],
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn top_next_many_matches_top_next() {
+        let blob = random_wtnn();
+        let m_batch = Nnlm::from_bytes(&blob).unwrap();
+        let p1 = m_batch.context_tokens("我说");
+        let p2 = m_batch.context_tokens("你好");
+        let p3 = m_batch.context_tokens("我说你");
+        let batched = m_batch.top_next_many(&[&p1, &p2, &p3], 4);
+        let warm = m_batch.top_next_many(&[&p1, &p2, &p3], 4);
+        assert_eq!(batched, warm);
+        for (i, p) in [&p1, &p2, &p3].iter().enumerate() {
+            let m_single = Nnlm::from_bytes(&blob).unwrap();
+            let single = m_single.top_next(p, 4);
+            assert_eq!(batched[i], single);
         }
     }
 }

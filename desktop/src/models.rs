@@ -2,7 +2,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
  */
-use crate::weasel_config::trigger_weasel_deploy;
 use reqwest::blocking::Client;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -346,17 +345,12 @@ fn detect_active_double_pinyin_schema(rime_dir: &Path) -> Option<String> {
 
 pub fn apply_grammar_and_deploy(
     rime_dir: &Path,
-    deployer_path: &str,
     grammar_language: Option<&str>,
 ) -> Result<(), String> {
     write_grammar_patch_to_file(&rime_dir.join(CUSTOM_YAML_NAME), grammar_language)?;
     if let Some(schema) = detect_active_double_pinyin_schema(rime_dir) {
         let dp_file = rime_dir.join(format!("{schema}.custom.yaml"));
         write_grammar_patch_to_file(&dp_file, grammar_language)?;
-    }
-
-    if !deployer_path.trim().is_empty() && Path::new(deployer_path.trim()).is_file() {
-        trigger_weasel_deploy(deployer_path)?;
     }
     Ok(())
 }
@@ -791,14 +785,13 @@ where
 pub fn delete_model(
     spec: &OfflineModelSpec,
     rime_dir: &Path,
-    deployer_path: &str,
     models_root: &Path,
 ) -> Result<(), String> {
     match spec.category {
         ModelCategory::RimeGrammar => {
             if let Some(lang) = spec.grammar_language {
                 if detect_active_grammar_language(rime_dir).as_deref() == Some(lang) {
-                    apply_grammar_and_deploy(rime_dir, deployer_path, None)?;
+                    apply_grammar_and_deploy(rime_dir, None)?;
                 }
             }
             if let Some(name) = spec.grammar_file_name {

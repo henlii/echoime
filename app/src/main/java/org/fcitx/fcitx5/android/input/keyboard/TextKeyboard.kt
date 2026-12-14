@@ -120,6 +120,7 @@ class TextKeyboard(
         showLangSwitchKey.registerOnChangeListener(showLangSwitchKeyListener)
         updateSpaceAppearance()
         useBuiltInVoice.registerOnChangeListener(useBuiltInVoiceListener)
+        org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel.ensureLoaded(context)
     }
 
     private val textKeys: List<TextKeyView> by lazy {
@@ -147,7 +148,20 @@ class TextKeyboard(
                     if (!explicitShift) {
                         when (capsState) {
                             CapsState.None -> {
-                                transformed = action.copy(act = action.act.lowercase())
+                                val lower = action.act.lowercase()
+                                val spatialAlts = if (isChineseMode && lower.length == 1 && lower[0] in 'a'..'z' && !lastTouchUpX.isNaN() && !lastTouchUpY.isNaN()) {
+                                    val landscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                                    org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel.onLetterTap(
+                                        primaryChar = lower[0],
+                                        touchX = lastTouchUpX,
+                                        touchY = lastTouchUpY,
+                                        boxes = collectLetterKeyBoxes(),
+                                        landscape = landscape
+                                    )
+                                } else {
+                                    ""
+                                }
+                                transformed = action.copy(act = lower, spatialAlts = spatialAlts)
                             }
                             CapsState.Once -> {
                                 transformed = action.copy(
@@ -181,6 +195,12 @@ class TextKeyboard(
         capsState = CapsState.None
         updateCapsButtonIcon()
         updateAlphabetKeys()
+        org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel.onSessionBoundary(flush = false)
+    }
+
+    override fun onDetach() {
+        org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel.onSessionBoundary(flush = true)
+        super.onDetach()
     }
 
     override fun onReturnDrawableUpdate(returnDrawable: Int) {

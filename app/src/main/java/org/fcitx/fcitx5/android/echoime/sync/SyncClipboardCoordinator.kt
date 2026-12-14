@@ -166,7 +166,9 @@ object SyncClipboardCoordinator {
             EchoTransferHubClient.ensureStarted(appContext)
         }
         if (!echoPrefs.scEnabled.getValue()) return
-        scope.launch {
+        // 后台复制的短信验证码等可能在键盘未聚焦时被系统挡掉回调；在 IO 线程补检近期剪贴板，避免阻塞主线程或拿旧剪贴板覆盖 PC 新内容
+        scope.launch(Dispatchers.IO) {
+            pushRecentClipboardIfNeeded()
             pullOnceInternal(forceResetEtag = false)
         }
         startPolling()
@@ -347,6 +349,28 @@ object SyncClipboardCoordinator {
             norm == normalizeHash(persistedDismissedAttachmentHash)
     }
 
+    // 敏感剪贴板无关键词时仅放行 4 位 / 6 位短信与 TOTP 验证码（排除 4-4 恢复码与 8 位 PIN）
+    private val PURE_OTP_REGEX = Regex("""^(?:\d{4}|\d{6}|\d{3}[\s-]\d{3})$""")
+    private val EMBEDDED_OTP_REGEX = Regex("""(?<!\d)(?:\d{4,8}|\d{3}[\s-]\d{3})(?!\d)""")
+    private val OTP_ZH_KEYWORDS = listOf("验证码", "动态码", "校验码", "确认码")
+    private val OTP_EN_REGEX = Regex("""\b(?:verification code|one-time code|auth code|otp)\b""")
+    private val SECRET_ZH_KEYWORDS = listOf("密码", "口令", "私钥", "安全码", "恢复码")
+    private val SECRET_EN_REGEX = Regex(
+        """\b(?:password|passwd|secret|token|api_key|apikey|private key|security code|passcode|recovery code|cvv|cvc|pin)\b"""
+    )
+
+    internal fun isVerificationCodeText(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.length > 200) return false
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (SECRET_ZH_KEYWORDS.any { lower.contains(it) } || SECRET_EN_REGEX.containsMatchIn(lower)) {
+            return false
+        }
+        if (PURE_OTP_REGEX.matches(trimmed)) return true
+        val hasOtpKeyword = OTP_ZH_KEYWORDS.any { lower.contains(it) } || OTP_EN_REGEX.containsMatchIn(lower)
+        return hasOtpKeyword && EMBEDDED_OTP_REGEX.containsMatchIn(trimmed)
+    }
+
     internal fun shouldPushEntry(
         entry: ClipboardEntry,
         lastPulledHash: String?,
@@ -355,8 +379,8 @@ object SyncClipboardCoordinator {
         lastPushedAtMs: Long,
         nowMs: Long
     ): Boolean {
-        // 敏感剪贴板项硬过滤：密码、验证码等绝不上传
-        if (entry.sensitive) return false
+        // 敏感剪贴板项过滤：密码绝不上传，但放行短信/2FA 一次性验证码
+        if (entry.sensitive && !isVerificationCodeText(entry.text)) return false
         if (entry.text.isEmpty()) return false
         // 超过 10 MB 自动同步上限时静默跳过，不打扰用户（大文件改走分享或手动选节点）
         val maxBytes = SyncClipboardClient.AUTO_SYNC_MAX_ATTACHMENT_BYTES
@@ -646,8 +670,48 @@ object SyncClipboardCoordinator {
         }
     }
 
+    private fun pushRecentClipboardIfNeeded() {
+        if (!echoPrefs.scEnabled.getValue() || !echoPrefs.scAutoPush.getValue()) return
+        val clip = runCatching { appContext.clipboardManager.primaryClip }.getOrNull() ?: return
+        val now = System.currentTimeMillis()
+        val entry = ClipboardEntry.fromClipData(clip) ?: return
+        if (entry.text.isBlank()) return
+        // 先判体积再做哈希；只补推 25 秒内刚复制的短文本或敏感验证码，避免旧本地剪贴板反盖 PC 新剪贴板
+        val isOtp = isVerificationCodeText(entry.text)
+        if (entry.sensitive && !isOtp) return
+        if (entry.text.length > 4096) return
+        val isRecent = entry.timestamp > 0L && (now - entry.timestamp) in 0L..25_000L
+        if (!isOtp && !isRecent) return
+        val hash = SyncClipboardHash.hashText(entry.text)
+        val normHash = normalizeHash(hash)
+        val internalPrefs = AppPrefs.getInstance().internal
+        val persistedSynced = normalizeHash(internalPrefs.lastSyncedClipboardHash.getValue())
+        val persistedDismissed = normalizeHash(internalPrefs.lastDismissedClipboardTextHash.getValue())
+        val allowed = synchronized(stateLock) {
+            val alreadyHandled = normHash != null && (
+                normHash == normalizeHash(lastPulledHash) ||
+                    normHash == normalizeHash(lastPushedHash) ||
+                    normHash == normalizeHash(inFlightPushHash) ||
+                    normHash == persistedSynced ||
+                    normHash == persistedDismissed
+                )
+            if (alreadyHandled) {
+                false
+            } else if (!shouldPushEntry(entry, lastPulledHash, lastPulledAtMs, lastPushedHash, lastPushedAtMs, now)) {
+                false
+            } else {
+                // 入队前立即标记 inFlightPushHash，避免连续触发 onImeWindowShown 时并发自取消
+                inFlightPushHash = hash
+                true
+            }
+        }
+        if (!allowed) return
+        pushSeq.value = pushSeq.value + 1L
+        pushQueue.trySend(entry.text)
+    }
+
     private fun onLocalClipboardUpdate(entry: ClipboardEntry) {
-        if (entry.sensitive) {
+        if (entry.sensitive && !isVerificationCodeText(entry.text)) {
             Timber.d("SyncClipboard skipped sensitive clipboard entry")
             return
         }

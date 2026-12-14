@@ -1567,13 +1567,30 @@ export default function App() {
                     label="直连传输状态"
                     desc={
                       snap.directReady
-                        ? `直连服务已就绪 · 已发现 ${snap.nodes.filter((n) => n.nodeId !== "__shared__").length} 台设备`
+                        ? `已就绪 · 发现 ${snap.nodes.filter((n) => n.nodeId !== "__shared__").length} 台设备`
                         : "正在启动直连服务…"
                     }
                   >
                     <StatusBadge
                       ok={Boolean(snap.directReady)}
                       label={snap.directReady ? "已就绪" : "启动中"}
+                    />
+                  </SettingRow>
+                  <SettingRow
+                    label="资源管理器右键菜单"
+                    desc="右键任意文件时显示「使用回响输入法传输」入口"
+                  >
+                    <ToggleSwitch
+                      checked={Boolean(cfg.explorerContextMenuEnabled)}
+                      onChange={async (v) => {
+                        patchCfg({ explorerContextMenuEnabled: v });
+                        try {
+                          await invoke("set_explorer_context_menu", { enabled: v });
+                        } catch (err) {
+                          patchCfg({ explorerContextMenuEnabled: !v });
+                          showToast(err instanceof Error ? err.message : String(err || "更新右键菜单失败"));
+                        }
+                      }}
                     />
                   </SettingRow>
                 </SettingCard>

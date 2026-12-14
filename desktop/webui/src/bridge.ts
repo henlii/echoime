@@ -167,6 +167,7 @@ export interface DesktopConfig {
   dictAutoUpdate?: boolean;
   dictManifestUrl?: string;
   lastDictCheckMs?: number;
+  explorerContextMenuEnabled?: boolean;
   // Rime 外观与打字快捷键
   fontFace: string;
   cornerRadius: number;

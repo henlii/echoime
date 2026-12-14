@@ -21,7 +21,23 @@ class MainViewModel : ViewModel() {
 
     val toolbarButton = MutableLiveData(ButtonMode.NONE)
 
+    val pendingTransferPeerId = MutableLiveData<String?>(null)
+
     val fcitx: FcitxConnection = FcitxDaemon.connect(javaClass.name)
+
+    fun requestOpenTransferPeer(peerId: String?) {
+        if (!peerId.isNullOrBlank()) {
+            pendingTransferPeerId.value = peerId
+        }
+    }
+
+    fun consumePendingTransferPeerId(): String? {
+        val id = pendingTransferPeerId.value
+        if (id != null) {
+            pendingTransferPeerId.value = null
+        }
+        return id
+    }
 
     fun setToolbarTitle(title: String) {
         toolbarTitle.value = title

@@ -3,7 +3,7 @@
 
 #define MyAppName "EchoIME 输入法"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.12"
+  #define MyAppVersion "0.4.13"
 #endif
 #ifndef TsfSrcSha
   #define TsfSrcSha ""
@@ -38,6 +38,7 @@ Name: "registerime"; Description: "注册为 Windows 系统输入法（TSF 64/32
 Name: "autostart"; Description: "开机自动启动 EchoIME 服务"; GroupDescription: "附加任务:"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"; Flags: unchecked
 Name: "sendto"; Description: "添加到资源管理器右键「发送到」菜单"; GroupDescription: "附加任务:"
+Name: "contextmenu"; Description: "添加到资源管理器右键菜单「使用回响输入法传输」"; GroupDescription: "附加任务:"; Flags: unchecked
 
 [Dirs]
 Name: "{app}\wowtype-data"
@@ -60,6 +61,10 @@ Name: "{usersendto}\EchoIME 传文件"; Filename: "{app}\{#MyAppExeName}"; Param
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "EchoIME_Companion"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Classes\*\shell\EchoIMESendFile"; ValueType: string; ValueName: ""; ValueData: "使用回响输入法传输"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\EchoIMESendFile"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\echoime.ico"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\EchoIMESendFile\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --send ""%1"""; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\EchoIMESendFile"; Flags: uninsdeletekey dontcreatekey
 
 [Run]
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\echoime-tsf-x64.dll"""; Flags: runhidden waituntilterminated; Tasks: registerime

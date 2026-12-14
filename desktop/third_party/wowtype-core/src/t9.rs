@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use crate::graph::{Edge, EdgeKind, GraphMode, SyllableGraph};
+use crate::graph::{Edge, EdgeKind, GraphMode, SyllableGraph, TypoKind};
 use crate::lexicon::Lexicon;
 use crate::syllable::{is_jianpin_letter, ParsedInput, Syllable, SyllableQuery, MAX_SYLLABLE_LEN, SYLLABLES};
 
@@ -122,12 +122,43 @@ fn parse_t9(raw: &str) -> Option<ParsedInput> {
 
 fn push_edge_unique(edges: &mut [Vec<Edge>], edge: Edge) {
     let bucket = &mut edges[edge.start];
-    if !bucket
-        .iter()
-        .any(|e| e.end == edge.end && e.kind == edge.kind)
+    if let Some(existing) = bucket
+        .iter_mut()
+        .find(|e| e.end == edge.end && e.kind == edge.kind)
     {
+        // 同起止同音节时，精确边优先；同为纠错边则保留代价更低的一条（如 DoubleTap 优于邻键替换）
+        if (!edge.typo && existing.typo)
+            || (edge.typo
+                && existing.typo
+                && edge.typo_penalty(8.0, 1.5) < existing.typo_penalty(8.0, 1.5))
+        {
+            *existing = edge;
+        }
+    } else {
         bucket.push(edge);
     }
+}
+
+/// T9 九宫格数字键的上下左右正交邻键（不做对角邻键，避免 3x3 键位歧义爆炸）。
+fn t9_neighbors(d: u8) -> &'static [u8] {
+    match d {
+        b'2' => b"35",
+        b'3' => b"26",
+        b'4' => b"57",
+        b'5' => b"2468",
+        b'6' => b"359",
+        b'7' => b"48",
+        b'8' => b"579",
+        b'9' => b"68",
+        _ => b"",
+    }
+}
+
+/// 为 T9 输入构建带 1 处容错的音节图（仅用于精确路径拼不出整词时的兜底）。
+///
+/// 支持三种最常见九宫格误触：相邻两数字按反、同键连击多按、上下左右邻键误触。
+pub fn build_t9_typo_graph(raw: &str) -> Option<SyllableGraph> {
+    build_t9_graph_inner(raw, false, false, true)
 }
 
 /// 为 T9 输入构建音节图。
@@ -135,6 +166,15 @@ fn push_edge_unique(edges: &mut [Vec<Edge>], edge: Edge) {
 /// - `completion`: 是否对整串末尾尚未打完的数字加入补全边（如 `6442` -> `ni ha...`）。
 /// - `jianpin`: 是否对数字段加入单键简拼边（如 `96` -> `w m` -> `我们`）。
 pub fn build_t9_graph(raw: &str, completion: bool, jianpin: bool) -> Option<SyllableGraph> {
+    build_t9_graph_inner(raw, completion, jianpin, false)
+}
+
+fn build_t9_graph_inner(
+    raw: &str,
+    completion: bool,
+    jianpin: bool,
+    typo: bool,
+) -> Option<SyllableGraph> {
     let parsed = parse_t9(raw)?;
     let n = parsed.letters.len();
     let mut edges = vec![Vec::new(); n + 1];
@@ -172,6 +212,7 @@ pub fn build_t9_graph(raw: &str, completion: bool, jianpin: bool) -> Option<Syll
                             },
                             typo: false,
                             swap: false,
+                            typo_kind: TypoKind::None,
                             completion: 0,
                         },
                     );
@@ -193,6 +234,7 @@ pub fn build_t9_graph(raw: &str, completion: bool, jianpin: bool) -> Option<Syll
                                             },
                                             typo: false,
                                             swap: false,
+                                            typo_kind: TypoKind::None,
                                             completion: 0,
                                         },
                                     );
@@ -221,6 +263,7 @@ pub fn build_t9_graph(raw: &str, completion: bool, jianpin: bool) -> Option<Syll
                                         },
                                         typo: false,
                                         swap: false,
+                                        typo_kind: TypoKind::None,
                                         completion: 0,
                                     },
                                 );
@@ -248,6 +291,7 @@ pub fn build_t9_graph(raw: &str, completion: bool, jianpin: bool) -> Option<Syll
                                         kind: EdgeKind::Jianpin { letter: ch },
                                         typo: false,
                                         swap: false,
+                                        typo_kind: TypoKind::None,
                                         completion: 1,
                                     },
                                 );
@@ -268,6 +312,7 @@ pub fn build_t9_graph(raw: &str, completion: bool, jianpin: bool) -> Option<Syll
                                         },
                                         typo: false,
                                         swap: false,
+                                        typo_kind: TypoKind::None,
                                         completion: extra,
                                     },
                                 );
@@ -291,9 +336,115 @@ pub fn build_t9_graph(raw: &str, completion: bool, jianpin: bool) -> Option<Syll
                                     kind: EdgeKind::Jianpin { letter: ch },
                                     typo: false,
                                     swap: false,
+                                    typo_kind: TypoKind::None,
                                     completion: 0,
                                 },
                             );
+                        }
+                    }
+                }
+            }
+
+            // 4. 九宫格轻量容错边（按反 / 连击多按 / 上下左右邻键替换）
+            if typo {
+                let mut buf: Vec<u8> = Vec::with_capacity(MAX_SYLLABLE_LEN + 1);
+                for i in seg_start..seg_end {
+                    let max_end = (i + MAX_SYLLABLE_LEN + 1).min(seg_end);
+                    for j in (i + 2)..=max_end {
+                        let span = &parsed.letters[i..j];
+                        let len = span.len();
+                        if len <= MAX_SYLLABLE_LEN {
+                            // 4a. 相邻两键按反
+                            for k in 0..len.saturating_sub(1) {
+                                if span[k] == span[k + 1] {
+                                    continue;
+                                }
+                                buf.clear();
+                                buf.extend_from_slice(span);
+                                buf.swap(k, k + 1);
+                                if let Ok(code) = std::str::from_utf8(&buf) {
+                                    if let Some(syls) = idx.exact.get(code) {
+                                        for &syl in syls {
+                                            push_edge_unique(
+                                                &mut edges,
+                                                Edge {
+                                                    start: i,
+                                                    end: j,
+                                                    kind: EdgeKind::Full {
+                                                        syllable: syl,
+                                                        erhua: false,
+                                                    },
+                                                    typo: true,
+                                                    swap: true,
+                                                    typo_kind: TypoKind::Swap,
+                                                    completion: 0,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            // 4b. 正交邻键替换
+                            for k in 0..len {
+                                for &nd in t9_neighbors(span[k]) {
+                                    buf.clear();
+                                    buf.extend_from_slice(span);
+                                    buf[k] = nd;
+                                    if let Ok(code) = std::str::from_utf8(&buf) {
+                                        if let Some(syls) = idx.exact.get(code) {
+                                            for &syl in syls {
+                                                push_edge_unique(
+                                                    &mut edges,
+                                                    Edge {
+                                                        start: i,
+                                                        end: j,
+                                                        kind: EdgeKind::Full {
+                                                            syllable: syl,
+                                                            erhua: false,
+                                                        },
+                                                        typo: true,
+                                                        swap: false,
+                                                        typo_kind: TypoKind::SameRowNeighbor,
+                                                        completion: 0,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // 4c. 同数字连击多按
+                        if len >= 3 {
+                            for k in 1..len {
+                                if span[k] != span[k - 1] {
+                                    continue;
+                                }
+                                buf.clear();
+                                buf.extend_from_slice(&span[..k]);
+                                buf.extend_from_slice(&span[k + 1..]);
+                                if let Ok(code) = std::str::from_utf8(&buf) {
+                                    if let Some(syls) = idx.exact.get(code) {
+                                        for &syl in syls {
+                                            push_edge_unique(
+                                                &mut edges,
+                                                Edge {
+                                                    start: i,
+                                                    end: j,
+                                                    kind: EdgeKind::Full {
+                                                        syllable: syl,
+                                                        erhua: false,
+                                                    },
+                                                    typo: true,
+                                                    swap: false,
+                                                    typo_kind: TypoKind::DoubleTap,
+                                                    completion: 0,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -572,7 +723,7 @@ men\t们\t60000\n";
         } else {
             std::sync::Arc::new(crate::lm::BigramLm::default())
         };
-        let mut engine = Engine::new(std::sync::Arc::new(lex), lm);
+        let engine = Engine::new(std::sync::Arc::new(lex), lm);
         let nnlm_path = data_dir.join("nnlm.bin");
         if nnlm_path.exists() {
             let _ = engine.load_nnlm(&nnlm_path);

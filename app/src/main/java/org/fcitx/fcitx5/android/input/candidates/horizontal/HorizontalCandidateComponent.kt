@@ -79,6 +79,7 @@ class HorizontalCandidateComponent :
                     if (isLocalPredictionMode) {
                         onLocalPredictionClick?.invoke(holder.candidate.text)
                     } else {
+                        org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel.confirmPendingTap()
                         fcitx.launchOnReady { it.select(holder.idx) }
                     }
                 }

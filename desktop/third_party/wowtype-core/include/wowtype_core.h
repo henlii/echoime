@@ -880,6 +880,9 @@ const char *wowtype_sync_paired(const char *state_file);
  * 返回 0 能用；-1 不能用，原因在 wowtype_last_error。 */
 int wowtype_sync_ping(const char *relay_url, const char *relay_key_file);
 
+/* 设置下一个按键的手机触屏空间邻键备选（如 "r:1450,w:4200"）；NULL/空串表示清空。返回 0 成功，-1 失败。 */
+int wowtype_session_set_next_spatial(WowtypeSession *session, const char *spec);
+
 #ifdef __cplusplus
 }
 #endif

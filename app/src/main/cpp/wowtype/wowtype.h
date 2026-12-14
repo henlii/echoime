@@ -88,6 +88,7 @@ private:
     std::string syncedLeftContext_;
     std::string syncedRightContext_;
     bool hasSyncedContext_ = false;
+    std::string pendingSpatialAlts_;
     mutable WowTypeAssociateResult lastAssociateResult_;
     mutable WowTypeAssociateResult lastT9SyllablesResult_;
 

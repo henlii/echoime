@@ -111,6 +111,50 @@ class EchoSyncProtocolTest {
                 nowMs = 10_000L
             )
         )
+        // 带敏感标记的密码、恢复码、安全码、CVV、含无关词 footprint 均不得放行
+        for (blocked in listOf(
+            "您的密码重置码 123456",
+            "1234-5678",
+            "12345678",
+            "信用卡安全码 4829",
+            "Your security code is 482910",
+            "Device passcode 123456",
+            "footprint 123456"
+        )) {
+            assertFalse(
+                "Sensitive secret must be blocked: $blocked",
+                SyncClipboardCoordinator.shouldPushEntry(
+                    entry = ClipboardEntry(text = blocked, sensitive = true),
+                    lastPulledHash = null,
+                    lastPulledAtMs = 0L,
+                    lastPushedHash = null,
+                    lastPushedAtMs = 0L,
+                    nowMs = 10_000L
+                )
+            )
+        }
+        // 短信/2FA 一次性验证码即便带 EXTRA_IS_SENSITIVE 标记也允许同步（含分组格式与中英短信）
+        for (otp in listOf(
+            "482910",
+            "8394",
+            "123 456",
+            "123-456",
+            "【某平台】您的验证码是 482910，5分钟内有效",
+            "验证码：123-456（5分钟内有效）",
+            "Your verification code is 123 456"
+        )) {
+            assertTrue(
+                "OTP should be synced: $otp",
+                SyncClipboardCoordinator.shouldPushEntry(
+                    entry = ClipboardEntry(text = otp, sensitive = true),
+                    lastPulledHash = null,
+                    lastPulledAtMs = 0L,
+                    lastPushedHash = null,
+                    lastPushedAtMs = 0L,
+                    nowMs = 10_000L
+                )
+            )
+        }
 
         val normalEntry = ClipboardEntry(text = "普通文本", sensitive = false)
         val hash = SyncClipboardHash.hashText(normalEntry.text)

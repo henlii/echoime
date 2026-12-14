@@ -20,13 +20,20 @@ object EchoPredictionMerger {
         previousClause: String = "",
         currentClause: String = "",
         rawBefore: String = "",
-        maxResults: Int = 10
+        maxResults: Int = 10,
+        preferNeuralOverColloquial: Boolean = false
     ): List<String> {
         val out = LinkedHashSet<String>()
         addSlice(out, clipboard, limit = 2, maxLen = 60, afterPrefix = afterPrefix, previousClause = previousClause, currentClause = currentClause, rawBefore = rawBefore, totalCap = maxResults)
-        addSlice(out, history, limit = 4, maxLen = 24, afterPrefix = afterPrefix, previousClause = previousClause, currentClause = currentClause, rawBefore = rawBefore, totalCap = maxResults)
-        addSlice(out, colloquial, limit = 2, maxLen = 24, afterPrefix = afterPrefix, previousClause = previousClause, currentClause = currentClause, rawBefore = rawBefore, totalCap = maxResults)
-        addSlice(out, libime, limit = maxResults, maxLen = 24, afterPrefix = afterPrefix, previousClause = previousClause, currentClause = currentClause, rawBefore = rawBefore, totalCap = maxResults)
+        if (preferNeuralOverColloquial) {
+            addSlice(out, history, limit = 4, maxLen = 24, afterPrefix = afterPrefix, previousClause = previousClause, currentClause = currentClause, rawBefore = rawBefore, totalCap = maxResults)
+            addSlice(out, libime, limit = maxResults, maxLen = 24, afterPrefix = afterPrefix, previousClause = previousClause, currentClause = currentClause, rawBefore = rawBefore, totalCap = maxResults)
+            addSlice(out, colloquial, limit = 2, maxLen = 24, afterPrefix = afterPrefix, previousClause = previousClause, currentClause = currentClause, rawBefore = rawBefore, totalCap = maxResults)
+        } else {
+            addSlice(out, history, limit = 4, maxLen = 24, afterPrefix = afterPrefix, previousClause = previousClause, currentClause = currentClause, rawBefore = rawBefore, totalCap = maxResults)
+            addSlice(out, colloquial, limit = 2, maxLen = 24, afterPrefix = afterPrefix, previousClause = previousClause, currentClause = currentClause, rawBefore = rawBefore, totalCap = maxResults)
+            addSlice(out, libime, limit = maxResults, maxLen = 24, afterPrefix = afterPrefix, previousClause = previousClause, currentClause = currentClause, rawBefore = rawBefore, totalCap = maxResults)
+        }
         return out.toList()
     }
 

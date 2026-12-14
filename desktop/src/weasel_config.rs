@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WeaselThemeSpec {
@@ -262,7 +261,6 @@ pub struct RimeEnvStatus {
     pub rime_dir: PathBuf,
     pub rime_dir_exists: bool,
     pub has_rime_ice: bool,
-    pub has_weasel_deployer: bool,
 }
 
 pub fn default_rime_user_dir() -> PathBuf {
@@ -278,12 +276,11 @@ pub fn default_rime_user_dir() -> PathBuf {
     PathBuf::from("Rime")
 }
 
-pub fn detect_rime_status(rime_dir: &Path, deployer_path: &str) -> RimeEnvStatus {
+pub fn detect_rime_status(rime_dir: &Path) -> RimeEnvStatus {
     RimeEnvStatus {
         rime_dir: rime_dir.to_path_buf(),
         rime_dir_exists: rime_dir.is_dir(),
         has_rime_ice: rime_dir.join("rime_ice.schema.yaml").is_file(),
-        has_weasel_deployer: !deployer_path.trim().is_empty() && Path::new(deployer_path.trim()).is_file(),
     }
 }
 
@@ -747,22 +744,6 @@ pub fn save_weasel_config(rime_dir: &Path, cfg: &WeaselAppearanceConfig) -> Resu
         write_patch_yaml_atomic(&dp_path, dp_patch)?;
     }
     Ok(())
-}
-
-pub fn trigger_weasel_deploy(deployer_path: &str) -> Result<(), String> {
-    let trimmed = deployer_path.trim();
-    if trimmed.is_empty() || !Path::new(trimmed).is_file() {
-        return Err("未找到 WeaselDeployer.exe，请先安装小狼毫或在设置中指定路径".to_string());
-    }
-    let status = Command::new(trimmed)
-        .arg("/deploy")
-        .status()
-        .map_err(|e| format!("调用小狼毫重新部署失败：{e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("小狼毫重新部署返回非零状态：{status}"))
-    }
 }
 
 /// 一次性迁移：切换至 WowType 纯 Rust 引擎后，将旧版为规避 librime 邻键干扰而写入的

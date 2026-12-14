@@ -29,6 +29,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
+import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -41,6 +42,7 @@ import org.fcitx.fcitx5.android.echoime.sync.EchoTransferHubClient
 import org.fcitx.fcitx5.android.echoime.sync.PeerConnectionState
 import org.fcitx.fcitx5.android.echoime.sync.SyncNetworkNode
 import org.fcitx.fcitx5.android.echoime.sync.TransferChatMessage
+import org.fcitx.fcitx5.android.ui.main.MainViewModel
 import org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute
 import org.fcitx.fcitx5.android.utils.navigateWithAnim
 import org.fcitx.fcitx5.android.utils.toast
@@ -57,6 +59,8 @@ import java.util.Locale
  * - 彻底移除旧「收件箱」表单，与剪贴板同步完全独立。
  */
 class EchoTransferFragment : Fragment() {
+
+    private val mainViewModel: MainViewModel by activityViewModels()
 
     private var discoveredNodes: List<SyncNetworkNode> = emptyList()
     private var selectedPeer: SyncNetworkNode? = null
@@ -420,7 +424,27 @@ class EchoTransferFragment : Fragment() {
         EchoFileTransferEngine.addNodesListener(nodesListener)
         discoveredNodes = EchoFileTransferEngine.getCachedOnlineNodes()
         updateSelfHeader()
+        mainViewModel.pendingTransferPeerId.observe(viewLifecycleOwner) { peerId ->
+            if (!peerId.isNullOrBlank()) {
+                mainViewModel.consumePendingTransferPeerId()
+                openPeerById(peerId)
+            }
+        }
         refreshNodesAndPoll(forceAnnounce = true)
+    }
+
+    private fun openPeerById(targetPeerId: String) {
+        val pid = targetPeerId.trim()
+        if (pid.isEmpty()) return
+        discoveredNodes = EchoFileTransferEngine.getCachedOnlineNodes()
+        val matched = discoveredNodes.firstOrNull { it.nodeId.equals(pid, ignoreCase = true) }
+        val node = matched ?: run {
+            val peerName = EchoTransferChatStore.messagesFor(pid)
+                .lastOrNull { it.direction == "in" && it.senderName.isNotBlank() }
+                ?.senderName
+            SyncNetworkNode(nodeId = pid, displayName = peerName ?: pid)
+        }
+        openChatWithPeer(node)
     }
 
     override fun onPause() {
@@ -432,8 +456,8 @@ class EchoTransferFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
-        EchoTransferChatStore.activeChatPeerId = selectedPeer?.nodeId
         discoveredNodes = EchoFileTransferEngine.getCachedOnlineNodes()
+        EchoTransferChatStore.activeChatPeerId = selectedPeer?.nodeId
         refreshUiFromStore()
     }
 
@@ -511,7 +535,9 @@ class EchoTransferFragment : Fragment() {
         deviceListPane.visibility = View.GONE
         chatPane.visibility = View.VISIBLE
         refreshUiFromStore()
-        connectPeer(peer)
+        if (!EchoFileTransferEngine.isPeerConnected(peer.nodeId)) {
+            connectPeer(peer)
+        }
     }
 
     private fun showDeviceListView() {

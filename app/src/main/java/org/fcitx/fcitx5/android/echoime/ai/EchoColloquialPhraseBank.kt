@@ -152,7 +152,7 @@ object EchoColloquialPhraseBank {
             TrailingPunctuation.NONE -> {
                 val cur = ctx.currentClause
                 for ((triggers, continuations) in MID_CLAUSE_RULES) {
-                    if (triggers.any { cur.endsWith(it) }) {
+                    if (triggers.any { cur == it }) {
                         addAll(continuations)
                         if (results.size >= cap) break
                     }

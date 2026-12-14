@@ -49,6 +49,14 @@ pub fn forward_to_running_instance(_send_files: &[String]) -> bool {
 pub fn open_folder(_path: &Path) {}
 pub fn open_system_keyboard_settings() {}
 
+pub fn is_explorer_context_menu_enabled() -> bool {
+    false
+}
+
+pub fn set_explorer_context_menu_enabled(_enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+
 pub fn pick_files_dialog() -> Vec<String> {
     Vec::new()
 }

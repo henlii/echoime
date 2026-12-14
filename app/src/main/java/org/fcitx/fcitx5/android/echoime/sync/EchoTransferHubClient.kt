@@ -496,7 +496,12 @@ object EchoTransferHubClient {
                     timestampMs = now
                 )
                 if (EchoTransferChatStore.appendMessage(sysMsg, markUnread = false)) {
-                    EchoTransferNotifier.notifyConnected(ctx, senderName, "relay")
+                    EchoTransferNotifier.notifyConnected(
+                        context = ctx,
+                        peerName = senderName,
+                        transport = "relay",
+                        peerNodeId = sig.fromNodeId
+                    )
                 }
             }
             "text" -> {

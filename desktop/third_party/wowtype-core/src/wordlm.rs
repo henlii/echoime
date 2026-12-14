@@ -242,6 +242,9 @@ impl LanguageModel for WordLm {
     }
 
     fn top_next(&self, prev: &str, limit: usize) -> Vec<(String, f64)> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let Some(p) = self.id(prev) else {
             return Vec::new();
         };
@@ -249,18 +252,70 @@ impl LanguageModel for WordLm {
             self.starts[p as usize] as usize,
             self.starts[p as usize + 1] as usize,
         );
-        let mut items: Vec<(String, f64)> = (a..b)
-            .map(|i| {
+        if a >= b {
+            return Vec::new();
+        }
+        let mut idx: Vec<(u32, f32)> = (a..b)
+            .map(|i| (self.curs[i], self.scores[i]))
+            .collect();
+        let cmp = |x: &(u32, f32), y: &(u32, f32)| {
+            y.1.total_cmp(&x.1)
+                .then_with(|| self.word_bytes(x.0 as usize).cmp(self.word_bytes(y.0 as usize)))
+        };
+        if idx.len() > limit {
+            idx.select_nth_unstable_by(limit, cmp);
+            idx.truncate(limit);
+        }
+        idx.sort_by(cmp);
+        idx.into_iter()
+            .map(|(cur, sc)| {
                 (
-                    // 载入时每个词都检查过是合法 UTF-8
-                    String::from_utf8_lossy(self.word_bytes(self.curs[i] as usize)).into_owned(),
-                    self.scores[i] as f64,
+                    String::from_utf8_lossy(self.word_bytes(cur as usize)).into_owned(),
+                    sc as f64,
                 )
             })
+            .collect()
+    }
+
+    fn top_next_prob(&self, prev: &str, limit: usize) -> Vec<(String, f64)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some(p) = self.id(prev) else {
+            return Vec::new();
+        };
+        let (a, b) = (
+            self.starts[p as usize] as usize,
+            self.starts[p as usize + 1] as usize,
+        );
+        if a >= b {
+            return Vec::new();
+        }
+        let mut idx: Vec<(u32, f64)> = (a..b)
+            .map(|i| {
+                let cur = self.curs[i];
+                let deg = self.starts[cur as usize + 1] - self.starts[cur as usize];
+                let score = f64::from(self.scores[i]) + 0.85 * (f64::from(deg) + 1.0).ln();
+                (cur, score)
+            })
             .collect();
-        items.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-        items.truncate(limit);
-        items
+        let cmp = |x: &(u32, f64), y: &(u32, f64)| {
+            y.1.total_cmp(&x.1)
+                .then_with(|| self.word_bytes(x.0 as usize).cmp(self.word_bytes(y.0 as usize)))
+        };
+        if idx.len() > limit {
+            idx.select_nth_unstable_by(limit, cmp);
+            idx.truncate(limit);
+        }
+        idx.sort_by(cmp);
+        idx.into_iter()
+            .map(|(cur, sc)| {
+                (
+                    String::from_utf8_lossy(self.word_bytes(cur as usize)).into_owned(),
+                    sc,
+                )
+            })
+            .collect()
     }
 }
 
@@ -571,6 +626,36 @@ mod tests {
             lm.score(Some("明天"), "面")
         );
         assert_eq!(lm.top_next("明天", 1)[0].0, "见");
+        assert_eq!(lm.top_next_prob("明天", 1)[0].0, "见");
+    }
+
+    #[test]
+    fn top_next_prob_prefers_high_out_degree_common_word() {
+        let words: Vec<String> = ["<s>", "主要是", "冷僻词", "因为", "a", "b", "c", "d", "e"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let key = |a: u64, b: u64| a << 32 | b;
+        // 「主要是 -> 冷僻词」与「主要是 -> 因为」计数相近，但「因为」后面能接很多词（高出度）
+        let bigram = vec![
+            (key(1, 2), 10),
+            (key(1, 3), 10),
+            (key(3, 4), 10),
+            (key(3, 5), 10),
+            (key(3, 6), 10),
+            (key(3, 7), 10),
+            (key(3, 8), 10),
+        ];
+        let counts = Counts {
+            words,
+            unigram: vec![10, 20, 10, 15, 10, 10, 10, 10, 10],
+            history: vec![10, 20, 0, 50, 0, 0, 0, 0, 0],
+            bigram,
+        };
+        let (bytes, _, _) = build(&counts, BuildConfig::default()).unwrap();
+        let lm = WordLm::from_bytes(&bytes).unwrap();
+        let prob = lm.top_next_prob("主要是", 2);
+        assert_eq!(prob[0].0, "因为");
     }
 
     /// 加了标记的模型分数一样；标记能读出来、能换；文件开头就能认出标记。

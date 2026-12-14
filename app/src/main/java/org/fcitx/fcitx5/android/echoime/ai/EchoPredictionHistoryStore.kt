@@ -482,7 +482,14 @@ class EchoPredictionHistoryStore private constructor(context: Context) :
         nowMs: Long,
         out: MutableMap<String, Double>
     ) {
-        val prefixes = listOf(currentClause to 1.0)
+        val prefixes = ArrayList<Pair<String, Double>>(3)
+        prefixes.add(currentClause to 1.0)
+        if (currentClause.length > 5) {
+            prefixes.add(currentClause.takeLast(5) to 0.78)
+        }
+        if (currentClause.length > 3) {
+            prefixes.add(currentClause.takeLast(3) to 0.62)
+        }
         for ((prefix, weight) in prefixes) {
             val escaped = EchoPredictionHistoryLogic.escapeLikePrefix(prefix) + "%"
             db.rawQuery(

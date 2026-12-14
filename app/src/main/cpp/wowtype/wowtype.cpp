@@ -654,6 +654,7 @@ void WowTypeEngine::applyFrame(InputContext *ic, WowTypeState *state, const Wowt
 
 void WowTypeEngine::activate(const InputMethodEntry &entry, InputContextEvent &event) {
     FCITX_UNUSED(entry);
+    pendingSpatialAlts_.clear();
     auto *ic = event.inputContext();
     ic->statusArea().addAction(StatusGroup::InputMethod, &tradAction_);
     updateTradAction(ic);
@@ -671,10 +672,12 @@ void WowTypeEngine::deactivate(const InputMethodEntry &entry, InputContextEvent 
     syncedLeftContext_.clear();
     syncedRightContext_.clear();
     hasSyncedContext_ = false;
+    pendingSpatialAlts_.clear();
 }
 
 void WowTypeEngine::reset(const InputMethodEntry &entry, InputContextEvent &event) {
     FCITX_UNUSED(entry);
+    pendingSpatialAlts_.clear();
     auto *ic = event.inputContext();
     auto *state = ic->propertyFor(&factory_);
     if (state && state->session_) {
@@ -728,6 +731,11 @@ void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &confi
         hasSyncedContext_ = true;
         return;
     }
+    if (path == "spatial") {
+        const auto *altsVal = config.valueByPath("Alts");
+        pendingSpatialAlts_ = altsVal ? *altsVal : "";
+        return;
+    }
     if (path == "t9_mode") {
         const auto *enVal = config.valueByPath("Enabled");
         bool on = enVal && (*enVal == "1" || *enVal == "true");
@@ -763,6 +771,15 @@ void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &confi
     std::lock_guard<std::mutex> lk(engineMu_);
     if (path == "sync") {
         syncUserDataLocked(eng);
+    } else if (path == "learn") {
+        const auto *leftVal = config.valueByPath("Left");
+        const auto *wordVal = config.valueByPath("Word");
+        if (wordVal && !wordVal->empty()) {
+            if (leftVal) {
+                wowtype_engine_set_context(eng, leftVal->c_str());
+            }
+            wowtype_engine_record_selection(eng, wordVal->c_str());
+        }
     } else if (path == "reload" || path == "deploy") {
         applyIniConfigLocked(eng);
         loadCustomPhrasesLocked(eng);
@@ -807,7 +824,7 @@ const Configuration *WowTypeEngine::getSubConfig(const std::string &path) const 
                 right = std::move(v);
             } else if (k == "limit") {
                 long n = std::strtol(v.c_str(), nullptr, 10);
-                if (n >= 1 && n <= 16) limit = static_cast<size_t>(n);
+                if (n >= 1 && n <= 32) limit = static_cast<size_t>(n);
             }
         }
         if (amp == std::string::npos) break;
@@ -911,6 +928,10 @@ void WowTypeEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         }
     }
 
+    if (!event.isRelease() && !pendingSpatialAlts_.empty()) {
+        wowtype_session_set_next_spatial(state->session_, pendingSpatialAlts_.c_str());
+        pendingSpatialAlts_.clear();
+    }
     const WowtypeFrame *frame = wowtype_session_key(state->session_, &k);
     if (frame) {
         applyFrame(ic, state, frame);

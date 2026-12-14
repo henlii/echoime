@@ -13,6 +13,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.ui.main.MainActivity
+import org.fcitx.fcitx5.android.ui.main.settings.SettingsRoute
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -40,7 +41,13 @@ object EchoTransferNotifier {
         return nm
     }
 
-    fun notifyConnected(context: Context, peerName: String, transport: String = "direct") {
+    fun notifyConnected(
+        context: Context,
+        peerName: String,
+        transport: String = "direct",
+        peerNodeId: String? = null
+    ) {
+        if (!peerNodeId.isNullOrBlank() && EchoTransferChatStore.activeChatPeerId == peerNodeId) return
         val body = if (transport == "relay" || transport == "webdav") {
             "$peerName 已通过实时中转与本机建立连接，可开始互传"
         } else {
@@ -49,7 +56,8 @@ object EchoTransferNotifier {
         post(
             context = context,
             title = "EchoIME 文件传输已连接",
-            body = body
+            body = body,
+            peerNodeId = peerNodeId
         )
     }
 
@@ -63,19 +71,32 @@ object EchoTransferNotifier {
         post(
             context = context,
             title = "收到来自 ${msg.senderName} 的传输",
-            body = body
+            body = body,
+            peerNodeId = msg.peerNodeId
         )
     }
 
-    private fun post(context: Context, title: String, body: String) {
+    internal fun buildTransferLaunchIntent(context: Context, peerNodeId: String? = null): Intent {
+        return Intent(context, MainActivity::class.java).apply {
+            action = Intent.ACTION_RUN
+            putExtra(MainActivity.EXTRA_SETTINGS_ROUTE, SettingsRoute.EchoTransfer)
+            if (!peerNodeId.isNullOrBlank()) {
+                putExtra(MainActivity.EXTRA_TRANSFER_PEER_ID, peerNodeId)
+            }
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+    }
+
+    private fun post(context: Context, title: String, body: String, peerNodeId: String? = null) {
         runCatching {
             val nm = ensureChannel(context) ?: return
-            val intent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            }
+            val notifId = seq.incrementAndGet()
+            val intent = buildTransferLaunchIntent(context, peerNodeId)
             val pi = PendingIntent.getActivity(
                 context,
-                0,
+                notifId,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -87,7 +108,7 @@ object EchoTransferNotifier {
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()
-            nm.notify(seq.incrementAndGet(), notif)
+            nm.notify(notifId, notif)
         }
     }
 }

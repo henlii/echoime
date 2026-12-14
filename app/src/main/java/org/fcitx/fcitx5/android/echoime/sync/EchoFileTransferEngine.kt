@@ -167,7 +167,12 @@ object EchoFileTransferEngine {
                         ),
                         markUnread = false
                     )
-                    EchoTransferNotifier.notifyConnected(appCtx, payload.fromDisplayName)
+                    EchoTransferNotifier.notifyConnected(
+                        context = appCtx,
+                        peerName = payload.fromDisplayName,
+                        transport = "direct",
+                        peerNodeId = payload.fromNodeId
+                    )
                 },
                 onMessage = { msg ->
                     EchoTransferChatStore.appendMessage(msg, markUnread = true)
@@ -643,7 +648,12 @@ object EchoFileTransferEngine {
                     )
                     EchoTransferChatStore.markWebDavConsumed(sysMsg.id)
                     if (EchoTransferChatStore.appendMessage(sysMsg, markUnread = false)) {
-                        EchoTransferNotifier.notifyConnected(appCtx, parsed.senderName, "webdav")
+                        EchoTransferNotifier.notifyConnected(
+                            context = appCtx,
+                            peerName = parsed.senderName,
+                            transport = "webdav",
+                            peerNodeId = parsed.senderNodeId
+                        )
                         count++
                     }
                     runCatching { client.delete(remoteJson) }

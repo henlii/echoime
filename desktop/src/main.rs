@@ -98,7 +98,7 @@ fn main() {
         }
     }
 
-    let cfg = AppConfig::load_or_default(&config_path);
+    let mut cfg = AppConfig::load_or_default(&config_path);
 
     if apply_staged_update {
         updater::run_apply_staged_update_mode(&config_path);
@@ -111,7 +111,6 @@ fn main() {
             &ep,
             &cfg.device_id,
             Path::new(&cfg.rime_sync_dir),
-            &cfg.weasel_deployer_path,
             true,
         ) {
             Ok(s) => {
@@ -145,6 +144,15 @@ fn main() {
             }
         }
     };
+
+    // 仅由主常驻实例与本机 HKCU 注册表同步右键菜单，避免临时副进程/更新进程覆盖可执行路径
+    let reg_ctx_menu = platform::is_explorer_context_menu_enabled();
+    if cfg.explorer_context_menu_enabled {
+        let _ = platform::set_explorer_context_menu_enabled(true);
+    } else if reg_ctx_menu {
+        cfg.explorer_context_menu_enabled = true;
+        let _ = cfg.save_atomic(&config_path);
+    }
 
     let state = AppState::new(config_path, cfg);
     let has_queued = !send_files.is_empty();
@@ -633,8 +641,13 @@ fn handle_tray_actions(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<TrayA
             TrayAction::ExternalOpenOrSend(paths) => {
                 if !paths.is_empty() {
                     if let Ok(mut q) = state.queued_send_files.lock() {
-                        q.extend(paths);
+                        for p in paths {
+                            if !q.contains(&p) {
+                                q.push(p);
+                            }
+                        }
                     }
+                    settings_bridge::push_snapshot(&state);
                     webview_window::request_open_transfer(state.clone(), None);
                 } else {
                     webview_window::request_open_settings(state.clone(), None, None);
@@ -1552,7 +1565,6 @@ pub(crate) fn trigger_rime_sync(state: &Arc<AppState>, force_weasel_sync: bool) 
             &ep,
             &cfg.device_id,
             handle.sync_dir(),
-            "",
             force_weasel_sync,
             Some(&hook),
         )
@@ -1561,7 +1573,6 @@ pub(crate) fn trigger_rime_sync(state: &Arc<AppState>, force_weasel_sync: bool) 
             &ep,
             &cfg.device_id,
             Path::new(&cfg.rime_sync_dir),
-            &cfg.weasel_deployer_path,
             force_weasel_sync,
         )
     };

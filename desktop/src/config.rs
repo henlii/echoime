@@ -60,8 +60,6 @@ pub struct AppConfig {
     #[serde(default = "default_rime_interval_min")]
     pub rime_sync_interval_min: u64,
     #[serde(default)]
-    pub weasel_deployer_path: String,
-    #[serde(default)]
     pub rime_sync_dir: String,
 
     #[serde(default = "default_inbox_poll_sec")]
@@ -201,6 +199,9 @@ pub struct AppConfig {
     pub known_dict_pack_ids: Vec<String>,
     #[serde(default)]
     pub last_dict_check_ms: u64,
+    // 资源管理器文件右键菜单「使用回响输入法传输」
+    #[serde(default)]
+    pub explorer_context_menu_enabled: bool,
 }
 
 fn default_enabled_dict_packs() -> Vec<String> {
@@ -278,7 +279,6 @@ impl Default for AppConfig {
             device_id: String::new(),
             display_name: String::new(),
             rime_sync_interval_min: default_rime_interval_min(),
-            weasel_deployer_path: String::new(),
             rime_sync_dir: String::new(),
             inbox_poll_interval_sec: default_inbox_poll_sec(),
             downloads_dir: String::new(),
@@ -343,6 +343,7 @@ impl Default for AppConfig {
             enabled_dict_packs: default_enabled_dict_packs(),
             known_dict_pack_ids: default_enabled_dict_packs(),
             last_dict_check_ms: 0,
+            explorer_context_menu_enabled: false,
         }
     }
 }
@@ -461,11 +462,6 @@ impl AppConfig {
         if self.rime_sync_dir.trim().is_empty() {
             if let Some(dir) = default_rime_sync_dir() {
                 self.rime_sync_dir = dir.to_string_lossy().to_string();
-            }
-        }
-        if self.weasel_deployer_path.trim().is_empty() {
-            if let Some(p) = detect_weasel_deployer() {
-                self.weasel_deployer_path = p.to_string_lossy().to_string();
             }
         }
         if self.downloads_dir.trim().is_empty() {
@@ -613,27 +609,6 @@ pub fn parse_installation_id(yaml: &str) -> Option<String> {
                 .to_string();
             if is_valid_device_id(&val) {
                 return Some(val);
-            }
-        }
-    }
-    None
-}
-
-fn detect_weasel_deployer() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        for base in [r"C:\Program Files\Rime", r"C:\Program Files (x86)\Rime"] {
-            let root = Path::new(base);
-            if let Ok(entries) = fs::read_dir(root) {
-                let mut candidates: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path().join("WeaselDeployer.exe"))
-                    .filter(|p| p.is_file())
-                    .collect();
-                candidates.sort();
-                if let Some(found) = candidates.pop() {
-                    return Some(found);
-                }
             }
         }
     }

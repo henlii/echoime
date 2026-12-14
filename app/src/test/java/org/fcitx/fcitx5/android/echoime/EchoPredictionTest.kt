@@ -12,6 +12,7 @@ import org.fcitx.fcitx5.android.echoime.ai.EchoLlmClient
 import org.fcitx.fcitx5.android.echoime.ai.EchoPredictionContextParser
 import org.fcitx.fcitx5.android.echoime.ai.EchoPredictionHistoryLogic
 import org.fcitx.fcitx5.android.echoime.ai.EchoPredictionMerger
+import org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel
 import org.fcitx.fcitx5.android.echoime.ai.InputScene
 import org.fcitx.fcitx5.android.echoime.ai.TrailingPunctuation
 import org.junit.Assert.assertEquals
@@ -257,5 +258,70 @@ class EchoPredictionTest {
         assertTrue(selfLoop.transitions.isEmpty())
         val keys = EchoPredictionHistoryLogic.buildTransitionQueryKeys("今天天气真不错")
         assertFalse(keys.any { it.first.length <= 2 })
+    }
+
+    @Test
+    fun midClauseColloquialOnlyExactMatchAndNeuralTakesPriority() {
+        val longMidToday = EchoPredictionContextParser.parse("我以为今天")
+        assertTrue(EchoColloquialPhraseBank.predict(longMidToday).isEmpty())
+
+        val longMidPrepare = EchoPredictionContextParser.parse("我把文件准备")
+        assertTrue(EchoColloquialPhraseBank.predict(longMidPrepare).isEmpty())
+
+        val exactMid = EchoPredictionContextParser.parse("我觉得")
+        assertTrue(EchoColloquialPhraseBank.predict(exactMid).contains("可以"))
+
+        val merged = EchoPredictionMerger.mergeLocal(
+            clipboard = listOf("482910"),
+            history = listOf("历史一", "历史二", "历史三", "历史四", "历史五"),
+            colloquial = listOf("口语兜底"),
+            libime = listOf("神经一", "神经二"),
+            maxResults = 24,
+            preferNeuralOverColloquial = true
+        )
+        assertEquals(
+            listOf("482910", "历史一", "历史二", "历史三", "历史四", "神经一", "神经二", "口语兜底"),
+            merged
+        )
+    }
+
+    @Test
+    fun spatialTouchModelComputesBorderAltsAndLearnsPersonalizedOffset() {
+        EchoSpatialTouchModel.resetForTest()
+        val boxes = mapOf(
+            'w' to EchoSpatialTouchModel.KeyBox('w', 0f, 0f, 100f, 100f),
+            'e' to EchoSpatialTouchModel.KeyBox('e', 100f, 0f, 200f, 100f),
+            'r' to EchoSpatialTouchModel.KeyBox('r', 200f, 0f, 300f, 100f)
+        )
+        // 正中点按 e (150, 50)：不产生近邻噪声
+        assertEquals("", EchoSpatialTouchModel.onLetterTap('e', 150f, 50f, boxes, nowMs = 1_000L))
+
+        // 靠近 e/r 边界点按 (195, 50)：应产出低代价邻键 r（<= 2200，可与 e 公平竞逐）
+        val borderSpec = EchoSpatialTouchModel.onLetterTap('e', 195f, 50f, boxes, nowMs = 1_200L)
+        assertTrue("borderSpec=$borderSpec", borderSpec.startsWith("r:"))
+        val rCost = borderSpec.substringAfter("r:").substringBefore(",").toInt()
+        assertTrue("expected near-border cost <= 2200, got $rCost", rCost <= 2200)
+
+        // 连续习惯偏右点按 e 并确认：个人键心 offsetX 应正向收敛且被限幅在 0.26 以内
+        var t = 2_000L
+        repeat(20) {
+            EchoSpatialTouchModel.onLetterTap('e', 175f, 50f, boxes, nowMs = t)
+            t += 100L
+        }
+        EchoSpatialTouchModel.confirmPendingTap()
+        val (dx, _) = EchoSpatialTouchModel.offsetOf('e')
+        assertTrue("expected positive learned offsetX, got $dx", dx in 0.05f..0.26f)
+
+        // 按错 r 后立刻退格并改按 e：e 的键心应进一步向误触方向微调
+        val beforeRetypeDx = EchoSpatialTouchModel.offsetOf('e').first
+        EchoSpatialTouchModel.onLetterTap('r', 205f, 50f, boxes, nowMs = t + 100L)
+        EchoSpatialTouchModel.onBackspacePressed(nowMs = t + 250L)
+        EchoSpatialTouchModel.onLetterTap('e', 150f, 50f, boxes, nowMs = t + 400L)
+        val afterRetypeDx = EchoSpatialTouchModel.offsetOf('e').first
+        assertTrue(
+            "expected retype pull to increase offsetX: before=$beforeRetypeDx after=$afterRetypeDx",
+            afterRetypeDx > beforeRetypeDx
+        )
+        EchoSpatialTouchModel.resetForTest()
     }
 }

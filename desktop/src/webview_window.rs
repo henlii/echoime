@@ -703,7 +703,7 @@ mod win_impl {
         let (w, h_px) = match kind {
             WindowKind::Settings => (1020, 700),
             WindowKind::Wizard => (680, 560),
-            WindowKind::Transfer => (840, 580),
+            WindowKind::Transfer => (720, 520),
         };
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);

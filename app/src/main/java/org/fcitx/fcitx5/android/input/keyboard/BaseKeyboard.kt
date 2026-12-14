@@ -109,6 +109,79 @@ abstract class BaseKeyboard(
 
     private val keyRows: List<ConstraintLayout>
 
+    protected var lastTouchUpX: Float = Float.NaN
+        private set
+    protected var lastTouchUpY: Float = Float.NaN
+        private set
+    private var cachedLetterKeyBoxes: Map<Char, org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel.KeyBox>? = null
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (changed) {
+            cachedLetterKeyBoxes = null
+        }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val action = ev.actionMasked
+        val recordUp = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
+        if (recordUp) {
+            val idx = ev.actionIndex
+            lastTouchUpX = ev.getX(idx)
+            lastTouchUpY = ev.getY(idx)
+        }
+        return try {
+            super.dispatchTouchEvent(ev)
+        } finally {
+            if (recordUp) {
+                lastTouchUpX = Float.NaN
+                lastTouchUpY = Float.NaN
+            }
+        }
+    }
+
+    protected fun collectLetterKeyBoxes(): Map<Char, org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel.KeyBox> {
+        cachedLetterKeyBoxes?.let { return it }
+        val out = HashMap<Char, org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel.KeyBox>(26)
+        val rowRect = Rect()
+        val keyRect = Rect()
+        for (row in keyRows) {
+            row.getHitRect(rowRect)
+            if (rowRect.width() <= 0 || rowRect.height() <= 0) continue
+            for (child in row.children) {
+                val kv = child as? TextKeyView ?: continue
+                if (kv.visibility != View.VISIBLE) continue
+                val label = when (val d = kv.def) {
+                    is KeyDef.Appearance.AltText -> d.displayText
+                    is KeyDef.Appearance.Text -> d.displayText
+                    else -> continue
+                }
+                if (label.length != 1) continue
+                val ch = label[0].lowercaseChar()
+                if (ch !in 'a'..'z') continue
+                kv.getHitRect(keyRect)
+                if (keyRect.width() <= 0 || keyRect.height() <= 0) continue
+                keyRect.offset(rowRect.left, rowRect.top)
+                // 扣除边缘扩展热区（layoutMarginLeft / layoutMarginRight），还原真实视觉键帽区域
+                val fullW = keyRect.width().toFloat()
+                val visualLeft = keyRect.left + fullW * kv.layoutMarginLeft
+                val visualRight = keyRect.right - fullW * kv.layoutMarginRight
+                if (visualRight <= visualLeft) continue
+                out[ch] = org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel.KeyBox(
+                    ch = ch,
+                    left = visualLeft,
+                    top = keyRect.top.toFloat(),
+                    right = visualRight,
+                    bottom = keyRect.bottom.toFloat()
+                )
+            }
+        }
+        if (out.size >= 26) {
+            cachedLetterKeyBoxes = out
+        }
+        return out
+    }
+
     protected var leftSidebarHost: FrameLayout? = null
         private set
 

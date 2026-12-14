@@ -93,7 +93,7 @@ pub struct EnglishWord {
     pub text: String,
     /// 选用热度，和词的热度一样衰减。
     pub entry: HistoryEntry,
-    /// 选够 [`crate::EngineConfig::auto_learn_threshold`] 次、已经收下（排到首选）。
+    /// 选够英文自动学习门槛（从候选框显式点选 1 次）、已经收下（排到首选）。
     /// 收下以后一直算数，热度衰减到门槛以下也不收回。
     pub learned: bool,
 }

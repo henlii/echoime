@@ -44,6 +44,11 @@ pub trait LanguageModel: Send + Sync {
     fn top_next(&self, _prev: &str, _limit: usize) -> Vec<(String, f64)> {
         Vec::new()
     }
+
+    /// 结合后词常见度修正后的条件概率召回（用于半句话联想，避免纯 PMI 提升把常用词挤出前排）。
+    fn top_next_prob(&self, prev: &str, limit: usize) -> Vec<(String, f64)> {
+        self.top_next(prev, limit)
+    }
 }
 
 /// 内存二元语言模型。

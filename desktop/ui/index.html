@@ -149,7 +149,7 @@
     <div class="row">
       <div>
         <div style="font-weight:600;font-size:14px" id="rimeStatusText">等待同步</div>
-        <div style="font-size:12px;color:var(--muted)">自动调用 WeaselDeployer /sync，按设备分目录同步并跳过传输目录</div>
+        <div style="font-size:12px;color:var(--muted)">内置引擎静默同步用户词库与输入习惯，按设备分目录同步并跳过传输目录</div>
       </div>
       <div style="display:flex;gap:8px">
         <button class="btn ghost" onclick="apiPost('/api/rime/test')">测试连接</button>
@@ -244,11 +244,11 @@ const HELP = {
     ]
   },
   rime: {
-    title: "Rime 词库 WebDAV 同步",
-    sub: "配合原版小狼毫 Weasel，按设备分目录双向合并词频",
-    svg: `<svg width="260" height="82" viewBox="0 0 260 82" fill="none"><rect x="16" y="18" width="76" height="46" rx="10" fill="var(--surface)" stroke="var(--brand)" stroke-width="2"/><text x="54" y="45" text-anchor="middle" font-size="11" fill="var(--text)">Weasel 导出</text><rect x="168" y="18" width="76" height="46" rx="10" fill="var(--surface)" stroke="var(--brand)" stroke-width="2"/><text x="206" y="45" text-anchor="middle" font-size="11" fill="var(--text)">WebDAV 合并</text><path d="M98 41H162M162 41L154 35M162 41L154 47" stroke="var(--brand)" stroke-width="2.5" stroke-linecap="round"/></svg>`,
+    title: "词库 WebDAV 同步",
+    sub: "内置引擎静默导出并按设备分目录双向合并词库与输入习惯",
+    svg: `<svg width="260" height="82" viewBox="0 0 260 82" fill="none"><rect x="16" y="18" width="76" height="46" rx="10" fill="var(--surface)" stroke="var(--brand)" stroke-width="2"/><text x="54" y="45" text-anchor="middle" font-size="11" fill="var(--text)">本地导出</text><rect x="168" y="18" width="76" height="46" rx="10" fill="var(--surface)" stroke="var(--brand)" stroke-width="2"/><text x="206" y="45" text-anchor="middle" font-size="11" fill="var(--text)">WebDAV 合并</text><path d="M98 41H162M162 41L154 35M162 41L154 47" stroke="var(--brand)" stroke-width="2.5" stroke-linecap="round"/></svg>`,
     items: [
-      ["四步安全同步", "先静默调用 WeaselDeployer /sync 导出本机词频 → 上传本机目录 → 拉取他机目录 → 再次合并进小狼毫。"],
+      ["静默双向同步", "先由内置引擎静默导出本机词库与输入历史 → 上传本机目录 → 拉取他机目录 → 自动合并生效。"],
       ["自动隔离传输目录", "同步词库时会自动跳过 echoime-transfer/ 目录，不污染本地 Rime sync 目录。"]
     ]
   },

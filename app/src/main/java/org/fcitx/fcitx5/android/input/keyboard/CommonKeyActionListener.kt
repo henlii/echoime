@@ -103,10 +103,28 @@ class CommonKeyActionListener :
         KeyActionListener { action, _ ->
             when (action) {
                 is FcitxKeyAction -> service.postFcitxJob {
+                    if (action.spatialAlts.isNotEmpty()) {
+                        setAddonSubConfig(
+                            "wowtype",
+                            "spatial",
+                            RawConfig(arrayOf(RawConfig("Alts", action.spatialAlts)))
+                        )
+                    }
                     sendKey(action.act, action.states.states, action.code)
                 }
-                is SymAction -> service.postFcitxJob {
-                    sendKey(action.sym, action.states)
+                is SymAction -> {
+                    when (action.sym.sym) {
+                        org.fcitx.fcitx5.android.core.FcitxKeyMapping.FcitxKey_BackSpace -> {
+                            org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel.onBackspacePressed()
+                        }
+                        org.fcitx.fcitx5.android.core.FcitxKeyMapping.FcitxKey_space,
+                        org.fcitx.fcitx5.android.core.FcitxKeyMapping.FcitxKey_Return -> {
+                            org.fcitx.fcitx5.android.echoime.ai.EchoSpatialTouchModel.confirmPendingTap()
+                        }
+                    }
+                    service.postFcitxJob {
+                        sendKey(action.sym, action.states)
+                    }
                 }
                 is CommitAction -> service.postFcitxJob {
                     commitAndReset()

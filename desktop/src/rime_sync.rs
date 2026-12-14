@@ -10,9 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 const STATE_FILE_NAME: &str = ".echoime_webdav_state.json";
 const MAX_RIME_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -255,33 +253,6 @@ pub(crate) fn should_run_weasel_sync(
     }
 }
 
-pub fn run_weasel_sync(deployer_path: &str) -> Result<bool, String> {
-    let trimmed = deployer_path.trim();
-    if trimmed.is_empty() {
-        return Ok(false);
-    }
-    let path = Path::new(trimmed);
-    if !path.is_file() {
-        return Ok(false);
-    }
-    let mut cmd = Command::new(path);
-    cmd.arg("/sync");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let status = cmd
-        .status()
-        .map_err(|e| format!("启动 WeaselDeployer /sync 失败：{e}"))?;
-    if !status.success() {
-        return Err(format!("WeaselDeployer /sync 退出码异常：{status}"));
-    }
-    thread::sleep(Duration::from_millis(1500));
-    Ok(true)
-}
-
 /// 合并他机同步来的 `custom_phrase.txt` 到本机目标文件（按 `(text, code)` 去重，保留本机表头与已有条目）。
 pub fn merge_custom_phrase_file(target: &Path, incoming: &Path) -> Result<bool, String> {
     if !incoming.is_file() {
@@ -347,14 +318,12 @@ pub fn sync_rime_webdav(
     config: &EndpointConfig,
     self_id: &str,
     sync_root: &Path,
-    weasel_deployer_path: &str,
     force_weasel_sync: bool,
 ) -> Result<RimeSyncSummary, SyncError> {
     sync_rime_webdav_with_hook(
         config,
         self_id,
         sync_root,
-        weasel_deployer_path,
         force_weasel_sync,
         None,
     )
@@ -364,7 +333,6 @@ pub fn sync_rime_webdav_with_hook(
     config: &EndpointConfig,
     self_id: &str,
     sync_root: &Path,
-    weasel_deployer_path: &str,
     force_weasel_sync: bool,
     builtin_silent_sync: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<RimeSyncSummary, SyncError> {
@@ -466,7 +434,7 @@ pub fn sync_rime_webdav_with_hook(
         let sync_res = if let Some(hook) = builtin_silent_sync {
             hook().map(|_| true)
         } else {
-            run_weasel_sync(weasel_deployer_path)
+            Ok(false)
         };
         match sync_res {
             Ok(true) => {

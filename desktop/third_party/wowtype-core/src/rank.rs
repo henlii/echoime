@@ -65,6 +65,9 @@ pub struct Feature {
     /// 不是排序特征（不进 [`Feature::to_vector`]，权重里没有它）：这个候选是模糊音关着时
     /// 模糊音兜底加进来的（`penyou` -> 朋友），不是照着打的读音。排序规则用它区分「照着打的整词」。
     pub fuzzy: bool,
+    /// 不是排序特征：整条路径上的纠错全部是「两键按反 / 中文习惯序反」（如 `rugou -> 如果`），
+    /// 用于在原读音仅拼出散字时放行高置信单整词纠错升首位。
+    pub swap_only: bool,
 }
 
 impl Feature {

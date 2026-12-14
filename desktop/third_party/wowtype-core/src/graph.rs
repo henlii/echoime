@@ -41,6 +41,26 @@ impl Default for GraphOptions {
     }
 }
 
+/// 手机触屏空间概率邻键的「近边界歧义」代价阈值（单位 1/1000）：
+/// 触点非常贴近两键交界时（<= 2.2），该邻键不标记为离散错键，而是带连续空间代价直接与主按键共同竞逐。
+pub const SPATIAL_AMBIGUOUS_MAX_MILLI: u16 = 2_200;
+
+/// 纠错边的类型，决定对应的分级扣分。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypoKind {
+    None,
+    /// 手机触屏空间概率邻键（按真实触点距离给连续代价，单位 1/1000，例如 1500 = 1.5）。
+    Spatial(u16),
+    /// 相邻两键按反（音节内/跨音节：meiyuo / zhnog / nhiao / rugou）或高频习惯错拼（jve -> jue）。
+    Swap,
+    /// 同键连击多按（haoo / zhongg）。
+    DoubleTap,
+    /// 同排左右紧邻替换（e/r、i/o、n/m、a/s 等）。
+    SameRowNeighbor,
+    /// 其余离散纠错（上下排斜邻替换、相邻多按、音节中间漏按）。
+    Standard,
+}
+
 /// 一条边。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Edge {
@@ -51,6 +71,8 @@ pub struct Edge {
     pub typo: bool,
     /// 纠错是「两键按反」（ie / ei、uo / ou），比按错一个键少罚，见 BeamConfig::swap_discount。
     pub swap: bool,
+    /// 分级纠错类别（含手机端触屏空间代价）。
+    pub typo_kind: TypoKind,
     /// 补全边：音节比实际输入多出的字母数（0 表示不是补全）。
     pub completion: u8,
 }
@@ -120,6 +142,18 @@ impl Edge {
             _ => 1,
         }
     }
+
+    /// 这条边附带的纠错/空间偏移代价（非负）。
+    pub fn typo_penalty(&self, base_typo_cost: f64, swap_discount: f64) -> f64 {
+        match self.typo_kind {
+            TypoKind::None => 0.0,
+            TypoKind::Spatial(milli) => f64::from(milli) / 1000.0,
+            TypoKind::Swap => (base_typo_cost - swap_discount).max(1.0),
+            TypoKind::DoubleTap => (base_typo_cost - swap_discount).max(1.0),
+            TypoKind::SameRowNeighbor => (base_typo_cost - 0.8).max(1.0),
+            TypoKind::Standard => base_typo_cost,
+        }
+    }
 }
 
 /// 音节图。
@@ -142,11 +176,25 @@ impl SyllableGraph {
 
     /// 用已解析的输入建图。
     pub fn build(input: &ParsedInput, options: GraphOptions) -> Self {
+        Self::build_with_spatial(input, options, &[])
+    }
+
+    /// 用已解析的输入 + 可选的手机触屏空间备选键列表建图。
+    ///
+    /// `spatial` 与 `input.letters` 等长时，每个位置给出按触点距离算出的最多若干 `(邻键小写字母, 代价千分比)`。
+    pub fn build_with_spatial(
+        input: &ParsedInput,
+        options: GraphOptions,
+        spatial: &[Vec<(u8, u16)>],
+    ) -> Self {
         let n = input.len();
         let mut edges = vec![Vec::new(); n + 1];
 
         if matches!(options.mode, GraphMode::Full | GraphMode::Mixed) {
             build_full_edges(input, options.allow_erhua, &mut edges);
+            if !spatial.is_empty() && spatial.len() == n {
+                build_spatial_edges(input, spatial, &mut edges);
+            }
         }
         if matches!(options.mode, GraphMode::Jianpin | GraphMode::Mixed) {
             build_jianpin_edges(input, &mut edges);
@@ -233,17 +281,17 @@ impl SyllableGraph {
         self.has_path(|_| true)
     }
 
-    /// 不靠纠错边能否走完（补全可以）。
+    /// 不靠纠错边与触屏空间边能否走完（补全可以）。
     pub fn has_path_without_typo(&self) -> bool {
-        self.has_path(|e| !e.typo)
+        self.has_path(|e| !e.typo && e.typo_kind == TypoKind::None)
     }
 
-    /// 不靠纠错边、补全边能否走完。
+    /// 不靠纠错边、触屏空间边、补全边能否走完。
     pub fn has_exact_path(&self) -> bool {
-        self.has_path(|e| !e.typo && e.completion == 0)
+        self.has_path(|e| !e.typo && e.typo_kind == TypoKind::None && e.completion == 0)
     }
 
-    /// 不靠纠错边、也不把句中的 r 当儿化能否走完；`exact` 时补全边也不算。
+    /// 不靠纠错边、触屏空间边，也不把句中的 r 当儿化能否走完；`exact` 时补全边也不算。
     ///
     /// `shurf`、`shurfa` 里的 r 多半是「入」的声母：只有把它当儿化（shur）才走得通时，
     /// 全拼图看着能「解释」整串，其实简拼那条路（shu r f -> 输入法）也得试（#330）。
@@ -255,7 +303,10 @@ impl SyllableGraph {
             let medial_erhua = matches!(e.kind, EdgeKind::Full { erhua: true, .. })
                 && e.end < n
                 && letters.get(e.end - 1) == Some(&b'r');
-            !e.typo && !medial_erhua && (!exact || e.completion == 0)
+            !e.typo
+                && e.typo_kind == TypoKind::None
+                && !medial_erhua
+                && (!exact || e.completion == 0)
         })
     }
 
@@ -304,13 +355,25 @@ impl SyllableGraph {
 
 fn add_edge(edges: &mut [Vec<Edge>], edge: Edge) {
     let bucket = &mut edges[edge.start];
-    // 同一段、同一个音节只留一条：精确边先加，纠错边遇到同样的音节就不再加
+    // 同一段、同一个音节只留一条：精确边优先；同为纠错/空间边时保留代价更低的那条
     if let Some(e) = bucket
         .iter_mut()
         .find(|e| e.end == edge.end && e.kind == edge.kind)
     {
-        if e.typo && edge.typo && edge.swap {
+        if !e.typo && e.typo_kind == TypoKind::None {
+            return;
+        }
+        let cur_cost = e.typo_penalty(8.0, 1.5);
+        let new_cost = edge.typo_penalty(8.0, 1.5);
+        if (!edge.typo && e.typo) || (edge.typo == e.typo && new_cost < cur_cost) {
+            let keep_swap = e.swap || edge.swap;
+            *e = edge;
+            e.swap = keep_swap;
+        } else if e.typo && edge.typo && edge.swap {
             e.swap = true;
+            if new_cost < cur_cost {
+                e.typo_kind = edge.typo_kind;
+            }
         }
     } else {
         bucket.push(edge);
@@ -324,6 +387,7 @@ fn full_edge(start: usize, end: usize, syllable: Syllable, erhua: bool) -> Edge 
         kind: EdgeKind::Full { syllable, erhua },
         typo: false,
         swap: false,
+        typo_kind: TypoKind::None,
         completion: 0,
     }
 }
@@ -392,24 +456,130 @@ fn is_neighbor(a: u8, b: u8) -> bool {
     keyboard_neighbors(a).contains(&b)
 }
 
+fn is_same_row_neighbor(a: u8, b: u8) -> bool {
+    const ROWS: [&[u8]; 3] = [b"qwertyuiop", b"asdfghjkl", b"zxcvbnm"];
+    ROWS.iter()
+        .any(|row| row.windows(2).any(|w| (w[0] == a && w[1] == b) || (w[0] == b && w[1] == a)))
+}
+
 fn syllable_of(bytes: &[u8]) -> Option<Syllable> {
     crate::syllable::syllable_from_bytes(bytes)
 }
 
-/// 纠错边：每条边只纠一处。
+/// 手机触屏空间概率边（参考 Mozc ProbableKeyEvent 与 HeliBoard ProximityInfo）：
+/// 用真实触点距离给出的邻键代价建边，紧邻键边界的触点直接与主按键公平竞逐，较远的降级为轻量纠错边。
+fn build_spatial_edges(
+    input: &ParsedInput,
+    spatial: &[Vec<(u8, u16)>],
+    edges: &mut [Vec<Edge>],
+) {
+    let n = input.len();
+    let letters = &input.letters;
+    let mut buf: Vec<u8> = Vec::with_capacity(MAX_SYLLABLE_LEN);
+    for start in 0..n {
+        let max_end = (start + MAX_SYLLABLE_LEN).min(n);
+        for end in (start + 1)..=max_end {
+            if input.forced_between(start, end) {
+                continue;
+            }
+            let text = &letters[start..end];
+            let len = text.len();
+            // 1. 单位置空间邻键替换
+            for i in 0..len {
+                for &(alt_c, cost_milli) in &spatial[start + i] {
+                    if alt_c == text[i] || cost_milli == 0 {
+                        continue;
+                    }
+                    buf.clear();
+                    buf.extend_from_slice(text);
+                    buf[i] = alt_c;
+                    if let Some(s) = syllable_of(&buf) {
+                        let near_border = cost_milli <= SPATIAL_AMBIGUOUS_MAX_MILLI;
+                        add_edge(
+                            edges,
+                            Edge {
+                                start,
+                                end,
+                                kind: EdgeKind::Full {
+                                    syllable: s,
+                                    erhua: false,
+                                },
+                                typo: !near_border,
+                                swap: false,
+                                typo_kind: TypoKind::Spatial(cost_milli),
+                                completion: 0,
+                            },
+                        );
+                    }
+                }
+            }
+            // 2. 同音节内双近边界触控（两处都落在键界附近，合并总代价 <= 4.5）
+            if len >= 2 {
+                for i in 0..len {
+                    for &(c1, m1) in &spatial[start + i] {
+                        if c1 == text[i] || m1 == 0 || m1 > SPATIAL_AMBIGUOUS_MAX_MILLI {
+                            continue;
+                        }
+                        for j in (i + 1)..len {
+                            for &(c2, m2) in &spatial[start + j] {
+                                if c2 == text[j] || m2 == 0 || m2 > SPATIAL_AMBIGUOUS_MAX_MILLI {
+                                    continue;
+                                }
+                                let sum = m1.saturating_add(m2);
+                                if sum > 4_500 {
+                                    continue;
+                                }
+                                buf.clear();
+                                buf.extend_from_slice(text);
+                                buf[i] = c1;
+                                buf[j] = c2;
+                                if let Some(s) = syllable_of(&buf) {
+                                    add_edge(
+                                        edges,
+                                        Edge {
+                                            start,
+                                            end,
+                                            kind: EdgeKind::Full {
+                                                syllable: s,
+                                                erhua: false,
+                                            },
+                                            typo: true,
+                                            swap: false,
+                                            typo_kind: TypoKind::Spatial(sum),
+                                            completion: 0,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 纠错边：每条边只纠一处，按错因分级扣分。
 ///
-/// - 替换：某个字母换成键盘上的相邻键（wrnti -> wenti）
-/// - 对调：音节内相邻两键按反（zhnog -> zhong）
-/// - 多按：多出来的那个键和前后某个键相同或相邻（haoo / haio -> hao）
-/// - 漏按：补一个字母（zhon -> zhong 由补全负责，这里管中间漏的：zhng -> zhong）
-/// - 跨音节对调：nhiao -> ni hao（Pair 边）
+/// - 替换：同排左右紧邻（SameRowNeighbor）比上下排斜邻（Standard）惩罚更轻
+/// - 对调：音节内/跨音节相邻两键按反（Swap：meiyuo / zhnog / nhiao / rugou）
+/// - 高频中文习惯错拼：j/q/x/y 后误打 v 代 u（jve/xve/qve/yve/jvn/qvn/xvn/yvn，按 Swap 档处理）
+/// - 多按：同键连击（DoubleTap：haoo）惩罚轻于相邻误碰（Standard：haio）
+/// - 漏按：音节中间补一个字母（Standard：zhng -> zhong）
 fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
     let n = input.len();
     let letters = &input.letters;
     let mut buf: Vec<u8> = Vec::with_capacity(MAX_SYLLABLE_LEN + 1);
-    let add = |edges: &mut [Vec<Edge>], start: usize, end: usize, syllable: Syllable| {
+    let add = |edges: &mut [Vec<Edge>],
+               start: usize,
+               end: usize,
+               syllable: Syllable,
+               kind: TypoKind,
+               swap: bool| {
         let mut edge = full_edge(start, end, syllable, false);
         edge.typo = true;
+        edge.swap = swap;
+        edge.typo_kind = kind;
         add_edge(edges, edge);
     };
 
@@ -423,14 +593,31 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
             let len = text.len();
 
             if len <= MAX_SYLLABLE_LEN {
-                // 替换
+                // 高频中文拼写习惯：j/q/x/y 后用 v 代替 u（jve/xve/qve/yve/jv/qv/xv/yv/jvn 等）
+                if len >= 2
+                    && matches!(text[0], b'j' | b'q' | b'x' | b'y')
+                    && text[1] == b'v'
+                {
+                    buf.clear();
+                    buf.extend_from_slice(text);
+                    buf[1] = b'u';
+                    if let Some(s) = syllable_of(&buf) {
+                        add(edges, start, end, s, TypoKind::Swap, true);
+                    }
+                }
+                // 替换（区分同排左右紧邻与上下排斜邻）
                 for i in 0..len {
                     for &c in keyboard_neighbors(text[i]) {
                         buf.clear();
                         buf.extend_from_slice(text);
                         buf[i] = c;
                         if let Some(s) = syllable_of(&buf) {
-                            add(edges, start, end, s);
+                            let kind = if is_same_row_neighbor(text[i], c) {
+                                TypoKind::SameRowNeighbor
+                            } else {
+                                TypoKind::Standard
+                            };
+                            add(edges, start, end, s, kind, false);
                         }
                     }
                 }
@@ -443,32 +630,33 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                     buf.extend_from_slice(text);
                     buf.swap(i, i + 1);
                     if let Some(s) = syllable_of(&buf) {
-                        let mut edge = full_edge(start, end, s, false);
-                        edge.typo = true;
-                        edge.swap = true;
-                        add_edge(edges, edge);
+                        add(edges, start, end, s, TypoKind::Swap, true);
                     }
                 }
             }
 
-            // 多按一个键：只删和左右邻居相同或相邻的键，避免把正常字母当成多余
+            // 多按一个键：区分同键连击（haoo / zhongg）与相邻误碰（haio）
             if len >= 2 {
                 for i in 0..len {
                     let c = text[i];
                     let left = (i > 0).then(|| text[i - 1]);
                     let right = (i + 1 < len).then(|| text[i + 1]);
-                    let stray = [left, right]
-                        .into_iter()
-                        .flatten()
-                        .any(|o| o == c || is_neighbor(o, c));
-                    if !stray {
+                    let same_repeat = [left, right].into_iter().flatten().any(|o| o == c);
+                    let neighbor_stray =
+                        !same_repeat && [left, right].into_iter().flatten().any(|o| is_neighbor(o, c));
+                    if !same_repeat && !neighbor_stray {
                         continue;
                     }
                     buf.clear();
                     buf.extend_from_slice(&text[..i]);
                     buf.extend_from_slice(&text[i + 1..]);
                     if let Some(s) = syllable_of(&buf) {
-                        add(edges, start, end, s);
+                        let kind = if same_repeat {
+                            TypoKind::DoubleTap
+                        } else {
+                            TypoKind::Standard
+                        };
+                        add(edges, start, end, s, kind, false);
                     }
                 }
             }
@@ -482,7 +670,7 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                         buf.push(c);
                         buf.extend_from_slice(&text[i..]);
                         if let Some(s) = syllable_of(&buf) {
-                            add(edges, start, end, s);
+                            add(edges, start, end, s, TypoKind::Standard, false);
                         }
                     }
                 }
@@ -519,6 +707,7 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                             kind: EdgeKind::Pair { first, second },
                             typo: true,
                             swap: true,
+                            typo_kind: TypoKind::Swap,
                             completion: 0,
                         },
                     );
@@ -584,6 +773,7 @@ fn build_jianpin_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                             kind: EdgeKind::Jianpin { letter: digraph },
                             typo: false,
                             swap: false,
+                            typo_kind: TypoKind::None,
                             completion: 0,
                         },
                     );
@@ -601,6 +791,7 @@ fn build_jianpin_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                     kind: EdgeKind::Jianpin { letter },
                     typo: false,
                     swap: false,
+                    typo_kind: TypoKind::None,
                     completion: 0,
                 },
             );

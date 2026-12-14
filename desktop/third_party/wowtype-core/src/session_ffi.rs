@@ -784,6 +784,24 @@ pub unsafe extern "C" fn wowtype_session_set_t9(session: *mut WowtypeSession, on
     handle.session.set_t9(on != 0);
 }
 
+/// 设置下一个按键的手机触屏空间邻键备选（如 `"r:1450,w:4200"`）；NULL 或空串表示清空。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_session_set_next_spatial(
+    session: *mut WowtypeSession,
+    spec: *const c_char,
+) -> c_int {
+    let Some(handle) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let text = if spec.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(spec) }.to_str().unwrap_or("")
+    };
+    handle.session.set_next_spatial(text);
+    0
+}
+
 /// 返回当前 T9 首个未锁定数字段的候选音节列表（`\n` 分隔）。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_t9_syllables(

@@ -762,6 +762,12 @@ pub struct Session<'e> {
     /// 上一次上屏学到的东西（学习日志的区间，含选句首词时学的）：上屏后紧接着按退格时撤销。
     /// 之后按了别的键、又上屏了别的字（标点、空格）、放弃时清掉。
     undo_commit: Option<std::ops::Range<u64>>,
+    /// 上一次上屏对应的 `(原始输入, 上屏文本)`，紧接着按退格时用于触发负反馈降权。
+    last_commit_reject: Option<(String, String)>,
+    /// 下一个按键附带的手机触屏空间概率备选（如 `[(b'r', 1450)]`）。
+    pending_spatial: Vec<(u8, u16)>,
+    /// 与 `self.input` 字节等长的空间备选数组（仅 ASCII 字母位置可能非空）。
+    spatial_alts: Vec<Vec<(u8, u16)>>,
     /// 这次上屏开始学习前的学习日志位置（没有已选的词时，上屏的学习从这里算）。
     commit_start: Option<u64>,
     /// 开发者模式的记录（默认关），见 [`Session::set_trace`]。
@@ -840,6 +846,9 @@ impl Default for Session<'_> {
             tool: None,
             now_ms: 0,
             undo_commit: None,
+            last_commit_reject: None,
+            pending_spatial: Vec::new(),
+            spatial_alts: Vec::new(),
             commit_start: None,
             trace: Trace::default(),
             association: None,
@@ -942,6 +951,7 @@ impl<'e> Session<'e> {
         let replace_end = replace_start + code.len();
         let replacement = format!("{syl}'");
         self.input.replace_range(replace_start..replace_end, &replacement);
+        self.spatial_alts.clear();
         self.caret = None;
         self.fresh = false;
         self.frame(true)
@@ -1092,8 +1102,16 @@ impl<'e> Session<'e> {
             // 上屏后紧接着按退格（编辑区空着，退格要交给应用删字）：刚才那次上屏是打错了，
             // 学到的东西退回去。按了别的键就不算了（只修最近一次、只在紧接着时）
             let undo = self.undo_commit.take();
-            if let Some(span) = undo.filter(|_| self.backspace_undoes(key)) {
-                self.unlearn(&span);
+            let reject = self.last_commit_reject.take();
+            if self.backspace_undoes(key) {
+                if let Some(span) = undo {
+                    self.unlearn(&span);
+                }
+                if let Some((raw_in, text)) = reject {
+                    if let Some(engine) = self.engine {
+                        engine.record_backspace_rejection(&raw_in, &text);
+                    }
+                }
             }
             if let Some(text) = self.trace.last_commit.take() {
                 if self.tracing() && self.backspace_undoes(key) {
@@ -1118,6 +1136,10 @@ impl<'e> Session<'e> {
             Some(handled) => handled,
             None => self.handle_key(key),
         };
+        if !is_modifier_keysym(key.keysym) {
+            // 任何非修饰键处理完毕后若未消耗 pending_spatial，立刻清空防串键污染下一个字母
+            self.pending_spatial.clear();
+        }
         if !handled && key.keysym != 0 && !is_modifier_keysym(key.keysym) {
             // 这个键交给了应用（退格、Delete、方向键、回车、快捷键、英文和半角的字……），
             // 应用里的字或光标可能变了：会话记的光标前的字、上文都不算数了。
@@ -1421,7 +1443,12 @@ impl<'e> Session<'e> {
             return;
         };
         let just = self.last_choice.as_ref().map(|c| c.text.clone()).unwrap_or_default();
-        let plain = engine.associate(&self.context, &just, self.page_size().min(9));
+        let plain = engine.associate_with_right(
+            &self.context,
+            &just,
+            &self.right_context,
+            self.page_size().min(9),
+        );
         if plain.is_empty() {
             return;
         }
@@ -2560,6 +2587,7 @@ impl<'e> Session<'e> {
         self.fresh = false;
         // 和上屏了一个标点一样：退格不再撤销刚学的词，联想也不出了
         self.undo_commit = None;
+        self.last_commit_reject = None;
         self.association_due = false;
         self.close_association();
     }
@@ -2636,6 +2664,7 @@ impl<'e> Session<'e> {
         };
         // 后面又上屏了别的（标点、空格）：退格删的是它，不是刚才学的词；联想也不出了
         self.undo_commit = None;
+        self.last_commit_reject = None;
         self.association_due = false;
         self.close_association();
         if self.translating() {
@@ -2670,6 +2699,7 @@ impl<'e> Session<'e> {
             return;
         }
         self.undo_commit = None;
+        self.last_commit_reject = None;
         self.association_due = false;
         self.close_association();
         self.pair_typed(text.chars().count());
@@ -2700,6 +2730,11 @@ impl<'e> Session<'e> {
                     if at > self.rest_start() {
                         let prev = self.input[..at].chars().next_back().map_or(1, char::len_utf8);
                         self.input.replace_range(at - prev..at, "");
+                        if self.spatial_alts.len() >= at {
+                            self.spatial_alts.drain(at - prev..at);
+                        } else {
+                            self.spatial_alts.clear();
+                        }
                         self.caret = Some(at - prev);
                     } else {
                         self.pop_selection();
@@ -2708,11 +2743,14 @@ impl<'e> Session<'e> {
                     if self.t9 {
                         if let Some(unlocked) = crate::t9::unlock_trailing_syllable(&self.input) {
                             self.input = unlocked;
+                            self.spatial_alts.clear();
                         } else {
                             self.input.pop();
+                            self.spatial_alts.truncate(self.input.len());
                         }
                     } else {
                         self.input.pop();
+                        self.spatial_alts.truncate(self.input.len());
                     }
                 }
                 self.fresh = false;
@@ -3233,15 +3271,38 @@ impl<'e> Session<'e> {
         // 还没选词的部分最多 MAX_PENDING_BYTES 个键：再长的键吃掉不收。候选是每按一个键重算的，
         // 一长串只打声母的输入（zhzhzh…）耗时涨得比长度快，56 个字母时一个键要 200 ms
         if self.remaining().len() >= MAX_PENDING_BYTES && !self.calc_active() {
+            self.pending_spatial.clear();
             return;
         }
+        let alts = if c.is_ascii_alphabetic() {
+            std::mem::take(&mut self.pending_spatial)
+        } else {
+            self.pending_spatial.clear();
+            Vec::new()
+        };
         let at = self.caret();
         if at < self.input.len() {
             // 光标在拼音中间（#129）：插在光标处，光标跟着往后
+            self.sync_spatial_len();
             self.input.insert(at, c);
+            if c.len_utf8() == 1 {
+                self.spatial_alts.insert(at, alts);
+            } else {
+                for _ in 0..c.len_utf8() {
+                    self.spatial_alts.insert(at, Vec::new());
+                }
+            }
             self.caret = Some(at + c.len_utf8());
         } else {
+            self.sync_spatial_len();
             self.input.push(c);
+            if c.len_utf8() == 1 {
+                self.spatial_alts.push(alts);
+            } else {
+                for _ in 0..c.len_utf8() {
+                    self.spatial_alts.push(Vec::new());
+                }
+            }
         }
         self.fresh = false;
     }
@@ -3282,6 +3343,7 @@ impl<'e> Session<'e> {
             self.shift.down = None;
             self.shift.switched = None;
             self.undo_commit = None;
+            self.last_commit_reject = None;
         }
         if commit_pending && !self.translation.source.is_empty() {
             self.commit_source();
@@ -3432,6 +3494,8 @@ impl<'e> Session<'e> {
         }
         while self.pop_selection() {}
         self.input.clear();
+        self.spatial_alts.clear();
+        self.pending_spatial.clear();
         self.caret = None;
         self.fresh = false;
     }
@@ -3444,6 +3508,39 @@ impl<'e> Session<'e> {
         self.unlearn(&selection.learn);
         self.fresh = false;
         true
+    }
+
+    /// 手机端触屏按键前传入下一个字母的空间邻键备选（格式如 `"r:1450,w:4200"`，空串表示清空）。
+    pub fn set_next_spatial(&mut self, spec: &str) {
+        self.pending_spatial.clear();
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        for part in trimmed.split(',') {
+            if self.pending_spatial.len() >= 2 {
+                break;
+            }
+            let Some((k, v)) = part.split_once(':') else {
+                continue;
+            };
+            let kb = k.trim().as_bytes();
+            if kb.len() != 1 || !kb[0].is_ascii_alphabetic() {
+                continue;
+            }
+            let Ok(cost) = v.trim().parse::<u16>() else {
+                continue;
+            };
+            if (1..=8_000).contains(&cost) {
+                self.pending_spatial.push((kb[0].to_ascii_lowercase(), cost));
+            }
+        }
+    }
+
+    fn sync_spatial_len(&mut self) {
+        if self.spatial_alts.len() != self.input.len() {
+            self.spatial_alts.resize(self.input.len(), Vec::new());
+        }
     }
 
     /// 还没选词的那段在 input 里从哪个字节开始。
@@ -3489,6 +3586,11 @@ impl<'e> Session<'e> {
             keysym::END => self.caret = None,
             keysym::DELETE if at < len => {
                 self.input.replace_range(at..at + next, "");
+                if self.spatial_alts.len() >= at + next {
+                    self.spatial_alts.drain(at..at + next);
+                } else {
+                    self.spatial_alts.clear();
+                }
                 self.caret = (at < self.input.len()).then_some(at);
                 self.fresh = false;
                 if self.input.is_empty() {
@@ -3571,11 +3673,33 @@ impl<'e> Session<'e> {
         let context = self.context.clone() + &self.selected_text();
         engine.set_context(utf8_tail(&context, CONTEXT_BYTES));
         engine.set_right_context(utf8_head(&self.right_context, RIGHT_CONTEXT_BYTES));
-        let Ok(found) = (if self.t9 {
+        let mut used_spatial = false;
+        if !self.t9 && self.spatial_alts.len() == self.input.len() {
+            let start = (self.selected_bytes() + skip).min(self.input.len());
+            let tail_bytes = &self.input.as_bytes()[start..];
+            let tail_alts = &self.spatial_alts[start..];
+            if tail_alts.iter().any(|v| !v.is_empty()) {
+                let letter_alts: Vec<Vec<(u8, u16)>> = tail_bytes
+                    .iter()
+                    .zip(tail_alts.iter())
+                    .filter(|(&b, _)| b.is_ascii_alphabetic())
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                if !letter_alts.is_empty() {
+                    engine.set_spatial_keys(letter_alts);
+                    used_spatial = true;
+                }
+            }
+        }
+        let queried = if self.t9 {
             engine.try_t9_input(pinyin)
         } else {
             engine.try_input(pinyin)
-        }) else {
+        };
+        if used_spatial {
+            engine.clear_spatial_keys();
+        }
+        let Ok(found) = queried else {
             return Vec::new();
         };
         let mut all: Vec<Candidate> = found
@@ -3932,7 +4056,7 @@ impl<'e> Session<'e> {
         if self.engine.is_some() && learns && !self.wubi() && !self.sensitive() {
             self.learned = true;
             if english {
-                // 选够次数后收进用户英文词表，下次打 verah 还原成 Verah 并排首选。
+                // 选 1 次即收进用户英文词表，下次打 verah 还原成 Verah 并排首选。
                 // 不走普通选词：w 行不存纯 ASCII，收进拼音词库也没有合法读音。
                 if let Some(engine) = self.engine {
                     engine.record_english_selection(tail);
@@ -3940,6 +4064,18 @@ impl<'e> Session<'e> {
             } else if !tail.is_empty() && !raw_tail {
                 // 带上拼音：选够次数后引擎会自动把这个词收进用户词库
                 self.learn(tail, tail_pinyin);
+                // 中英混排候选（如 EchoIME输入法）：同步记住其中嵌入的纯英文词
+                if tail.bytes().any(|b| b.is_ascii_alphabetic())
+                    && tail.chars().any(|c| !c.is_ascii())
+                {
+                    if let Some(engine) = self.engine {
+                        for tok in tail.split(|c: char| !c.is_ascii_alphabetic()) {
+                            if tok.len() >= 2 {
+                                engine.record_english_selection(tok);
+                            }
+                        }
+                    }
+                }
             }
             // 以词定字取出来的字对不上读音时拼音是空的，这样拼成的不学
             if !english
@@ -4014,12 +4150,16 @@ impl<'e> Session<'e> {
             .map(|s| s.learn.start)
             .or(self.commit_start)
             .unwrap_or(end);
+        let committed_raw = self.input.clone();
         self.commit_start = None;
         self.selections.clear();
         self.clear();
         self.emit(&text);
         if !text.is_empty() {
             self.undo_commit = (start < end).then_some(start..end);
+            if !committed_raw.is_empty() && !self.wubi() && !self.sensitive() {
+                self.last_commit_reject = Some((committed_raw, text));
+            }
         }
     }
 
@@ -4033,6 +4173,7 @@ impl<'e> Session<'e> {
     /// 过渡：外壳往原始输入后面加字（计算器的算式、双拼的分号、表情面板的搜索词）。
     pub fn append(&mut self, text: &str) {
         self.input.push_str(text);
+        self.spatial_alts.clear();
         self.fresh = false;
     }
 }

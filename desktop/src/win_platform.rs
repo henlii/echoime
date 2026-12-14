@@ -203,6 +203,130 @@ pub fn open_folder(path: &Path) {
     }
 }
 
+const EXPLORER_SEND_SHELL_KEY: &str = "Software\\Classes\\*\\shell\\EchoIMESendFile";
+const EXPLORER_SEND_CMD_KEY: &str = "Software\\Classes\\*\\shell\\EchoIMESendFile\\command";
+
+pub fn is_explorer_context_menu_enabled() -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+    let sub = to_wide(EXPLORER_SEND_CMD_KEY);
+    let mut hkey: HKEY = null_mut();
+    unsafe {
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey);
+        if rc == ERROR_SUCCESS {
+            RegCloseKey(hkey);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn set_explorer_context_menu_enabled(enabled: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_WRITE, REG_SZ,
+    };
+
+    let shell_sub = to_wide(EXPLORER_SEND_SHELL_KEY);
+    if !enabled {
+        let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, shell_sub.as_ptr()) };
+        if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+            return Ok(());
+        }
+        return Err(format!("删除资源管理器右键菜单失败（错误码 {rc}）"));
+    }
+
+    let exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败：{e}"))?;
+    let exe_str = exe.to_string_lossy();
+    let icon_value = exe
+        .parent()
+        .map(|p| p.join("echoime.ico"))
+        .filter(|p| p.is_file())
+        .map(|p| format!("\"{}\"", p.to_string_lossy()))
+        .unwrap_or_else(|| format!("\"{exe_str}\",0"));
+    let cmd_value = format!("\"{exe_str}\" --send \"%1\"");
+
+    let set_reg_sz = |hkey: HKEY, name: Option<&str>, val: &str| -> Result<(), String> {
+        let name_w = name.map(to_wide);
+        let name_ptr = name_w.as_ref().map_or(null(), |v| v.as_ptr());
+        let val_w = to_wide(val);
+        let bytes_len = (val_w.len() * 2) as u32;
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_ptr,
+                0,
+                REG_SZ,
+                val_w.as_ptr() as *const u8,
+                bytes_len,
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("写入注册表项失败（错误码 {rc}）"))
+        }
+    };
+
+    let mut shell_hkey: HKEY = null_mut();
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            shell_sub.as_ptr(),
+            0,
+            null(),
+            0,
+            KEY_WRITE,
+            null(),
+            &mut shell_hkey,
+            null_mut(),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(format!("创建右键菜单注册表键失败（错误码 {rc}）"));
+    }
+    let r1 = set_reg_sz(shell_hkey, None, "使用回响输入法传输")
+        .and_then(|_| set_reg_sz(shell_hkey, Some("Icon"), &icon_value));
+    unsafe { RegCloseKey(shell_hkey) };
+    if let Err(err) = r1 {
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, shell_sub.as_ptr()) };
+        return Err(err);
+    }
+
+    let cmd_sub = to_wide(EXPLORER_SEND_CMD_KEY);
+    let mut cmd_hkey: HKEY = null_mut();
+    let rc2 = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            cmd_sub.as_ptr(),
+            0,
+            null(),
+            0,
+            KEY_WRITE,
+            null(),
+            &mut cmd_hkey,
+            null_mut(),
+        )
+    };
+    if rc2 != ERROR_SUCCESS {
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, shell_sub.as_ptr()) };
+        return Err(format!("创建右键菜单命令键失败（错误码 {rc2}）"));
+    }
+    let r2 = set_reg_sz(cmd_hkey, None, &cmd_value);
+    unsafe { RegCloseKey(cmd_hkey) };
+    if let Err(err) = r2 {
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, shell_sub.as_ptr()) };
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub fn open_system_keyboard_settings() {
     unsafe {
         let op = to_wide("open");
@@ -787,13 +911,139 @@ fn is_sensitive_clipboard_present() -> bool {
     false
 }
 
+fn has_word_token(haystack: &str, token: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let tb = token.as_bytes();
+    if tb.is_empty() || hb.len() < tb.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + tb.len();
+        let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn has_embedded_otp_digits(bytes: &[u8]) -> bool {
+    // 支持独立 4..=8 位连续数字，或 3-3 分隔格式（如 123 456 / 123-456）
+    let n = bytes.len();
+    let mut i = 0;
+    while i < n {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let run = i - start;
+        if (4..=8).contains(&run) {
+            return true;
+        }
+        if run == 3
+            && i + 4 <= n
+            && (bytes[i] == b' ' || bytes[i] == b'-')
+            && bytes[i + 1..i + 4].iter().all(|b| b.is_ascii_digit())
+            && (i + 4 == n || !bytes[i + 4].is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_verification_code_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    let char_len = trimmed.chars().count();
+    if char_len == 0 || char_len > 200 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for secret_kw in [
+        "密码",
+        "口令",
+        "私钥",
+        "安全码",
+        "恢复码",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "private key",
+        "security code",
+        "passcode",
+        "recovery code",
+        "cvv",
+        "cvc",
+        "pin",
+    ] {
+        if secret_kw.is_ascii() {
+            if has_word_token(&lower, secret_kw) {
+                return false;
+            }
+        } else if lower.contains(secret_kw) {
+            return false;
+        }
+    }
+    let bytes = trimmed.as_bytes();
+    // 敏感剪贴板无关键词时仅放行最常见的 4 位 / 6 位短信与 TOTP 验证码（排除 4-4 恢复码与 8 位 PIN）
+    let is_pure_4_or_6 =
+        (bytes.len() == 4 || bytes.len() == 6) && bytes.iter().all(|b| b.is_ascii_digit());
+    let is_split_6 = bytes.len() == 7
+        && (bytes[3] == b' ' || bytes[3] == b'-')
+        && bytes[..3].iter().all(|b| b.is_ascii_digit())
+        && bytes[4..].iter().all(|b| b.is_ascii_digit());
+    if is_pure_4_or_6 || is_split_6 {
+        return true;
+    }
+    let has_otp_kw = ["验证码", "动态码", "校验码", "确认码"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+        || ["verification code", "one-time code", "auth code", "otp"]
+            .iter()
+            .any(|kw| has_word_token(&lower, kw));
+    has_otp_kw && has_embedded_otp_digits(bytes)
+}
+
 pub fn read_clipboard_content(max_bytes: u64) -> Option<ClipboardContent> {
     unsafe {
         if OpenClipboard(null_mut()) == 0 {
             return None;
         }
         let result = (|| -> Option<ClipboardContent> {
-            if is_sensitive_clipboard_present() {
+            let sensitive = is_sensitive_clipboard_present();
+            if sensitive {
+                // 敏感剪贴板严控拷贝上限（<= 1024 字节），只放行一次性验证码文本，密码/大文本/图片/文件一律不读
+                const MAX_SENSITIVE_UTF16_BYTES: usize = 1024;
+                if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
+                    let h = GetClipboardData(CF_UNICODETEXT);
+                    if !h.is_null() {
+                        let sz = GlobalSize(h);
+                        if sz > 0 && sz <= MAX_SENSITIVE_UTF16_BYTES {
+                            let ptr = GlobalLock(h) as *const u16;
+                            if !ptr.is_null() {
+                                let max_u16 = sz / 2;
+                                let slice = std::slice::from_raw_parts(ptr, max_u16);
+                                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                                let text = String::from_utf16_lossy(&slice[..end]);
+                                GlobalUnlock(h);
+                                if is_verification_code_text(&text) {
+                                    return Some(ClipboardContent::Text(text));
+                                }
+                            }
+                        }
+                    }
+                }
                 return None;
             }
             // 1. Registered PNG format

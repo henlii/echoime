@@ -78,7 +78,9 @@ class MainActivity : AppCompatActivity() {
                 viewModel.enableToolbarShadow()
             }
         }
-        processIntent(intent)
+        if (savedInstanceState == null) {
+            processIntent(intent)
+        }
         checkNotificationPermission()
         EchoUpdateManager.ensureInitialized(this)
         EchoUpdateManager.checkInBackgroundIfDue(force = false)
@@ -87,6 +89,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         processIntent(intent)
     }
 
@@ -140,6 +143,17 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 val route = intent.parcelable<SettingsRoute>(EXTRA_SETTINGS_ROUTE) ?: return
+                intent.removeExtra(EXTRA_SETTINGS_ROUTE)
+                val transferPeerId = intent.getStringExtra(EXTRA_TRANSFER_PEER_ID)
+                if (route == SettingsRoute.EchoTransfer && !transferPeerId.isNullOrBlank()) {
+                    intent.removeExtra(EXTRA_TRANSFER_PEER_ID)
+                    viewModel.requestOpenTransferPeer(transferPeerId)
+                }
+                if (route == SettingsRoute.EchoTransfer &&
+                    navController.currentDestination?.hasRoute<SettingsRoute.EchoTransfer>() == true
+                ) {
+                    return
+                }
                 navController.popBackStack(SettingsRoute.Index, false)
                 navController.navigateWithAnim(route)
             }
@@ -194,6 +208,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_SETTINGS_ROUTE = "${BuildConfig.APPLICATION_ID}.EXTRA_SETTINGS_ROUTE"
         const val EXTRA_START_UPDATE = "${BuildConfig.APPLICATION_ID}.EXTRA_START_UPDATE"
+        const val EXTRA_TRANSFER_PEER_ID = "${BuildConfig.APPLICATION_ID}.EXTRA_TRANSFER_PEER_ID"
         private var onboardingAutoShown = false
     }
 

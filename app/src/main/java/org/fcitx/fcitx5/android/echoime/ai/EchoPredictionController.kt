@@ -292,7 +292,7 @@ class EchoPredictionController :
                     emptyList()
                 }
                 val history = if (canLearnHistory()) {
-                    EchoPredictionHistoryStore.getInstance(service).query(ctx, maxResults = 5)
+                    EchoPredictionHistoryStore.getInstance(service).query(ctx, maxResults = 6)
                 } else {
                     emptyList()
                 }
@@ -303,7 +303,7 @@ class EchoPredictionController :
                     val raw = fcitx.runOnReady {
                         getAddonSubConfig(
                             "wowtype",
-                            "associate?limit=8&left=$encLeft&right=$encRight"
+                            "associate?limit=24&left=$encLeft&right=$encRight"
                         )
                     }
                     raw.findByName("cfg")?.findByName("Items")?.value
@@ -318,7 +318,7 @@ class EchoPredictionController :
                     EchoLocalPredictor.predict(
                         context = ctx.currentClause,
                         afterPunctuation = false,
-                        maxResults = 8
+                        maxResults = 16
                     )
                 } else {
                     emptyList()
@@ -340,7 +340,8 @@ class EchoPredictionController :
                 previousClause = ctx.previousClause,
                 currentClause = ctx.currentClause,
                 rawBefore = ctx.rawBefore,
-                maxResults = MAX_PREDICTIONS
+                maxResults = MAX_PREDICTIONS,
+                preferNeuralOverColloquial = ctx.trailingPunctuation == TrailingPunctuation.NONE && libimeCands.isNotEmpty()
             )
 
             lastContext = ctx
@@ -526,6 +527,18 @@ class EchoPredictionController :
                 service.lifecycleScope.launch(Dispatchers.IO) {
                     EchoPredictionHistoryStore.getInstance(service).recordPredictionAccepted(ctx, word)
                 }
+                val leftCtx = ctx.rawBefore
+                service.lifecycleScope.launch {
+                    runCatching {
+                        fcitx.runIfReady {
+                            setAddonSubConfig(
+                                "wowtype",
+                                "learn",
+                                RawConfig(arrayOf(RawConfig("Left", leftCtx), RawConfig("Word", word)))
+                            )
+                        }
+                    }
+                }
             }
             val prevClause = if (ctx.currentClause.isNotEmpty()) ctx.currentClause else ctx.previousClause
             EchoLocalPredictor.buildLearnPair(prevClause, word)?.let { (prev, next) ->
@@ -592,7 +605,7 @@ class EchoPredictionController :
     companion object {
         private const val CONTEXT_FETCH_CHARS = 160
         private const val AFTER_FETCH_CHARS = 24
-        private const val MAX_PREDICTIONS = 10
+        private const val MAX_PREDICTIONS = 24
         private const val POST_COMMIT_DELAY_MS = 45L
         private const val CURSOR_MOVE_DEBOUNCE_MS = 110L
         private const val CHAIN_PREDICT_DELAY_MS = 45L

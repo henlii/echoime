@@ -102,6 +102,8 @@ pub struct BeamWord {
     pub typos: usize,
     /// 其中几处是两键按反。
     pub swaps: usize,
+    /// 这个词累计的分级纠错/触屏空间代价。
+    pub typo_cost: f64,
     /// 补全多出的字母数（用户还没打的部分）。
     pub completion: usize,
     /// 在输入里的字母区间 [start, end)。
@@ -267,6 +269,7 @@ struct Lookup {
     ends_abbrev: bool,
     typos: usize,
     swaps: usize,
+    typo_cost: f64,
     completion: usize,
     start: usize,
     end: usize,
@@ -312,6 +315,12 @@ pub fn beam_search(
         text_hash: TEXT_HASH_SEED,
     });
 
+    // 长句（>= 12 字母）放宽到最多 3 处纠错，避免长句多打错一处时整句崩掉
+    let effective_max_typos = if n >= 12 && config.max_typos >= 2 {
+        config.max_typos.max(3)
+    } else {
+        config.max_typos
+    };
     let per_word = config.histories_per_word.max(1);
     for pos in 0..n {
         if buckets[pos].is_empty() {
@@ -337,7 +346,7 @@ pub fn beam_search(
             let prev_text = state.word.map(|(f, i)| spans[f][i].word.text.clone());
             for (idx, span) in spans[pos].iter().enumerate() {
                 let word = &span.word;
-                if state.typos + word.typos > config.max_typos {
+                if state.typos + word.typos > effective_max_typos {
                     continue;
                 }
                 let (lm_raw, covered) = if word.known {
@@ -348,7 +357,7 @@ pub fn beam_search(
                 } else {
                     (0.0, 0)
                 };
-                let typo_cost = (config.typo_cost * word.typos as f64 - config.swap_discount * word.swaps as f64)
+                let typo_cost = word.typo_cost
                     + config.completion_cost * word.completion as f64
                     + abbrev_penalty(graph, word, config);
                 let next = Node {
@@ -372,16 +381,21 @@ pub fn beam_search(
     // 终点不按末词去重：保留多样性，最后按整句文本去重
     let mut finals = std::mem::take(&mut buckets[n]);
     finals.sort_by(|a, b| b.score.total_cmp(&a.score));
-    // 截断时纠错最少的整句也至少留几条（同 prune）
+    // 截断时：纠错最少的整句至少留 TYPED_RESERVE 条，同时给 1 处纠错路径保底留 TYPO_RESERVE 条进 NNLM 复评
     let fewest = finals.iter().map(|s| s.typos).min().unwrap_or(0);
     let mut typed = 0usize;
+    let mut typo_kept = 0usize;
     let mut kept = 0usize;
     finals.retain(|node| {
         let is_typed = node.typos == fewest;
-        let keep = kept < final_cap || (is_typed && typed < TYPED_RESERVE);
+        let is_typo_one = node.typos == fewest + 1;
+        let keep = kept < final_cap
+            || (is_typed && typed < TYPED_RESERVE)
+            || (is_typo_one && typo_kept < TYPO_RESERVE);
         if keep {
             kept += 1;
             typed += usize::from(is_typed);
+            typo_kept += usize::from(is_typo_one);
         }
         keep
     });
@@ -469,9 +483,7 @@ pub fn first_words(
     .into_iter()
     .filter(|s| s.word.known && s.word.end < n)
     .map(|s| {
-        let cost = s.lexical
-            + (config.typo_cost * s.word.typos as f64 - config.swap_discount * s.word.swaps as f64)
-            + abbrev_penalty(graph, &s.word, config);
+        let cost = s.lexical + s.word.typo_cost + abbrev_penalty(graph, &s.word, config);
         (s.word, cost)
     })
     .collect();
@@ -535,7 +547,7 @@ pub fn all_first_words(
     .filter(|s| s.word.known)
     .map(|s| {
         let cost = s.lexical
-            + (config.typo_cost * s.word.typos as f64 - config.swap_discount * s.word.swaps as f64)
+            + s.word.typo_cost
             + config.completion_cost * s.word.completion as f64
             + abbrev_penalty(graph, &s.word, config);
         (s.word, cost)
@@ -578,6 +590,7 @@ fn collect_spans(
         max_syllables,
         0,
         0,
+        0.0,
         &mut keys,
         &mut found,
         config,
@@ -673,6 +686,7 @@ fn collect_spans(
                     ends_abbrev: lookup.ends_abbrev,
                     typos: lookup.typos,
                     swaps: lookup.swaps,
+                    typo_cost: lookup.typo_cost,
                     completion: lookup.completion,
                     start: lookup.start,
                     end: lookup.end,
@@ -703,6 +717,7 @@ fn collect_dfs(
     max_syllables: usize,
     typos: usize,
     swaps: usize,
+    typo_cost: f64,
     keys: &mut Vec<SyllableQuery>,
     out: &mut Found,
     config: &BeamConfig,
@@ -711,6 +726,7 @@ fn collect_dfs(
     for edge in graph.edges_from(pos) {
         let edge_typos = typos + usize::from(edge.typo);
         let edge_swaps = swaps + usize::from(edge.typo && edge.swap);
+        let edge_typo_cost = typo_cost + edge.typo_penalty(config.typo_cost, config.swap_discount);
         if edge_typos > config.max_typos_per_word {
             continue;
         }
@@ -727,9 +743,8 @@ fn collect_dfs(
         let common = !(rare && !jianpin && edge.completion == 0 && edge_typos == 0);
         let skip_ext = !config.rare_ext_chars && keys.len() == 1;
         let lookup = out.lookups.len() as u32;
-        // 排序用的代价：和以前组内排序时现算的一样（词典代价 + 纠错、补全的代价）
-        let extra = (config.typo_cost * edge_typos as f64 - config.swap_discount * edge_swaps as f64)
-            + config.completion_cost * usize::from(edge.completion) as f64;
+        // 排序用的代价：词典代价 + 分级纠错/触屏空间代价 + 补全代价
+        let extra = edge_typo_cost + config.completion_cost * usize::from(edge.completion) as f64;
         let total_freq = out.total_freq;
         let before_hits = out.hits.len();
         let (hits, text) = (&mut out.hits, &mut out.text);
@@ -757,6 +772,7 @@ fn collect_dfs(
                 ends_abbrev: keys.last().is_some_and(|q| q.is_jianpin()),
                 typos: edge_typos,
                 swaps: edge_swaps,
+                typo_cost: edge_typo_cost,
                 completion: usize::from(edge.completion),
                 start,
                 end: edge.end,
@@ -771,6 +787,7 @@ fn collect_dfs(
                 max_syllables,
                 edge_typos,
                 edge_swaps,
+                edge_typo_cost,
                 keys,
                 out,
                 config,
@@ -807,6 +824,7 @@ fn unknown_word(edge: &Edge) -> BeamWord {
         ends_abbrev: query.is_jianpin(),
         typos: 0,
         swaps: 0,
+        typo_cost: 0.0,
         completion: 0,
         start: edge.start,
         end: edge.end,
@@ -822,26 +840,13 @@ fn pinyin_of(keys: &[SyllableQuery]) -> String {
 
 /// 纠错最少的状态在每个位置至少留这么多个，不管分数排第几（见 [`prune`]）。
 const TYPED_RESERVE: usize = 4;
+/// 同时给 1 处纠错路径在每个位置保留的保底名额（供 NNLM 复评救回误剪的纠错整句）。
+const TYPO_RESERVE: usize = 3;
 
-/// 同一位置内剪枝：末词相同、纠错处数也相同的状态最多留 `per_word` 条（[`BeamConfig::histories_per_word`]），
-/// 而且文字得不一样；再取前 beam_size。
-///
-/// 二元模型下末词相同的状态后续完全等价，只留最好的一条（`per_word` = 1）就够选出分数最高的整句。
-/// 但那样最后剩下的整句只在句尾不同，句子中间的另一种选法早被并掉了；多留几条，神经语言模型重排时才有的挑。
-/// 末词相同、前面的字也一样只是切法不同的（不 | 知道 | 的、不知道 | 的）只算一条，不占名额。
-///
-/// 纠错处数不同的不能并成一条：`cehaohou` 走到 hao 后面时，「的 | 好」（c 当成按错的 d，「的」词频高）
-/// 和「测 | 好」末词都是「好」，以前只留分数高的「的 | 好」，没纠错的读法到这里就断了，
-/// 最后只剩「的好后」「得好后」两个候选，连 `ce` 的单字都选不到。
-///
-/// 另外，这个位置上纠错最少的那些状态至少留 [`TYPED_RESERVE`] 个，哪怕分数排在 beam_size 以外：
-/// 「照着打的字母读」的路径必须能走到底，排不排第一由后面的排序决定。
 fn prune<'a, F>(states: Vec<Node>, beam_size: usize, per_word: usize, last_word: F) -> Vec<Node>
 where
     F: Fn(&Node) -> Option<&'a str>,
 {
-    // 按分数从高到低、同分的按原来的先后（和对 states 本身稳定排序一样），只排（分数, 下标）：
-    // 一个位置能堆上千个状态，整个 Node 搬来搬去比比较本身慢（#227）
     let mut order: Vec<(f64, u32)> = states
         .iter()
         .enumerate()
@@ -849,30 +854,39 @@ where
         .collect();
     order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let fewest = states.iter().map(|s| s.typos).min().unwrap_or(0);
+    let typo_reserve = if states.iter().any(|s| s.typos == fewest + 1) {
+        TYPO_RESERVE
+    } else {
+        0
+    };
     let mut seen: HashMap<(&'a str, usize), usize> = HashMap::new();
     let mut texts: HashSet<(u64, &'a str, usize)> = HashSet::new();
-    let mut out = Vec::with_capacity(beam_size + TYPED_RESERVE);
+    let mut out = Vec::with_capacity(beam_size + TYPED_RESERVE + typo_reserve);
     let mut typed = 0usize;
+    let mut typo_kept = 0usize;
     for state in order.iter().map(|&(_, i)| states[i as usize]) {
         let full = out.len() >= beam_size;
-        if full && (state.typos != fewest || typed >= TYPED_RESERVE) {
-            if typed >= TYPED_RESERVE {
-                break;
+        if full {
+            let need_typed = state.typos == fewest && typed < TYPED_RESERVE;
+            let need_typo = state.typos == fewest + 1 && typo_kept < typo_reserve;
+            if !need_typed && !need_typo {
+                if typed >= TYPED_RESERVE && typo_kept >= typo_reserve {
+                    break;
+                }
+                continue;
             }
-            continue;
         }
         let last = last_word(&state).unwrap_or("");
         let kept = seen.entry((last, state.typos)).or_insert(0);
         if *kept >= per_word {
             continue;
         }
-        // 末词相同、前面的字也一样（只是切法不同）的只留分数最高的那条，不占这个末词的名额。
-        // 末词不同的不管字一不一样都留：二元模型下它们后面接的词分数不同
         if per_word > 1 && !texts.insert((state.text_hash, last, state.typos)) {
             continue;
         }
         *kept += 1;
         typed += usize::from(state.typos == fewest);
+        typo_kept += usize::from(state.typos == fewest + 1);
         out.push(state);
     }
     out

@@ -6,6 +6,12 @@ package org.fcitx.fcitx5.android.echoime.sync
 
 import android.content.ClipData
 import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import androidx.annotation.Keep
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,19 +42,38 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 /**
- * SyncClipboard 前台协调器：
- * - 强引用监听 ClipboardManager，通过 CONFLATED 通道保序推送最新非敏感文本；
+ * SyncClipboard 跨设备剪贴板同步协调器：
+ * - 作为系统默认输入法直接监听系统剪贴板变化，支持后台实时推送全部文本（含密码管理器等敏感项）；
+ * - 后台保持 SSE 实时事件流（不支持 SSE 时自动回退为低频轮询），电脑端复制后无需弹起键盘也能实时拉取；
  * - 写入远端拉取内容前设置防回环窗口（3,000 ms），阻断双端循环；
- * - 自动轮询不会用已拉取过的旧文本覆盖用户刚复制的敏感剪贴板项；
- * - 输入法窗口弹出时触发轻量 ETag 拉取并在窗口活跃期间按间隔轮询。
+ * - 自动轮询不会用已处理过的旧文本覆盖本地刚复制的新内容。
  */
 object SyncClipboardCoordinator {
 
     internal const val LOOP_GUARD_WINDOW_MS = 3_000L
     internal const val PUSH_DEDUP_WINDOW_MS = 1_500L
+    internal const val ANDROID_CLIPBOARD_SAFE_UTF16_CHARS = 200_000
     internal val PUSH_RETRY_DELAYS_MS = longArrayOf(1_500L, 4_000L)
+
+    private sealed interface PushPayload {
+        val hash: String
+
+        data class RichText(
+            val text: String,
+            val html: String,
+            override val hash: String
+        ) : PushPayload
+
+        data class LocalAttachment(
+            val fileName: String,
+            val tempFile: File,
+            val isImage: Boolean,
+            override val hash: String
+        ) : PushPayload
+    }
 
     data class RemoteAttachment(
         val fileName: String,
@@ -83,7 +108,14 @@ object SyncClipboardCoordinator {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pullMutex = Mutex()
     private val stateLock = Any()
-    private val pushQueue = Channel<String>(Channel.CONFLATED)
+    private val pushQueue = Channel<PushPayload>(
+        capacity = Channel.CONFLATED,
+        onUndeliveredElement = { dropped ->
+            if (dropped is PushPayload.LocalAttachment) {
+                dropped.tempFile.delete()
+            }
+        }
+    )
     private val pushSeq = MutableStateFlow(0L)
     private val attachmentListeners = WeakHashSet<OnAttachmentUpdateListener>()
     private val pendingLargeListeners = WeakHashSet<OnPendingLargeUpdateListener>()
@@ -94,6 +126,13 @@ object SyncClipboardCoordinator {
     @Volatile
     private var imeWindowVisible = false
 
+    @Volatile
+    private var systemClipboardRegistered = false
+
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private var lastSystemClipTimestamp = -1L
+    private var lastSystemClipHash = 0
+
     private var pollingJob: Job? = null
     private var sseJob: Job? = null
     @Volatile
@@ -101,12 +140,15 @@ object SyncClipboardCoordinator {
     @Volatile
     private var sseConnected: Boolean = false
     @Volatile
+    private var sseLastFrameAtMs: Long = 0L
+    @Volatile
     private var sseUnsupportedForConfig: EndpointConfig? = null
     private var cachedConfig: EndpointConfig? = null
     private var cachedClient: SyncClipboardClient? = null
 
     private var lastEtag: String? = null
     private var lastPulledHash: String? = null
+    private var lastPulledPlainTextHash: String? = null
     private var lastPulledAtMs: Long = 0L
     private var lastPushedHash: String? = null
     private var lastPushedAtMs: Long = 0L
@@ -118,19 +160,101 @@ object SyncClipboardCoordinator {
     private val echoPrefs get() = AppPrefs.getInstance().echoSync
 
     @Keep
-    private val clipboardListener = ClipboardManager.OnClipboardUpdateListener { entry ->
-        onLocalClipboardUpdate(entry)
+    private val systemClipboardListener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+        val clip = runCatching { appContext.clipboardManager.primaryClip }.getOrNull() ?: return@OnPrimaryClipChangedListener
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ts = clip.description.timestamp
+            if (ts > 0L && ts == lastSystemClipTimestamp) return@OnPrimaryClipChangedListener
+            if (ts > 0L) lastSystemClipTimestamp = ts
+        } else {
+            val ts = System.currentTimeMillis()
+            val h = clip.hashCode()
+            if (ts - lastSystemClipTimestamp < 100L && h == lastSystemClipHash) return@OnPrimaryClipChangedListener
+            lastSystemClipTimestamp = ts
+            lastSystemClipHash = h
+        }
+        val localUris = mutableListOf<Uri>()
+        for (idx in 0 until clip.itemCount) {
+            val u = clip.getItemAt(idx)?.uri ?: continue
+            val scheme = u.scheme?.lowercase(Locale.ROOT)
+            if (scheme == "content" || scheme == "file") {
+                localUris.add(u)
+            }
+        }
+        // 参考 Windows：一次复制多个文件/图片时静默跳过
+        if (localUris.size > 1) {
+            Timber.d("SyncClipboard skipped multi-file clipboard (${localUris.size} items)")
+            return@OnPrimaryClipChangedListener
+        }
+        if (localUris.size == 1) {
+            val singleUri = localUris[0]
+            val descMime = (0 until clip.description.mimeTypeCount)
+                .mapNotNull { clip.description.getMimeType(it) }
+                .firstOrNull {
+                    !it.equals("text/plain", true) &&
+                        !it.equals("text/html", true) &&
+                        !it.equals("text/uri-list", true)
+                }
+            scope.launch(Dispatchers.IO) {
+                onLocalAttachmentUriUpdate(singleUri, descMime)
+            }
+            return@OnPrimaryClipChangedListener
+        }
+        val firstItem = if (clip.itemCount > 0) clip.getItemAt(0) else null
+        val rawText = firstItem?.text?.toString()
+            ?: runCatching { firstItem?.coerceToText(appContext)?.toString() }.getOrNull()
+            ?: ""
+        val rawHtml = firstItem?.htmlText.orEmpty()
+        scope.launch(Dispatchers.IO) {
+            onLocalTextUpdate(rawText, rawHtml)
+        }
     }
 
     @Keep
     private val configChangeListener = ManagedPreference.OnChangeListener<Any> { _, _ ->
         resetClientState()
-        if (imeWindowVisible && echoPrefs.scEnabled.getValue()) {
+        updateSystemClipboardListener()
+        if (echoPrefs.scEnabled.getValue()) {
             startPolling()
             startSse()
-        } else if (!echoPrefs.scEnabled.getValue()) {
+        } else {
             stopPolling()
             stopSse()
+        }
+    }
+
+    private fun updateSystemClipboardListener() {
+        val apply: () -> Unit = {
+            synchronized(stateLock) {
+                val wantRegistered = initialized && echoPrefs.scEnabled.getValue() && echoPrefs.scAutoPush.getValue()
+                if (wantRegistered && !systemClipboardRegistered) {
+                    runCatching {
+                        appContext.clipboardManager.addPrimaryClipChangedListener(systemClipboardListener)
+                        systemClipboardRegistered = true
+                    }
+                } else if (!wantRegistered && systemClipboardRegistered) {
+                    runCatching {
+                        appContext.clipboardManager.removePrimaryClipChangedListener(systemClipboardListener)
+                    }
+                    systemClipboardRegistered = false
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            apply()
+        } else {
+            mainHandler.post(apply)
+        }
+    }
+
+    private fun pruneStalePushTempFiles() {
+        scope.launch(Dispatchers.IO) {
+            val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L
+            attachmentCacheDir().listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith(SyncClipboardClient.TEMP_FILE_PREFIX) && f.lastModified() < cutoff) {
+                    f.delete()
+                }
+            }
         }
     }
 
@@ -139,7 +263,6 @@ object SyncClipboardCoordinator {
             if (initialized) return
             initialized = true
         }
-        ClipboardManager.addOnUpdateListener(clipboardListener)
         listOf(
             echoPrefs.serverPrimaryUrl,
             echoPrefs.serverBackupUrl,
@@ -147,6 +270,7 @@ object SyncClipboardCoordinator {
             echoPrefs.serverPassword,
             echoPrefs.useSeparateEndpoints,
             echoPrefs.scEnabled,
+            echoPrefs.scAutoPush,
             echoPrefs.scPrimaryUrl,
             echoPrefs.scBackupUrl,
             echoPrefs.scUsername,
@@ -156,8 +280,28 @@ object SyncClipboardCoordinator {
             @Suppress("UNCHECKED_CAST")
             (pref as ManagedPreference<Any>).registerOnChangeListener(configChangeListener)
         }
+        pruneStalePushTempFiles()
         startPushConsumer()
+        ensureBackgroundSyncStarted()
         Timber.i("SyncClipboardCoordinator initialized for ${context.packageName}")
+    }
+
+    fun ensureBackgroundSyncStarted() {
+        if (!initialized) return
+        updateSystemClipboardListener()
+        if (!echoPrefs.scEnabled.getValue()) {
+            stopPolling()
+            stopSse()
+            return
+        }
+        val needStartPolling: Boolean
+        val needStartSse: Boolean
+        synchronized(stateLock) {
+            needStartPolling = pollingJob?.isActive != true
+            needStartSse = sseJob?.isActive != true
+        }
+        if (needStartPolling) startPolling()
+        if (needStartSse) startSse()
     }
 
     fun onImeWindowShown() {
@@ -166,19 +310,21 @@ object SyncClipboardCoordinator {
             EchoTransferHubClient.ensureStarted(appContext)
         }
         if (!echoPrefs.scEnabled.getValue()) return
-        // 后台复制的短信验证码等可能在键盘未聚焦时被系统挡掉回调；在 IO 线程补检近期剪贴板，避免阻塞主线程或拿旧剪贴板覆盖 PC 新内容
+        ensureBackgroundSyncStarted()
+        // 部分厂商 ROM 偶发延迟后台回调，键盘弹起时补检近期剪贴板并立即同步一次远端状态
         scope.launch(Dispatchers.IO) {
             pushRecentClipboardIfNeeded()
             pullOnceInternal(forceResetEtag = false)
         }
-        startPolling()
-        startSse()
+        // 未确认 SSE 实时吐帧时切回前台短轮询间隔
+        if (!isSseFresh()) {
+            startPolling()
+        }
     }
 
     fun onImeWindowHidden() {
         imeWindowVisible = false
-        stopPolling()
-        stopSse()
+        // 保持后台 SSE 实时接收与低频轮询回退，不随键盘收起而断开同步
     }
 
     suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
@@ -349,48 +495,26 @@ object SyncClipboardCoordinator {
             norm == normalizeHash(persistedDismissedAttachmentHash)
     }
 
-    // 敏感剪贴板无关键词时仅放行 4 位 / 6 位短信与 TOTP 验证码（排除 4-4 恢复码与 8 位 PIN）
-    private val PURE_OTP_REGEX = Regex("""^(?:\d{4}|\d{6}|\d{3}[\s-]\d{3})$""")
-    private val EMBEDDED_OTP_REGEX = Regex("""(?<!\d)(?:\d{4,8}|\d{3}[\s-]\d{3})(?!\d)""")
-    private val OTP_ZH_KEYWORDS = listOf("验证码", "动态码", "校验码", "确认码")
-    private val OTP_EN_REGEX = Regex("""\b(?:verification code|one-time code|auth code|otp)\b""")
-    private val SECRET_ZH_KEYWORDS = listOf("密码", "口令", "私钥", "安全码", "恢复码")
-    private val SECRET_EN_REGEX = Regex(
-        """\b(?:password|passwd|secret|token|api_key|apikey|private key|security code|passcode|recovery code|cvv|cvc|pin)\b"""
-    )
-
-    internal fun isVerificationCodeText(text: String): Boolean {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty() || trimmed.length > 200) return false
-        val lower = trimmed.lowercase(Locale.ROOT)
-        if (SECRET_ZH_KEYWORDS.any { lower.contains(it) } || SECRET_EN_REGEX.containsMatchIn(lower)) {
-            return false
-        }
-        if (PURE_OTP_REGEX.matches(trimmed)) return true
-        val hasOtpKeyword = OTP_ZH_KEYWORDS.any { lower.contains(it) } || OTP_EN_REGEX.containsMatchIn(lower)
-        return hasOtpKeyword && EMBEDDED_OTP_REGEX.containsMatchIn(trimmed)
-    }
-
     internal fun shouldPushEntry(
         entry: ClipboardEntry,
         lastPulledHash: String?,
         lastPulledAtMs: Long,
         lastPushedHash: String?,
         lastPushedAtMs: Long,
-        nowMs: Long
+        nowMs: Long,
+        html: String = "",
+        lastPulledPlainTextHash: String? = null
     ): Boolean {
-        // 敏感剪贴板项过滤：密码绝不上传，但放行短信/2FA 一次性验证码
-        if (entry.sensitive && !isVerificationCodeText(entry.text)) return false
+        // 自建私有服务器场景不过滤敏感剪贴板，超长文本保留前段丢弃尾部
         if (entry.text.isEmpty()) return false
-        // 超过 10 MB 自动同步上限时静默跳过，不打扰用户（大文件改走分享或手动选节点）
-        val maxBytes = SyncClipboardClient.AUTO_SYNC_MAX_ATTACHMENT_BYTES
-        if (entry.text.length > maxBytes ||
-            (entry.text.length > maxBytes / 3 && entry.text.toByteArray(Charsets.UTF_8).size.toLong() > maxBytes)
+        val maxBytes = SyncClipboardClient.AUTO_SYNC_MAX_ATTACHMENT_BYTES.toInt()
+        val (cleanText, cleanHtml) = SyncClipboardHash.prepareRichText(entry.text, html, maxBytes)
+        if (cleanText.isEmpty()) return false
+        val hash = SyncClipboardHash.hashRichText(cleanText, cleanHtml)
+        val plainHash = SyncClipboardHash.hashText(cleanText)
+        if ((hash == lastPulledHash || (lastPulledPlainTextHash != null && plainHash == lastPulledPlainTextHash)) &&
+            (nowMs - lastPulledAtMs) <= LOOP_GUARD_WINDOW_MS
         ) {
-            return false
-        }
-        val hash = SyncClipboardHash.hashText(entry.text)
-        if (hash == lastPulledHash && (nowMs - lastPulledAtMs) <= LOOP_GUARD_WINDOW_MS) {
             return false
         }
         if (hash == lastPushedHash && (nowMs - lastPushedAtMs) <= PUSH_DEDUP_WINDOW_MS) {
@@ -408,9 +532,14 @@ object SyncClipboardCoordinator {
         pulledText: String,
         inFlightPushHash: String? = null,
         persistedSyncedHash: String? = null,
-        persistedDismissedHash: String? = null
+        persistedDismissedHash: String? = null,
+        pulledHtml: String = "",
+        currentLocalHtml: String = ""
     ): Boolean {
-        if (!forceManualPull && currentLocalText != null && currentLocalText == pulledText) {
+        val localMatchesExact = currentLocalText != null &&
+            currentLocalText == pulledText &&
+            (pulledHtml.isEmpty() || currentLocalHtml == pulledHtml)
+        if (!forceManualPull && localMatchesExact) {
             return true
         }
         val normTextHash = normalizeHash(textHash) ?: return false
@@ -420,9 +549,9 @@ object SyncClipboardCoordinator {
             normTextHash == normalizeHash(persistedSyncedHash) ||
             normTextHash == normalizeHash(persistedDismissedHash)
         if (!alreadySeen) return false
-        // 自动轮询时若该远端文本已被处理过，绝不再写回剪贴板，避免覆盖用户刚复制的敏感密码或反复触发弹窗
+        // 自动轮询时若该远端文本已被处理过，绝不再写回剪贴板，避免覆盖本地刚复制的新内容
         if (!forceManualPull) return true
-        return currentLocalText == pulledText
+        return localMatchesExact
     }
 
     internal suspend fun <T> executePushWithRetry(
@@ -457,10 +586,18 @@ object SyncClipboardCoordinator {
 
     private fun startPushConsumer() {
         scope.launch {
-            for (text in pushQueue) {
+            for (payload in pushQueue) {
                 val gen = pushSeq.value
-                if (!echoPrefs.scEnabled.getValue() || !echoPrefs.scAutoPush.getValue()) continue
-                val pushingHash = SyncClipboardHash.hashText(text)
+                val pushingHash = payload.hash
+                if (!echoPrefs.scEnabled.getValue() || !echoPrefs.scAutoPush.getValue()) {
+                    if (payload is PushPayload.LocalAttachment) payload.tempFile.delete()
+                    synchronized(stateLock) {
+                        if (inFlightPushHash == pushingHash) {
+                            inFlightPushHash = null
+                        }
+                    }
+                    continue
+                }
                 synchronized(stateLock) {
                     inFlightPushHash = pushingHash
                 }
@@ -483,10 +620,17 @@ object SyncClipboardCoordinator {
                         attempt = {
                             val client = getOrCreateClient()
                                 ?: return@executePushWithRetry Result.failure(NonRetryableSyncException("未配置主服务器地址"))
-                            client.pushText(text)
+                            when (payload) {
+                                is PushPayload.RichText -> client.pushText(payload.text, payload.html)
+                                is PushPayload.LocalAttachment ->
+                                    client.pushFile(payload.fileName, payload.tempFile, payload.isImage)
+                            }
                         }
                     )
                 } finally {
+                    if (payload is PushPayload.LocalAttachment) {
+                        payload.tempFile.delete()
+                    }
                     synchronized(stateLock) {
                         if (inFlightPushHash == pushingHash) {
                             inFlightPushHash = null
@@ -502,12 +646,25 @@ object SyncClipboardCoordinator {
                         lastEtag = null
                     }
                     val internalPrefs = AppPrefs.getInstance().internal
-                    internalPrefs.lastSyncedClipboardHash.setValue(norm)
-                    if (normalizeHash(internalPrefs.lastDismissedClipboardTextHash.getValue()) != norm) {
-                        internalPrefs.lastDismissedClipboardTextHash.setValue("")
-                    }
                     val route = if (pushed.usedBackup) "备用" else "主"
-                    recordStatus("已推送文本（${route}端点，${text.length} 字）")
+                    when (payload) {
+                        is PushPayload.RichText -> {
+                            internalPrefs.lastSyncedClipboardHash.setValue(norm)
+                            if (normalizeHash(internalPrefs.lastDismissedClipboardTextHash.getValue()) != norm) {
+                                internalPrefs.lastDismissedClipboardTextHash.setValue("")
+                            }
+                            val kindLabel = if (payload.html.isEmpty()) "文本" else "富文本"
+                            recordStatus("已推送${kindLabel}（${route}端点，${payload.text.length} 字）")
+                        }
+                        is PushPayload.LocalAttachment -> {
+                            internalPrefs.lastSyncedAttachmentHash.setValue(norm)
+                            if (normalizeHash(internalPrefs.lastDismissedAttachmentHash.getValue()) != norm) {
+                                internalPrefs.lastDismissedAttachmentHash.setValue("")
+                            }
+                            val kindLabel = if (payload.isImage) "图片" else "文件"
+                            recordStatus("已推送${kindLabel}（${route}端点，${payload.fileName}）")
+                        }
+                    }
                 }.onFailure { err ->
                     Timber.w(err, "SyncClipboard push failed")
                     recordStatus("推送失败：${err.message ?: err.javaClass.simpleName}")
@@ -516,15 +673,26 @@ object SyncClipboardCoordinator {
         }
     }
 
+    private fun isSseFresh(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return sseConnected && sseLastFrameAtMs > 0L && (nowMs - sseLastFrameAtMs) <= 40_000L
+    }
+
     private fun startPolling() {
         synchronized(stateLock) {
             pollingJob?.cancel()
             pollingJob = scope.launch {
-                while (isActive && imeWindowVisible && echoPrefs.scEnabled.getValue()) {
+                while (isActive && echoPrefs.scEnabled.getValue()) {
                     val configuredSec = echoPrefs.scPollIntervalSec.getValue().coerceIn(2, 300)
-                    val effectiveSec = if (sseConnected) maxOf(configuredSec, 30) else configuredSec
+                    // 仅在 SSE 40 秒内真实收到过帧时降频，防止反代缓冲憋住 SSE 导致同步卡顿
+                    val sseFresh = isSseFresh()
+                    val effectiveSec = when {
+                        imeWindowVisible && sseFresh -> maxOf(configuredSec, 25)
+                        imeWindowVisible -> configuredSec
+                        sseFresh -> maxOf(configuredSec, 90)
+                        else -> maxOf(configuredSec, 5)
+                    }
                     delay(effectiveSec * 1_000L)
-                    if (!imeWindowVisible || !echoPrefs.scEnabled.getValue()) break
+                    if (!echoPrefs.scEnabled.getValue()) break
                     pullOnceInternal(forceResetEtag = false)
                 }
             }
@@ -538,8 +706,8 @@ object SyncClipboardCoordinator {
         }
     }
 
-    internal fun parseSseClipboardEtag(dataLine: String): String? {
-        val marker = "\"etag\""
+    private fun parseSseJsonStringField(dataLine: String, fieldName: String): String? {
+        val marker = "\"$fieldName\""
         val idx = dataLine.indexOf(marker)
         if (idx < 0) return null
         val colon = dataLine.indexOf(':', idx + marker.length)
@@ -564,18 +732,25 @@ object SyncClipboardCoordinator {
         return null
     }
 
+    internal fun parseSseClipboardEtag(dataLine: String): String? =
+        parseSseJsonStringField(dataLine, "etag")
+
+    internal fun parseSseClipboardHash(dataLine: String): String? =
+        parseSseJsonStringField(dataLine, "hash")
+
     private fun startSse() {
         synchronized(stateLock) {
             sseJob?.cancel()
             sseActiveCall?.cancel()
             sseActiveCall = null
             sseConnected = false
+            sseLastFrameAtMs = 0L
             val cfg = currentConfig()
             if (!cfg.isConfigured() || sseUnsupportedForConfig == cfg) return
             sseJob = scope.launch {
                 val backoffSec = longArrayOf(2L, 5L, 15L, 30L)
                 var attempt = 0
-                while (isActive && imeWindowVisible && echoPrefs.scEnabled.getValue()) {
+                while (isActive && echoPrefs.scEnabled.getValue()) {
                     val activeCfg = currentConfig()
                     if (!activeCfg.isConfigured() || sseUnsupportedForConfig == activeCfg) break
                     val candidates = listOfNotNull(
@@ -585,7 +760,7 @@ object SyncClipboardCoordinator {
                     var unsupported = false
                     var connectedOnce = false
                     for (baseUrl in candidates) {
-                        if (!isActive || !imeWindowVisible || !echoPrefs.scEnabled.getValue()) break
+                        if (!isActive || !echoPrefs.scEnabled.getValue()) break
                         val parsed = baseUrl.trimEnd('/').toHttpUrlOrNull() ?: continue
                         val url = parsed.newBuilder()
                             .addPathSegment("api")
@@ -608,8 +783,11 @@ object SyncClipboardCoordinator {
                                         attempt = 0
                                         val source = resp.body?.source()
                                         var currentEvent = ""
-                                        while (isActive && imeWindowVisible && source != null) {
+                                        while (isActive && echoPrefs.scEnabled.getValue() && source != null) {
                                             val line = source.readUtf8Line() ?: break
+                                            if (line.isNotEmpty()) {
+                                                sseLastFrameAtMs = System.currentTimeMillis()
+                                            }
                                             when {
                                                 line.startsWith("event:") -> {
                                                     currentEvent = line.removePrefix("event:").trim()
@@ -618,8 +796,16 @@ object SyncClipboardCoordinator {
                                                     val data = line.removePrefix("data:").trim()
                                                     if (currentEvent == "clipboard") {
                                                         val remoteEtag = parseSseClipboardEtag(data)
-                                                        val localEtag = synchronized(stateLock) { lastEtag }
-                                                        if (remoteEtag == null || remoteEtag != localEtag) {
+                                                        val remoteHash = normalizeHash(parseSseClipboardHash(data))
+                                                        val shouldSkip = synchronized(stateLock) {
+                                                            (remoteEtag != null && remoteEtag == lastEtag) ||
+                                                                (remoteHash != null && (
+                                                                    remoteHash == normalizeHash(lastPushedHash) ||
+                                                                        remoteHash == normalizeHash(lastPulledHash) ||
+                                                                        remoteHash == normalizeHash(inFlightPushHash)
+                                                                    ))
+                                                        }
+                                                        if (!shouldSkip) {
                                                             scope.launch {
                                                                 pullOnceInternal(forceResetEtag = false)
                                                             }
@@ -641,6 +827,7 @@ object SyncClipboardCoordinator {
                             // 网络波动或主动取消，由外层决定是否退避重连
                         } finally {
                             sseConnected = false
+                            sseLastFrameAtMs = 0L
                             if (sseActiveCall === call) {
                                 sseActiveCall = null
                             }
@@ -651,7 +838,7 @@ object SyncClipboardCoordinator {
                         sseUnsupportedForConfig = activeCfg
                         break
                     }
-                    if (!isActive || !imeWindowVisible || !echoPrefs.scEnabled.getValue()) break
+                    if (!isActive || !echoPrefs.scEnabled.getValue()) break
                     val waitSec = backoffSec[attempt.coerceAtMost(backoffSec.lastIndex)]
                     attempt++
                     delay(waitSec * 1_000L)
@@ -674,30 +861,44 @@ object SyncClipboardCoordinator {
         if (!echoPrefs.scEnabled.getValue() || !echoPrefs.scAutoPush.getValue()) return
         val clip = runCatching { appContext.clipboardManager.primaryClip }.getOrNull() ?: return
         val now = System.currentTimeMillis()
-        val entry = ClipboardEntry.fromClipData(clip) ?: return
-        if (entry.text.isBlank()) return
-        // 先判体积再做哈希；只补推 25 秒内刚复制的短文本或敏感验证码，避免旧本地剪贴板反盖 PC 新剪贴板
-        val isOtp = isVerificationCodeText(entry.text)
-        if (entry.sensitive && !isOtp) return
-        if (entry.text.length > 4096) return
-        val isRecent = entry.timestamp > 0L && (now - entry.timestamp) in 0L..25_000L
-        if (!isOtp && !isRecent) return
-        val hash = SyncClipboardHash.hashText(entry.text)
+        val firstItem = if (clip.itemCount > 0) clip.getItemAt(0) else null
+        val rawText = firstItem?.text?.toString().orEmpty()
+        val rawHtml = firstItem?.htmlText.orEmpty()
+        if (rawText.isBlank()) return
+        val clipTs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) clip.description.timestamp else 0L
+        val isRecent = clipTs > 0L && (now - clipTs) in 0L..60_000L
+        if (!isRecent) return
+        val maxBytes = SyncClipboardClient.AUTO_SYNC_MAX_ATTACHMENT_BYTES.toInt()
+        val (cleanText, cleanHtml) = SyncClipboardHash.prepareRichText(rawText, rawHtml, maxBytes)
+        if (cleanText.isEmpty()) return
+        val hash = SyncClipboardHash.hashRichText(cleanText, cleanHtml)
         val normHash = normalizeHash(hash)
+        val normPlainHash = normalizeHash(SyncClipboardHash.hashText(cleanText))
         val internalPrefs = AppPrefs.getInstance().internal
         val persistedSynced = normalizeHash(internalPrefs.lastSyncedClipboardHash.getValue())
         val persistedDismissed = normalizeHash(internalPrefs.lastDismissedClipboardTextHash.getValue())
+        val entry = ClipboardEntry(text = cleanText, timestamp = clipTs)
         val allowed = synchronized(stateLock) {
-            val alreadyHandled = normHash != null && (
+            val alreadyHandled = (normHash != null && (
                 normHash == normalizeHash(lastPulledHash) ||
                     normHash == normalizeHash(lastPushedHash) ||
                     normHash == normalizeHash(inFlightPushHash) ||
                     normHash == persistedSynced ||
                     normHash == persistedDismissed
-                )
+                )) || (normPlainHash != null && normPlainHash == normalizeHash(lastPulledPlainTextHash))
             if (alreadyHandled) {
                 false
-            } else if (!shouldPushEntry(entry, lastPulledHash, lastPulledAtMs, lastPushedHash, lastPushedAtMs, now)) {
+            } else if (!shouldPushEntry(
+                    entry = entry,
+                    lastPulledHash = lastPulledHash,
+                    lastPulledAtMs = lastPulledAtMs,
+                    lastPushedHash = lastPushedHash,
+                    lastPushedAtMs = lastPushedAtMs,
+                    nowMs = now,
+                    html = cleanHtml,
+                    lastPulledPlainTextHash = lastPulledPlainTextHash
+                )
+            ) {
                 false
             } else {
                 // 入队前立即标记 inFlightPushHash，避免连续触发 onImeWindowShown 时并发自取消
@@ -707,26 +908,138 @@ object SyncClipboardCoordinator {
         }
         if (!allowed) return
         pushSeq.value = pushSeq.value + 1L
-        pushQueue.trySend(entry.text)
+        pushQueue.trySend(PushPayload.RichText(cleanText, cleanHtml, hash))
     }
 
-    private fun onLocalClipboardUpdate(entry: ClipboardEntry) {
-        if (entry.sensitive && !isVerificationCodeText(entry.text)) {
-            Timber.d("SyncClipboard skipped sensitive clipboard entry")
-            return
-        }
+    private fun onLocalTextUpdate(rawText: String, rawHtml: String) {
         if (!echoPrefs.scEnabled.getValue() || !echoPrefs.scAutoPush.getValue()) return
+        if (rawText.isEmpty()) return
+        val maxBytes = SyncClipboardClient.AUTO_SYNC_MAX_ATTACHMENT_BYTES.toInt()
+        val (cleanText, cleanHtml) = SyncClipboardHash.prepareRichText(rawText, rawHtml, maxBytes)
+        if (cleanText.isEmpty()) return
 
         val now = System.currentTimeMillis()
+        val hash = SyncClipboardHash.hashRichText(cleanText, cleanHtml)
+        val entry = ClipboardEntry(text = cleanText)
         val allowed = synchronized(stateLock) {
-            shouldPushEntry(entry, lastPulledHash, lastPulledAtMs, lastPushedHash, lastPushedAtMs, now)
+            if (!shouldPushEntry(
+                    entry = entry,
+                    lastPulledHash = lastPulledHash,
+                    lastPulledAtMs = lastPulledAtMs,
+                    lastPushedHash = lastPushedHash,
+                    lastPushedAtMs = lastPushedAtMs,
+                    nowMs = now,
+                    html = cleanHtml,
+                    lastPulledPlainTextHash = lastPulledPlainTextHash
+                )
+            ) {
+                false
+            } else if (normalizeHash(hash) == normalizeHash(inFlightPushHash)) {
+                false
+            } else {
+                inFlightPushHash = hash
+                true
+            }
         }
         if (!allowed) {
             Timber.d("SyncClipboard loop/dedup guard suppressed push")
             return
         }
         pushSeq.value = pushSeq.value + 1L
-        pushQueue.trySend(entry.text)
+        pushQueue.trySend(PushPayload.RichText(cleanText, cleanHtml, hash))
+    }
+
+    private fun onLocalAttachmentUriUpdate(uri: Uri, descMime: String?) {
+        if (!echoPrefs.scEnabled.getValue() || !echoPrefs.scAutoPush.getValue()) return
+        // 与文件传输一致：仅接受外部 content:// URI，禁止 file:// 与自身 FileProvider 防止私有目录外泄
+        if (!EchoFileTransferEngine.isSafeExternalShareUri(appContext, uri)) {
+            Timber.d("SyncClipboard skipped unsafe attachment URI: $uri")
+            return
+        }
+        val maxBytes = SyncClipboardClient.AUTO_SYNC_MAX_ATTACHMENT_BYTES
+        val resolver = appContext.contentResolver
+
+        val resolvedMime = runCatching { resolver.getType(uri) }.getOrNull()?.takeIf { it.isNotBlank() } ?: descMime
+        if (resolvedMime.equals(DocumentsContract.Document.MIME_TYPE_DIR, ignoreCase = true)) {
+            return
+        }
+
+        var displayName: String? = null
+        var reportedSize: Long = -1L
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (nameIdx >= 0) displayName = cursor.getString(nameIdx)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) reportedSize = cursor.getLong(sizeIdx)
+                    }
+                }
+        }
+        if (reportedSize > maxBytes) return
+
+        val cleanedName = EchoFileTransferEngine.sanitizeTransferFileName(
+            rawName = displayName?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment,
+            mimeType = resolvedMime
+        )
+        val safeName = runCatching { SyncClipboardClient.sanitizeDataName(cleanedName) }.getOrNull() ?: return
+        val isImage = resolvedMime?.startsWith("image/", ignoreCase = true) == true ||
+            EchoFileTransferEngine.isImageMimeOrName(resolvedMime, safeName)
+
+        val dir = attachmentCacheDir()
+        if (!dir.exists() && !dir.mkdirs()) return
+        val tempFile = File(dir, "${SyncClipboardClient.TEMP_FILE_PREFIX}push_${UUID.randomUUID()}")
+        var total = 0L
+        val copied = runCatching {
+            val ins = resolver.openInputStream(uri) ?: return@runCatching false
+            ins.use { input ->
+                tempFile.outputStream().buffered().use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            return@runCatching false
+                        }
+                        output.write(buf, 0, n)
+                    }
+                }
+            }
+            total > 0L
+        }.getOrDefault(false)
+
+        if (!copied) {
+            tempFile.delete()
+            return
+        }
+
+        val hash = runCatching { SyncClipboardHash.hashFile(safeName, tempFile) }.getOrNull()
+        if (hash.isNullOrEmpty()) {
+            tempFile.delete()
+            return
+        }
+        val normHash = normalizeHash(hash)
+        val now = System.currentTimeMillis()
+        val allowed = synchronized(stateLock) {
+            val isLoop = (normHash == normalizeHash(lastPulledAttachmentHash) || normHash == normalizeHash(lastPulledHash)) &&
+                (now - lastPulledAtMs) <= LOOP_GUARD_WINDOW_MS
+            val isDedup = normHash == normalizeHash(lastPushedHash) && (now - lastPushedAtMs) <= PUSH_DEDUP_WINDOW_MS
+            val isSameInFlight = normHash == normalizeHash(inFlightPushHash)
+            if (isLoop || isDedup || isSameInFlight) {
+                false
+            } else {
+                inFlightPushHash = hash
+                true
+            }
+        }
+        if (!allowed) {
+            tempFile.delete()
+            return
+        }
+        pushSeq.value = pushSeq.value + 1L
+        pushQueue.trySend(PushPayload.LocalAttachment(safeName, tempFile, isImage, hash))
     }
 
     private suspend fun pullOnceInternal(
@@ -789,15 +1102,16 @@ object SyncClipboardCoordinator {
         }
     }
 
-    private fun readCurrentLocalClipboardText(): String? {
-        ClipboardManager.lastEntry?.text?.let { return it }
-        return runCatching {
-            appContext.clipboardManager.primaryClip
-                ?.takeIf { it.itemCount > 0 }
-                ?.getItemAt(0)
-                ?.text
-                ?.toString()
-        }.getOrNull()
+    private fun readCurrentLocalClipboardTextAndHtml(): Pair<String?, String> {
+        val clip = runCatching { appContext.clipboardManager.primaryClip }.getOrNull()
+        if (clip != null && clip.itemCount > 0) {
+            val item = clip.getItemAt(0)
+            val txt = item?.text?.toString()
+            if (txt != null) {
+                return txt to item.htmlText.orEmpty()
+            }
+        }
+        return ClipboardManager.lastEntry?.text to ""
     }
 
     private suspend fun applyPulledResult(
@@ -806,10 +1120,11 @@ object SyncClipboardCoordinator {
     ): String {
         val route = if (result.usedBackup) "备用" else "主"
         val text = result.resolvedText
+        val html = result.resolvedHtml
         if (text != null) {
             clearPendingLargeIfPresent()
-            val textHash = SyncClipboardHash.hashText(text)
-            val currentLocalText = readCurrentLocalClipboardText()
+            val textHash = SyncClipboardHash.hashRichText(text, html)
+            val (currentLocalText, currentLocalHtml) = readCurrentLocalClipboardTextAndHtml()
             val internalPrefs = AppPrefs.getInstance().internal
             val persistedSyncedHash = normalizeHash(internalPrefs.lastSyncedClipboardHash.getValue())
             val persistedDismissedHash = normalizeHash(internalPrefs.lastDismissedClipboardTextHash.getValue())
@@ -823,13 +1138,16 @@ object SyncClipboardCoordinator {
                     pulledText = text,
                     inFlightPushHash = inFlightPushHash,
                     persistedSyncedHash = persistedSyncedHash,
-                    persistedDismissedHash = persistedDismissedHash
+                    persistedDismissedHash = persistedDismissedHash,
+                    pulledHtml = html,
+                    currentLocalHtml = currentLocalHtml
                 )
             }
             if (skip) {
                 if (!forceManualPull && (currentLocalText == text || normalizeHash(textHash) == persistedDismissedHash)) {
                     synchronized(stateLock) {
                         lastPulledHash = textHash
+                        lastPulledPlainTextHash = SyncClipboardHash.hashText(text)
                     }
                     if (persistedSyncedHash != textHash) {
                         internalPrefs.lastSyncedClipboardHash.setValue(textHash)
@@ -837,20 +1155,48 @@ object SyncClipboardCoordinator {
                 }
                 return "本地剪贴板已是最新"
             }
-            // 先落防回环记录，再写回系统剪贴板；捕获 Android 1 MB Binder 事务超限避免崩溃
+            // 先落防回环记录，再写回系统剪贴板；若富文本或超长文本撞 Android 1 MB Binder 上限，依次降级为纯文本与前段截断写入
             synchronized(stateLock) {
                 lastPulledHash = textHash
+                lastPulledPlainTextHash = SyncClipboardHash.hashText(text)
                 lastPulledAtMs = System.currentTimeMillis()
             }
+            var wroteHtml = false
+            var wroteTruncated = false
+            var writtenLength = text.length
             val clipWriteResult = withContext(Dispatchers.Main) {
-                runCatching {
-                    val clip = ClipData.newPlainText("EchoIME SyncClipboard", text)
+                val firstTry = runCatching {
+                    val clip = if (html.isNotEmpty()) {
+                        ClipData.newHtmlText("EchoIME SyncClipboard", text, html)
+                    } else {
+                        ClipData.newPlainText("EchoIME SyncClipboard", text)
+                    }
                     appContext.clipboardManager.setPrimaryClip(clip)
+                    wroteHtml = html.isNotEmpty()
+                }
+                if (firstTry.isSuccess) return@withContext firstTry
+                if (html.isNotEmpty()) {
+                    val plainTry = runCatching {
+                        val clip = ClipData.newPlainText("EchoIME SyncClipboard", text)
+                        appContext.clipboardManager.setPrimaryClip(clip)
+                    }
+                    if (plainTry.isSuccess) return@withContext plainTry
+                }
+                val clipped = SyncClipboardHash.truncateUtf16Chars(text, ANDROID_CLIPBOARD_SAFE_UTF16_CHARS)
+                synchronized(stateLock) {
+                    lastPulledPlainTextHash = SyncClipboardHash.hashText(clipped)
+                    lastPulledAtMs = System.currentTimeMillis()
+                }
+                runCatching {
+                    val clip = ClipData.newPlainText("EchoIME SyncClipboard", clipped)
+                    appContext.clipboardManager.setPrimaryClip(clip)
+                    wroteTruncated = clipped.length < text.length
+                    writtenLength = clipped.length
                 }
             }
             if (clipWriteResult.isFailure) {
                 Timber.w(clipWriteResult.exceptionOrNull(), "Failed to write pulled text to system clipboard")
-                val msg = "远端文本超出系统剪贴板单次写入上限，已跳过"
+                val msg = "写入系统剪贴板失败，已跳过"
                 recordStatus(msg)
                 return msg
             }
@@ -858,7 +1204,12 @@ object SyncClipboardCoordinator {
             if (persistedDismissedHash != null && persistedDismissedHash != textHash) {
                 internalPrefs.lastDismissedClipboardTextHash.setValue("")
             }
-            val msg = "已拉取文本（${route}端点，${text.length} 字）"
+            val kindLabel = when {
+                wroteHtml -> "富文本"
+                wroteTruncated -> "截断文本"
+                else -> "文本"
+            }
+            val msg = "已拉取${kindLabel}（${route}端点，${writtenLength} 字）"
             recordStatus(msg)
             return msg
         }
@@ -947,6 +1298,7 @@ object SyncClipboardCoordinator {
                 )
                 latestAttachment = attachment
                 lastPulledAttachmentHash = normalizedHash.takeIf { it.isNotEmpty() }
+                lastPulledAtMs = System.currentTimeMillis()
                 skip
             }
             if (normalizedHash.isNotEmpty()) {

@@ -467,7 +467,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val scUsername = string("echo_sc_username", "")
         val scPassword = string("echo_sc_password", "")
         val scAutoPush = bool("echo_sc_auto_push", true)
-        val scPollIntervalSec = int("echo_sc_poll_interval_sec", 5)
+        val scPollIntervalSec = int("echo_sc_poll_interval_sec", 2)
         val scDownloadFiles = bool("echo_sc_download_files", true)
         val scLastStatus = string("echo_sc_last_status", "")
 

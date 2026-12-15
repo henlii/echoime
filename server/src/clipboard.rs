@@ -146,10 +146,6 @@ pub async fn put_clipboard_json(
         return (StatusCode::INTERNAL_SERVER_ERROR, "Rename failed").into_response();
     }
 
-    let keep_file = extract_referenced_filename(&collected);
-    let file_dir = state.config.clipboard_file_dir();
-    cleanup_orphan_clipboard_files(&file_dir, keep_file.as_deref(), Duration::from_secs(60)).await;
-
     let hash = parsed
         .get("hash")
         .and_then(|v| v.as_str())
@@ -162,11 +158,18 @@ pub async fn put_clipboard_json(
         .unwrap_or("Text")
         .to_string();
 
+    // 先立刻广播 SSE 降低同步延迟，再异步清理孤儿附件文件
     let _ = state.events.send(ServerEvent::Clipboard {
         etag: etag.clone(),
         hash,
         item_type,
         ts: now_ms(),
+    });
+
+    let keep_file = extract_referenced_filename(&collected);
+    let file_dir = state.config.clipboard_file_dir();
+    tokio::spawn(async move {
+        cleanup_orphan_clipboard_files(&file_dir, keep_file.as_deref(), Duration::from_secs(60)).await;
     });
 
     let mut resp = StatusCode::OK.into_response();

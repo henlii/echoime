@@ -40,6 +40,17 @@ pub fn hash_text(text: &str) -> String {
     sha256_hex_upper_bytes(text.as_bytes())
 }
 
+pub fn hash_rich_text(text: &str, html: &str) -> String {
+    if html.is_empty() {
+        return hash_text(text);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hasher.update(b"\0html\0");
+    hasher.update(html.as_bytes());
+    to_hex_upper(&hasher.finalize())
+}
+
 pub fn hash_file_from_content_hash(file_name: &str, content_sha256_upper: &str) -> String {
     sha256_hex_upper_bytes(format!("{file_name}|{content_sha256_upper}").as_bytes())
 }

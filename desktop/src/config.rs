@@ -212,7 +212,7 @@ fn default_true() -> bool {
     true
 }
 fn default_sc_poll_sec() -> u64 {
-    3
+    2
 }
 fn default_auto_sync_max() -> u64 {
     DEFAULT_AUTO_SYNC_MAX_BYTES

@@ -15,6 +15,7 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -84,11 +85,35 @@ object EchoUpdateManager {
         val publishedAt: String
     )
 
+    sealed class DownloadState {
+        data object Idle : DownloadState()
+        data class Downloading(
+            val versionCode: Int,
+            val downloaded: Long,
+            val total: Long,
+            val stage: String
+        ) : DownloadState()
+        data class Ready(val versionCode: Int, val apkFile: File) : DownloadState()
+        data class Failed(val versionCode: Int, val message: String) : DownloadState()
+    }
+
     private val _availableUpdate = MutableStateFlow<AvailableUpdate?>(null)
     val availableUpdate: StateFlow<AvailableUpdate?> = _availableUpdate.asStateFlow()
 
     private val _downloadedReadyVersionCode = MutableStateFlow(0)
     val downloadedReadyVersionCode: StateFlow<Int> = _downloadedReadyVersionCode.asStateFlow()
+
+    private val _downloadState = MutableStateFlow<DownloadState>(DownloadState.Idle)
+    val downloadState: StateFlow<DownloadState> = _downloadState.asStateFlow()
+
+    @Volatile
+    private var activeDownloadJob: Job? = null
+
+    @Volatile
+    private var cancellingDownloadJob: Job? = null
+
+    @Volatile
+    private var activeDownloadVersionCode: Int = 0
 
     @Volatile
     private var appContext: Context? = null
@@ -126,6 +151,9 @@ object EchoUpdateManager {
         val f = cachedApkFile(context, upd.versionCode)
         val ready = expectedSha.length == 64 && f.isFile && runCatching { sha256File(f) == expectedSha }.getOrDefault(false)
         _downloadedReadyVersionCode.value = if (ready) upd.versionCode else 0
+        if (ready && _downloadState.value is DownloadState.Idle) {
+            _downloadState.value = DownloadState.Ready(upd.versionCode, f)
+        }
     }
 
     private fun isUnmeteredNetwork(context: Context): Boolean = runCatching {
@@ -310,11 +338,7 @@ object EchoUpdateManager {
                     _downloadedReadyVersionCode.value != upd.versionCode &&
                     isUnmeteredNetwork(ctx)
                 ) {
-                    scope.launch {
-                        downloadAndVerifyApk(ctx, upd) { _, _, _ -> }.onSuccess {
-                            _downloadedReadyVersionCode.value = upd.versionCode
-                        }
-                    }
+                    startDownload(ctx, upd)
                 }
             }
             Result.success(upd)
@@ -328,10 +352,90 @@ object EchoUpdateManager {
     }
 
     fun skipVersion(versionCode: Int) {
+        if (activeDownloadVersionCode == versionCode) {
+            cancelDownload()
+        }
         val internal = AppPrefs.getInstance().internal
         internal.skippedUpdateVersionCode.setValue(versionCode)
         internal.cachedUpdateJson.setValue("")
         _availableUpdate.value = null
+    }
+
+    fun startDownload(context: Context, update: AvailableUpdate) {
+        val appCtx = context.applicationContext
+        synchronized(this) {
+            if (activeDownloadJob?.isActive == true && activeDownloadVersionCode == update.versionCode) {
+                return
+            }
+            val prevActive = activeDownloadJob
+            val prevCancelling = cancellingDownloadJob
+            prevActive?.cancel()
+            cancellingDownloadJob = null
+            activeDownloadVersionCode = update.versionCode
+            _downloadState.value = DownloadState.Downloading(
+                versionCode = update.versionCode,
+                downloaded = 0L,
+                total = update.size,
+                stage = "正在连接下载…"
+            )
+            lateinit var launched: Job
+            launched = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    prevCancelling?.join()
+                    prevActive?.join()
+                    currentCoroutineContext().ensureActive()
+                    val res = downloadAndVerifyApk(appCtx, update) { downloaded, total, stage ->
+                        if (activeDownloadJob === launched) {
+                            _downloadState.value = DownloadState.Downloading(
+                                versionCode = update.versionCode,
+                                downloaded = downloaded,
+                                total = total,
+                                stage = stage
+                            )
+                        }
+                    }
+                    if (activeDownloadJob !== launched) return@launch
+                    res.onSuccess { apk ->
+                        _downloadedReadyVersionCode.value = update.versionCode
+                        _downloadState.value = DownloadState.Ready(update.versionCode, apk)
+                    }.onFailure { err ->
+                        _downloadState.value = DownloadState.Failed(
+                            versionCode = update.versionCode,
+                            message = err.message ?: "未知错误"
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    if (activeDownloadJob === launched) {
+                        _downloadState.value = DownloadState.Idle
+                    }
+                    throw e
+                } finally {
+                    synchronized(this@EchoUpdateManager) {
+                        if (activeDownloadJob === launched) {
+                            activeDownloadJob = null
+                            activeDownloadVersionCode = 0
+                        }
+                    }
+                }
+            }
+            activeDownloadJob = launched
+            launched.start()
+        }
+    }
+
+    fun cancelDownload() {
+        synchronized(this) {
+            val job = activeDownloadJob
+            activeDownloadJob = null
+            activeDownloadVersionCode = 0
+            if (job != null) {
+                cancellingDownloadJob = job
+                job.cancel()
+            }
+            if (_downloadState.value is DownloadState.Downloading) {
+                _downloadState.value = DownloadState.Idle
+            }
+        }
     }
 
     suspend fun downloadAndVerifyApk(
@@ -438,6 +542,7 @@ object EchoUpdateManager {
             if (!partFile.renameTo(finalFile)) {
                 error("保存安装包失败")
             }
+            _downloadedReadyVersionCode.value = update.versionCode
             Result.success(finalFile)
         } catch (e: CancellationException) {
             partFile.delete()

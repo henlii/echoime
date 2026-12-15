@@ -752,7 +752,7 @@ pub(crate) fn handle_voice_hotkey(state: Arc<AppState>) {
 fn record_local_clipboard_history(state: &AppState, content: &ClipboardContent) {
     let ts = now_ms();
     match content {
-        ClipboardContent::Text(text) => {
+        ClipboardContent::Text { text, .. } => {
             if text.trim().is_empty() {
                 return;
             }
@@ -1201,7 +1201,7 @@ where
 
 fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b: u64, push_gen: u64) {
     let ep = state.sc_endpoint();
-    let Ok(client) = SyncClipboardClient::new(ep, max_b) else {
+    let Some(client) = state.get_or_create_sc_client(&ep, max_b) else {
         return;
     };
     let should_abort = || {
@@ -1221,8 +1221,13 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
     };
 
     match content {
-        ClipboardContent::Text(text) => {
-            let h = hash_text(&text);
+        ClipboardContent::Text { text, html } => {
+            let (clean_text, clean_html) =
+                sync_clipboard::prepare_rich_text(&text, &html, max_b as usize);
+            if clean_text.is_empty() {
+                return;
+            }
+            let h = hash::hash_rich_text(&clean_text, &clean_html);
             if state.should_skip_push_hash(&h) {
                 return;
             }
@@ -1234,14 +1239,15 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
                     if attempt > 0 {
                         *state.sc_status.write().unwrap() = format!("推送失败，正在自动重试（{attempt}/2）…");
                     }
-                    client.push_text(&text)
+                    client.push_text_with_html(&clean_text, &clean_html)
                 },
             );
             if let Some(Ok(pushed)) = res {
                 state.sc_healthy.store(true, Ordering::Relaxed);
                 state.mark_pushed_hash(&pushed.hash);
+                let tag = if clean_html.is_empty() { "文本" } else { "富文本" };
                 *state.sc_status.write().unwrap() =
-                    format!("已推送文本（{} 字符）", text.chars().count());
+                    format!("已推送{tag}（{} 字符）", clean_text.chars().count());
             } else if let Some(Err(e)) = res {
                 state.sc_healthy.store(false, Ordering::Relaxed);
                 *state.sc_status.write().unwrap() = format!("推送失败：{e}");
@@ -1314,7 +1320,7 @@ pub(crate) fn poll_sc_once(state: &Arc<AppState>, force: bool) -> bool {
         let g = state.loop_guard.lock().unwrap();
         (if force { None } else { g.last_etag.clone() }, g.skip_hashes.clone())
     };
-    let Ok(client) = SyncClipboardClient::new(ep, cfg.sc_auto_sync_max_bytes) else {
+    let Some(client) = state.get_or_create_sc_client(&ep, cfg.sc_auto_sync_max_bytes) else {
         return false;
     };
     match client.pull(
@@ -1333,13 +1339,13 @@ pub(crate) fn poll_sc_once(state: &Arc<AppState>, force: bool) -> bool {
                     }
                 }
                 PullOutcome::Empty { .. } => {}
-                PullOutcome::Text { text, hash, etag, .. } => {
+                PullOutcome::Text { text, html, hash, etag, .. } => {
                     state.loop_guard.lock().unwrap().last_etag = etag;
                     if force || !state.should_skip_apply_pulled_hash(&hash) {
                         state.mark_pulled_hash(&hash);
-                        platform::write_clipboard_text(&text);
+                        platform::write_clipboard_rich_text(&text, &html);
                         state.record_clipboard_item(ClipboardHistoryItem {
-                            id: hash,
+                            id: hash_text(&text),
                             kind: ClipboardEntryKind::Text,
                             preview: make_text_preview(&text),
                             text: text.clone(),
@@ -1348,8 +1354,9 @@ pub(crate) fn poll_sc_once(state: &Arc<AppState>, force: bool) -> bool {
                             timestamp_ms: now_ms(),
                             pinned: false,
                         });
+                        let tag = if html.is_empty() { "文本" } else { "富文本" };
                         *state.sc_status.write().unwrap() =
-                            format!("已同步文本（{} 字符）", text.chars().count());
+                            format!("已同步{tag}（{} 字符）", text.chars().count());
                     }
                 }
                 PullOutcome::Attachment { payload, local_file, hash, etag, .. } => {
@@ -1403,8 +1410,9 @@ fn sc_poll_loop(state: Arc<AppState>) {
     let mut backoff_sec = 0u64;
     while !state.shutdown.load(Ordering::Relaxed) {
         let configured_sec = state.config.read().unwrap().sc_poll_interval_sec.max(2);
-        let base_sec = if state.sse_connected.load(Ordering::Relaxed) {
-            configured_sec.max(30)
+        // 仅在 SSE 40 秒内真实收到过帧时降频，避免反代缓冲造成“假连上 SSE 却 30 秒才轮询”
+        let base_sec = if state.is_sse_fresh() {
+            configured_sec.max(25)
         } else {
             configured_sec
         };
@@ -1423,6 +1431,32 @@ fn sc_poll_loop(state: Arc<AppState>) {
             thread::sleep(Duration::from_secs(1));
         }
     }
+}
+
+fn should_skip_sse_clipboard_event(state: &AppState, data: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+        return false;
+    };
+    let remote_etag = v.get("etag").and_then(|x| x.as_str()).filter(|s| !s.is_empty());
+    let remote_hash = v
+        .get("hash")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+    let g = state.loop_guard.lock().unwrap();
+    if let (Some(re), Some(le)) = (remote_etag, g.last_etag.as_deref()) {
+        if re == le {
+            return true;
+        }
+    }
+    if let Some(ref rh) = remote_hash {
+        if g.last_remote_hash.as_deref() == Some(rh.as_str())
+            || g.last_pulled_hash.as_deref() == Some(rh.as_str())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn sse_event_loop(state: Arc<AppState>) {
@@ -1453,14 +1487,23 @@ fn sse_event_loop(state: Arc<AppState>) {
             continue;
         }
 
-        let mut candidates = vec![ep.primary_url.clone()];
-        if let Some(ref b) = ep.backup_url {
-            candidates.push(b.clone());
+        let mut candidates = Vec::with_capacity(2);
+        if state.prefer_backup_for_sc() {
+            if let Some(ref b) = ep.backup_url {
+                candidates.push(b.clone());
+            }
+            candidates.push(ep.primary_url.clone());
+        } else {
+            candidates.push(ep.primary_url.clone());
+            if let Some(ref b) = ep.backup_url {
+                candidates.push(b.clone());
+            }
         }
+        // SSE 长连接不设固定总超时，依赖 TCP keepalive 与服务端 15 秒心跳保活
         let Ok(client) = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(6))
+            .connect_timeout(Duration::from_secs(3))
             .tcp_keepalive(Some(Duration::from_secs(20)))
-            .timeout(Duration::from_secs(300))
+            .tcp_nodelay(true)
             .build()
         else {
             thread::sleep(Duration::from_secs(5));
@@ -1492,12 +1535,45 @@ fn sse_event_loop(state: Arc<AppState>) {
                                 return;
                             }
                             let Ok(line) = line else { break };
+                            if !line.is_empty() {
+                                state.mark_sse_frame();
+                            }
                             if let Some(ev) = line.strip_prefix("event:") {
                                 current_event = ev.trim().to_string();
                             } else if let Some(data) = line.strip_prefix("data:") {
                                 let data = data.trim();
                                 if current_event == "clipboard" && !state.paused.load(Ordering::Relaxed) {
-                                    let _ = poll_sc_once(&state, false);
+                                    if !should_skip_sse_clipboard_event(&state, data) {
+                                        state.sc_pull_pending.store(true, Ordering::SeqCst);
+                                        if state
+                                            .sc_pull_in_flight
+                                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                            .is_ok()
+                                        {
+                                            let st = state.clone();
+                                            thread::spawn(move || loop {
+                                                st.sc_pull_pending.store(false, Ordering::SeqCst);
+                                                let _ = poll_sc_once(&st, false);
+                                                if !st.sc_pull_pending.load(Ordering::SeqCst) {
+                                                    st.sc_pull_in_flight.store(false, Ordering::SeqCst);
+                                                    if st.sc_pull_pending.load(Ordering::SeqCst)
+                                                        && st
+                                                            .sc_pull_in_flight
+                                                            .compare_exchange(
+                                                                false,
+                                                                true,
+                                                                Ordering::SeqCst,
+                                                                Ordering::SeqCst,
+                                                            )
+                                                            .is_ok()
+                                                    {
+                                                        continue;
+                                                    }
+                                                    break;
+                                                }
+                                            });
+                                        }
+                                    }
                                 } else if current_event == "transfer" && !state.paused.load(Ordering::Relaxed) {
                                     let self_id = state.config.read().unwrap().device_id.clone();
                                     let dav_ep = state.webdav_endpoint();

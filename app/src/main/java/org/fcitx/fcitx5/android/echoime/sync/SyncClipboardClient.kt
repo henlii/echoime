@@ -39,7 +39,8 @@ class SyncClipboardClient(
             val attachmentFile: File? = null,
             val attachmentSkippedByHash: Boolean = false,
             val attachmentSkippedOversize: Boolean = false,
-            val skippedOversizeBytes: Long = 0L
+            val skippedOversizeBytes: Long = 0L,
+            val resolvedHtml: String = ""
         ) : PullResult
     }
 
@@ -89,7 +90,7 @@ class SyncClipboardClient(
                         )
                         404 -> PullResult.Empty(endpoint = endpointUrl, usedBackup = usedBackup)
                         200 -> {
-                            val maxJsonBytes = maxOf(maxDownloadBytes + 64L * 1024, 2L * 1024 * 1024)
+                            val maxJsonBytes = maxOf(maxDownloadBytes * 2L, 2L * 1024 * 1024)
                             val rawBodyResult = readBodyBoundedUtf8(
                                 body = response.body,
                                 maxBytes = maxJsonBytes,
@@ -141,17 +142,20 @@ class SyncClipboardClient(
         }
     }
 
-    fun pushText(text: String): Result<PushResult> {
+    fun pushText(text: String, html: String = ""): Result<PushResult> {
         return runCatching {
-            val bytes = text.toByteArray(Charsets.UTF_8)
-            val hash = SyncClipboardHash.sha256HexUpper(bytes)
+            val maxBytes = maxAttachmentBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val (cleanText, cleanHtml) = SyncClipboardHash.prepareRichText(text, html, maxBytes)
+            val bytes = cleanText.toByteArray(Charsets.UTF_8)
+            val hash = SyncClipboardHash.hashRichText(cleanText, cleanHtml)
             val payload = SyncClipboardPayload(
                 type = SyncClipboardPayload.TYPE_TEXT,
-                text = text,
+                text = cleanText,
                 hash = hash,
                 hasData = false,
                 dataName = "",
-                size = bytes.size.toLong()
+                size = bytes.size.toLong(),
+                html = cleanHtml
             )
             val jsonBytes = SyncClipboardJson.encodeToString(payload).toByteArray(Charsets.UTF_8)
             val attempt = failover.execute(
@@ -363,23 +367,16 @@ class SyncClipboardClient(
         var attachmentSkippedOversize = false
         var skippedOversizeBytes = 0L
         var resolvedText: String? = if (payload.isTextType()) payload.text else null
+        var resolvedHtml: String = if (payload.isTextType()) payload.html else ""
+        var textWasTruncated = false
 
-        // 内联文本超 10 MB 自动上限时静默跳过，防止后续写剪贴板 OOM 或 Binder 溢出
+        // 超长纯文本按上限截断保留前段、丢弃尾部，不再整条跳过
         if (payload.isTextType() && !hasRemoteFile && resolvedText != null) {
-            val textByteLen = if (resolvedText.length > maxDownloadBytes / 3) {
-                resolvedText.toByteArray(Charsets.UTF_8).size.toLong()
-            } else {
-                resolvedText.length.toLong()
-            }
-            if (textByteLen > maxDownloadBytes) {
-                if (skipOversizeAttachment) {
-                    resolvedText = null
-                    attachmentSkippedOversize = true
-                    skippedOversizeBytes = textByteLen
-                } else {
-                    throw NonRetryableSyncException("远端剪贴板文本体积超过上限（$textByteLen 字节）")
-                }
-            }
+            val capBytes = maxDownloadBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val (cleanText, cleanHtml) = SyncClipboardHash.prepareRichText(resolvedText, resolvedHtml, capBytes)
+            textWasTruncated = cleanText.length < resolvedText.length || cleanHtml.length < resolvedHtml.length
+            resolvedText = cleanText
+            resolvedHtml = cleanHtml
         }
 
         val normalizedPayloadHash = payload.hash.trim().uppercase(Locale.ROOT)
@@ -436,9 +433,11 @@ class SyncClipboardClient(
             }
         }
 
-        val effectiveHash = normalizedPayloadHash.ifEmpty {
+        val effectiveHash = if (normalizedPayloadHash.isNotEmpty() && !textWasTruncated) {
+            normalizedPayloadHash
+        } else {
             when {
-                resolvedText != null -> SyncClipboardHash.hashText(resolvedText)
+                resolvedText != null -> SyncClipboardHash.hashRichText(resolvedText, resolvedHtml)
                 computedFileHash != null -> computedFileHash
                 attachmentBytes != null && payload.dataName.isNotBlank() ->
                     SyncClipboardHash.hashFile(sanitizeDataName(payload.dataName), attachmentBytes)
@@ -457,7 +456,8 @@ class SyncClipboardClient(
             attachmentFile = attachmentFile,
             attachmentSkippedByHash = attachmentSkippedByHash,
             attachmentSkippedOversize = attachmentSkippedOversize,
-            skippedOversizeBytes = skippedOversizeBytes
+            skippedOversizeBytes = skippedOversizeBytes,
+            resolvedHtml = resolvedHtml
         )
     }
 

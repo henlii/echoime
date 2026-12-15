@@ -4,7 +4,9 @@
  */
 use crate::config::{DEFAULT_AUTO_SYNC_MAX_BYTES, MAX_MANUAL_DOWNLOAD_BYTES};
 use crate::failover::{EndpointConfig, EndpointFailover, SyncError};
-use crate::hash::{hash_file_from_content_hash, hash_text, sha256_hex_upper_bytes, sha256_hex_upper_file};
+use crate::hash::{
+    hash_file_from_content_hash, hash_rich_text, hash_text, sha256_hex_upper_file,
+};
 use reqwest::blocking::{Body, Client};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -32,6 +34,112 @@ pub struct SyncClipboardPayload {
     pub data_name: String,
     #[serde(default)]
     pub size: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub html: String,
+}
+
+/// 按 UTF-8 字节上限安全截断文本，保证不截断多字节字符，丢弃超出上限的尾部。
+pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// 准备待同步的文本/富文本：超长纯文本保留前段丢弃后段；仅当未截断且两者总字节不超上限时保留 HTML 格式。
+pub fn prepare_rich_text(text: &str, html: &str, max_bytes: usize) -> (String, String) {
+    let trimmed_text = truncate_utf8_bytes(text, max_bytes);
+    let was_truncated = trimmed_text.len() < text.len();
+    let kept_html = if !was_truncated
+        && !html.is_empty()
+        && trimmed_text.len().saturating_add(html.len()) <= max_bytes
+    {
+        html.to_string()
+    } else {
+        String::new()
+    };
+    (trimmed_text.to_string(), kept_html)
+}
+
+/// 将 HTML 片段封装为标准 Windows CF_HTML v0.9 字节流（UTF-8，带结尾 NUL）。
+pub fn wrap_cf_html(fragment: &str) -> Vec<u8> {
+    let prefix = "<html><body><!--StartFragment-->";
+    let suffix = "<!--EndFragment--></body></html>";
+    let header_placeholder =
+        "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n";
+    let start_html = header_placeholder.len();
+    let start_fragment = start_html + prefix.len();
+    let end_fragment = start_fragment + fragment.len();
+    let end_html = end_fragment + suffix.len();
+    let header = format!(
+        "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
+    );
+    let mut out = Vec::with_capacity(end_html + 1);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(fragment.as_bytes());
+    out.extend_from_slice(suffix.as_bytes());
+    out.push(0);
+    out
+}
+
+/// 从 Windows CF_HTML 剪贴板字节流中提取干净的 HTML 片段。
+pub fn extract_cf_html_fragment(raw: &[u8]) -> Option<String> {
+    let nul_end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let slice = &raw[..nul_end];
+    if slice.is_empty() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(slice);
+    let parse_offset = |key: &str| -> Option<usize> {
+        for line in s.lines().take(12) {
+            if let Some(rest) = line.strip_prefix(key) {
+                if let Ok(v) = rest.trim().parse::<usize>() {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    };
+    // 优先使用 CF_HTML 头部给出的精确 UTF-8 字节偏移，避免正文自身包含 <!--EndFragment--> 字样时提前截断
+    if let (Some(sf), Some(ef)) = (parse_offset("StartFragment:"), parse_offset("EndFragment:")) {
+        if sf < ef && ef <= slice.len() {
+            if let Ok(frag) = std::str::from_utf8(&slice[sf..ef]) {
+                if !frag.trim().is_empty() {
+                    return Some(frag.to_string());
+                }
+            }
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    const START_MARK: &str = "<!--startfragment-->";
+    const END_MARK: &str = "<!--endfragment-->";
+    if let Some(st) = lower.find(START_MARK) {
+        let frag_start = st + START_MARK.len();
+        if let Some(rel_end) = lower[frag_start..].rfind(END_MARK) {
+            let frag = &s[frag_start..frag_start + rel_end];
+            if !frag.trim().is_empty() {
+                return Some(frag.to_string());
+            }
+        }
+    }
+    if let (Some(sh), Some(eh)) = (parse_offset("StartHTML:"), parse_offset("EndHTML:")) {
+        if sh < eh && eh <= slice.len() {
+            let html = String::from_utf8_lossy(&slice[sh..eh]).to_string();
+            if !html.trim().is_empty() {
+                return Some(html);
+            }
+        }
+    }
+    if s.contains('<') && !s.trim().is_empty() {
+        Some(s.to_string())
+    } else {
+        None
+    }
 }
 
 fn default_type_text() -> String {
@@ -81,6 +189,7 @@ pub enum PullOutcome {
     },
     Text {
         text: String,
+        html: String,
         hash: String,
         etag: Option<String>,
         endpoint: String,
@@ -125,13 +234,17 @@ pub struct SyncClipboardClient {
 impl SyncClipboardClient {
     pub fn new(config: EndpointConfig, auto_max_bytes: u64) -> Result<Self, SyncError> {
         let http = Client::builder()
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(15))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .map_err(|e| SyncError::NonRetryable(format!("初始化 HTTP 客户端失败：{e}")))?;
         let transfer_http = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(180))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .map_err(|e| SyncError::NonRetryable(format!("初始化传输客户端失败：{e}")))?;
         let cap = if auto_max_bytes == 0 {
@@ -145,6 +258,10 @@ impl SyncClipboardClient {
             transfer_http,
             auto_max_bytes: cap,
         })
+    }
+
+    pub fn is_preferring_backup(&self) -> bool {
+        self.failover.is_preferring_backup()
     }
 
     fn build_json_url(base: &str) -> Result<Url, SyncError> {
@@ -210,18 +327,21 @@ impl SyncClipboardClient {
     }
 
     pub fn push_text(&self, text: &str) -> Result<PushOutcome, SyncError> {
-        let bytes = text.as_bytes();
-        if bytes.len() as u64 > self.auto_max_bytes {
-            return Err(SyncError::NonRetryable("文本超过 10 MB 剪贴板自动同步上限".to_string()));
-        }
-        let hash = sha256_hex_upper_bytes(bytes);
+        self.push_text_with_html(text, "")
+    }
+
+    pub fn push_text_with_html(&self, text: &str, html: &str) -> Result<PushOutcome, SyncError> {
+        let (clean_text, clean_html) = prepare_rich_text(text, html, self.auto_max_bytes as usize);
+        let text_len = clean_text.len() as u64;
+        let hash = hash_rich_text(&clean_text, &clean_html);
         let payload = SyncClipboardPayload {
             item_type: TYPE_TEXT.to_string(),
-            text: text.to_string(),
+            text: clean_text,
             hash: hash.clone(),
             has_data: false,
             data_name: String::new(),
-            size: bytes.len() as u64,
+            size: text_len,
+            html: clean_html,
         };
         let body = serde_json::to_vec(&payload)
             .map_err(|e| SyncError::NonRetryable(format!("序列化失败：{e}")))?;
@@ -299,6 +419,7 @@ impl SyncClipboardClient {
             has_data: true,
             data_name: safe_name,
             size,
+            html: String::new(),
         };
         let body = serde_json::to_vec(&payload)
             .map_err(|e| SyncError::NonRetryable(format!("序列化失败：{e}")))?;
@@ -371,7 +492,7 @@ impl SyncClipboardClient {
                         used_backup,
                     }),
                     200 => {
-                        let max_json = (max_bytes + 64 * 1024).max(2 * 1024 * 1024);
+                        let max_json = max_bytes.saturating_mul(2).max(2 * 1024 * 1024);
                         if let Some(cl) = resp.content_length() {
                             if cl > max_json && !allow_oversize_manual {
                                 return Ok(PullOutcome::SkippedOversize {
@@ -418,8 +539,12 @@ impl SyncClipboardClient {
                             .map_err(|e| SyncError::NonRetryable(format!("解析 SyncClipboard.json 失败：{e}")))?;
 
                         if payload.is_text() && !payload.has_data {
-                            let effective = if payload.hash.is_empty() {
-                                hash_text(&payload.text)
+                            let (clean_text, clean_html) =
+                                prepare_rich_text(&payload.text, &payload.html, max_bytes as usize);
+                            let was_truncated =
+                                clean_text.len() < payload.text.len() || clean_html.len() < payload.html.len();
+                            let effective = if payload.hash.is_empty() || was_truncated {
+                                hash_rich_text(&clean_text, &clean_html)
                             } else {
                                 payload.hash.to_ascii_uppercase()
                             };
@@ -431,22 +556,9 @@ impl SyncClipboardClient {
                                     used_backup,
                                 });
                             }
-                            if payload.text.len() as u64 > max_bytes && !allow_oversize_manual {
-                                return Ok(PullOutcome::SkippedOversize {
-                                    pending: PendingLargeAttachment {
-                                        data_name: "text.txt".to_string(),
-                                        item_type: TYPE_TEXT.to_string(),
-                                        size: payload.text.len() as u64,
-                                        hash: effective,
-                                        detected_at_ms: now_ms(),
-                                    },
-                                    etag,
-                                    endpoint: endpoint.to_string(),
-                                    used_backup,
-                                });
-                            }
                             return Ok(PullOutcome::Text {
-                                text: payload.text,
+                                text: clean_text,
+                                html: clean_html,
                                 hash: effective,
                                 etag,
                                 endpoint: endpoint.to_string(),
@@ -687,5 +799,44 @@ mod tests {
         let truncated = sanitize_attachment_name(&long_cn);
         assert!(truncated.len() <= 180);
         assert!(truncated.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn truncates_utf8_on_char_boundary_and_drops_html_when_oversize() {
+        // 每个汉字 3 字节，截断上限 7 字节应保留前 2 个汉字（6 字节）
+        assert_eq!(truncate_utf8_bytes("你好世界", 7), "你好");
+        // 4 字节 emoji 不得被截成非法 UTF-8
+        assert_eq!(truncate_utf8_bytes("A😀B", 4), "A");
+        assert_eq!(truncate_utf8_bytes("A😀B", 5), "A😀");
+
+        let (t1, h1) = prepare_rich_text("hello", "<b>hello</b>", 64);
+        assert_eq!(t1, "hello");
+        assert_eq!(h1, "<b>hello</b>");
+
+        // 总长超上限时保留纯文本并舍弃 HTML，避免截断破坏标签
+        let (t2, h2) = prepare_rich_text("hello", "<b>hello</b>", 10);
+        assert_eq!(t2, "hello");
+        assert!(h2.is_empty());
+
+        // 纯文本本身超上限时丢弃尾部且不保留 HTML
+        let (t3, h3) = prepare_rich_text("你好世界", "<b>你好世界</b>", 7);
+        assert_eq!(t3, "你好");
+        assert!(h3.is_empty());
+    }
+
+    #[test]
+    fn cf_html_wrap_and_extract_round_trip() {
+        let frag = "<p style=\"color:red\">加粗 <b>中文</b> 😀</p>";
+        let wrapped = wrap_cf_html(frag);
+        assert_eq!(wrapped.last().copied(), Some(0));
+        let extracted = extract_cf_html_fragment(&wrapped).expect("should extract fragment");
+        assert_eq!(extracted, frag);
+        assert_ne!(hash_rich_text("加粗 中文 😀", frag), hash_text("加粗 中文 😀"));
+        assert_eq!(hash_rich_text("纯文本", ""), hash_text("纯文本"));
+
+        // 正文包含字面量 <!--EndFragment--> 时，应优先按头部偏移提取而不提前截断
+        let tricky = "<pre>示例 <!--EndFragment--> 后续内容</pre>";
+        let wrapped_tricky = wrap_cf_html(tricky);
+        assert_eq!(extract_cf_html_fragment(&wrapped_tricky).as_deref(), Some(tricky));
     }
 }

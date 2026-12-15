@@ -113,23 +113,29 @@ object EchoUpdateDialog {
             .setTitle("EchoIME v${update.versionName} 版本详情")
             .setView(container)
             .setPositiveButton("下载并安装", null)
-            .setNeutralButton("隐藏此版提醒") { _, _ ->
-                EchoUpdateManager.skipVersion(update.versionCode)
-                Toast.makeText(context, "已隐藏 v${update.versionName} 提醒", Toast.LENGTH_SHORT).show()
-            }
+            .setNeutralButton("隐藏此版提醒", null)
             .setNegativeButton("返回", null)
             .create()
 
-        var downloading = false
-        var downloadJob: Job? = null
+        // 禁止点击弹窗外部空白区域误关更新窗口
+        dialog.setCanceledOnTouchOutside(false)
+
+        var observeJob: Job? = null
         var verifiedApk: File? = null
+        var autoInstallOnReady = autoStartDownload
+        var awaitingInstallPermission = false
+        var cancelledNotice = false
 
         val tryInstallVerified: () -> Unit = {
             val apk = verifiedApk
             if (apk != null && apk.isFile) {
                 if (EchoUpdateManager.launchApkInstaller(context, apk)) {
+                    awaitingInstallPermission = false
                     dialog.dismiss()
                 } else {
+                    awaitingInstallPermission = true
+                    dialog.setCancelable(true)
+                    dialog.setCanceledOnTouchOutside(false)
                     statusView.visibility = View.VISIBLE
                     statusView.text = "请在系统设置中允许「安装未知应用」，返回后点击下方按钮立即安装"
                     progressBar.visibility = View.VISIBLE
@@ -146,68 +152,155 @@ object EchoUpdateDialog {
             }
         }
 
-        val startDownload = {
-            if (verifiedApk?.isFile == true) {
-                tryInstallVerified()
-            } else if (!downloading) {
-                downloading = true
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.visibility = View.GONE
-                dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.visibility = View.GONE
-                dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "停止下载"
-                statusView.visibility = View.VISIBLE
-                statusView.text = "正在连接下载…"
-                progressBar.visibility = View.VISIBLE
-                progressBar.isIndeterminate = true
-
-                downloadJob = lifecycleScope.launch {
-                    val res = EchoUpdateManager.downloadAndVerifyApk(
-                        context = context,
-                        update = update
-                    ) { downloaded, total, stage ->
-                        progressBar.post {
-                            if (total > 0L) {
-                                val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
-                                statusView.text = "$stage ${fmtSize(downloaded)} / ${fmtSize(total)} ($pct%)"
-                                progressBar.isIndeterminate = false
-                                progressBar.progress = pct
-                            } else {
-                                statusView.text = stage
+        val renderState: (EchoUpdateManager.DownloadState) -> Unit = { state ->
+            when {
+                state is EchoUpdateManager.DownloadState.Downloading && state.versionCode == update.versionCode -> {
+                    cancelledNotice = false
+                    autoInstallOnReady = true
+                    dialog.setCancelable(false)
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.visibility = View.GONE
+                    dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
+                        visibility = View.VISIBLE
+                        isEnabled = true
+                        text = "停止下载"
+                    }
+                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "后台下载"
+                    statusView.visibility = View.VISIBLE
+                    progressBar.visibility = View.VISIBLE
+                    if (state.total > 0L) {
+                        val pct = ((state.downloaded * 100L) / state.total).toInt().coerceIn(0, 100)
+                        statusView.text =
+                            "${state.stage} ${fmtSize(state.downloaded)} / ${fmtSize(state.total)} ($pct%)"
+                        progressBar.isIndeterminate = false
+                        progressBar.progress = pct
+                    } else {
+                        statusView.text = state.stage
+                        progressBar.isIndeterminate = true
+                    }
+                }
+                state is EchoUpdateManager.DownloadState.Ready && state.versionCode == update.versionCode && state.apkFile.isFile -> {
+                    verifiedApk = state.apkFile
+                    dialog.setCancelable(true)
+                    dialog.setCanceledOnTouchOutside(false)
+                    if (!awaitingInstallPermission) {
+                        if (autoInstallOnReady) {
+                            autoInstallOnReady = false
+                            tryInstallVerified()
+                        } else {
+                            statusView.visibility = View.VISIBLE
+                            statusView.text = "更新包已下载并校验完成，可直接安装"
+                            progressBar.visibility = View.GONE
+                            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+                                visibility = View.VISIBLE
+                                isEnabled = true
+                                text = "立即安装"
                             }
+                            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
+                                visibility = View.VISIBLE
+                                isEnabled = true
+                                text = "隐藏此版提醒"
+                            }
+                            dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "返回"
                         }
                     }
-                    if (!dialog.isShowing) return@launch
-                    downloading = false
-                    res.onSuccess { apk ->
-                        verifiedApk = apk
-                        tryInstallVerified()
-                    }.onFailure { err ->
-                        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                            visibility = View.VISIBLE
-                            isEnabled = true
-                        }
-                        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                            visibility = View.VISIBLE
-                            isEnabled = true
-                        }
-                        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "返回"
-                        statusView.text = "下载失败：${err.message ?: "未知错误"}"
-                        progressBar.visibility = View.GONE
+                }
+                state is EchoUpdateManager.DownloadState.Failed && state.versionCode == update.versionCode -> {
+                    autoInstallOnReady = false
+                    awaitingInstallPermission = false
+                    dialog.setCancelable(true)
+                    dialog.setCanceledOnTouchOutside(false)
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+                        visibility = View.VISIBLE
+                        isEnabled = true
+                        text = "重试下载"
                     }
+                    dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
+                        visibility = View.VISIBLE
+                        isEnabled = true
+                        text = "隐藏此版提醒"
+                    }
+                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "返回"
+                    statusView.visibility = View.VISIBLE
+                    statusView.text = "下载失败：${state.message}"
+                    progressBar.visibility = View.GONE
+                }
+                else -> {
+                    awaitingInstallPermission = false
+                    dialog.setCancelable(true)
+                    dialog.setCanceledOnTouchOutside(false)
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+                        visibility = View.VISIBLE
+                        isEnabled = true
+                        text = if (verifiedApk?.isFile == true) "立即安装" else "下载并安装"
+                    }
+                    dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
+                        visibility = View.VISIBLE
+                        isEnabled = true
+                        text = "隐藏此版提醒"
+                    }
+                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.text = "返回"
+                    if (cancelledNotice) {
+                        statusView.visibility = View.VISIBLE
+                        statusView.text = "已停止下载"
+                    } else {
+                        statusView.visibility = View.GONE
+                    }
+                    progressBar.visibility = View.GONE
                 }
             }
         }
 
+        val startDownload = {
+            if (verifiedApk?.isFile == true) {
+                tryInstallVerified()
+            } else {
+                cancelledNotice = false
+                autoInstallOnReady = true
+                EchoUpdateManager.startDownload(context, update)
+            }
+        }
+
+        // 关闭弹窗只停止界面监听，不中断正在进行的后台下载
         dialog.setOnDismissListener {
-            downloadJob?.cancel()
-            downloadJob = null
+            observeJob?.cancel()
+            observeJob = null
         }
 
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
                 startDownload()
             }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                val cur = EchoUpdateManager.downloadState.value
+                if (cur is EchoUpdateManager.DownloadState.Downloading && cur.versionCode == update.versionCode) {
+                    cancelledNotice = true
+                    autoInstallOnReady = false
+                    EchoUpdateManager.cancelDownload()
+                } else {
+                    EchoUpdateManager.skipVersion(update.versionCode)
+                    Toast.makeText(context, "已隐藏 v${update.versionName} 提醒", Toast.LENGTH_SHORT).show()
+                    dialog.dismiss()
+                }
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setOnClickListener {
+                val cur = EchoUpdateManager.downloadState.value
+                if (cur is EchoUpdateManager.DownloadState.Downloading && cur.versionCode == update.versionCode) {
+                    Toast.makeText(context, "已转为后台下载，稍后可再次点开安装", Toast.LENGTH_SHORT).show()
+                }
+                dialog.dismiss()
+            }
+            observeJob = lifecycleScope.launch {
+                EchoUpdateManager.downloadState.collect { st ->
+                    if (dialog.isShowing) {
+                        renderState(st)
+                    }
+                }
+            }
             if (autoStartDownload) {
-                startDownload()
+                val cur = EchoUpdateManager.downloadState.value
+                if (!(cur is EchoUpdateManager.DownloadState.Ready && cur.versionCode == update.versionCode && cur.apkFile.isFile)) {
+                    startDownload()
+                }
             }
         }
         dialog.show()

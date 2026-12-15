@@ -75,7 +75,7 @@ const COPYDATA_OPEN_OR_SEND: usize = 0x4543_484F;
 
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
-    Text(String),
+    Text { text: String, html: String },
     PngImage(Vec<u8>),
     SingleFile(PathBuf),
 }
@@ -653,7 +653,7 @@ pub fn capture_selected_text(state: &AppState) -> Option<String> {
         std::thread::sleep(std::time::Duration::from_millis(20));
         let seq_now = unsafe { GetClipboardSequenceNumber() };
         if seq_now != seq_before {
-            if let Some(ClipboardContent::Text(text)) = read_clipboard_content(2 * 1024 * 1024) {
+            if let Some(ClipboardContent::Text { text, .. }) = read_clipboard_content(2 * 1024 * 1024) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     return Some(text);
@@ -879,173 +879,13 @@ pub fn stop_audio_recording() -> Result<Vec<u8>, String> {
         .map_err(|_| "录音线程异常退出".to_string())?
 }
 
-fn is_sensitive_clipboard_present() -> bool {
-    unsafe {
-        for fmt_name in [
-            "ExcludeClipboardContentFromMonitorProcessing",
-            "CanIncludeInClipboardHistory",
-            "Clipboard Viewer Ignore",
-        ] {
-            let w = to_wide(fmt_name);
-            let fmt = RegisterClipboardFormatW(w.as_ptr());
-            if fmt != 0 && IsClipboardFormatAvailable(fmt) != 0 {
-                // For CanIncludeInClipboardHistory, value 0 means exclude
-                if fmt_name == "CanIncludeInClipboardHistory" {
-                    let h = GetClipboardData(fmt);
-                    if !h.is_null() && GlobalSize(h) >= 4 {
-                        let p = GlobalLock(h) as *const u32;
-                        if !p.is_null() {
-                            let val = *p;
-                            GlobalUnlock(h);
-                            if val == 0 {
-                                return true;
-                            }
-                        }
-                    }
-                } else {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn has_word_token(haystack: &str, token: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let tb = token.as_bytes();
-    if tb.is_empty() || hb.len() < tb.len() {
-        return false;
-    }
-    let mut start = 0;
-    while let Some(rel) = haystack[start..].find(token) {
-        let idx = start + rel;
-        let end = idx + tb.len();
-        let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
-        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            return true;
-        }
-        start = idx + 1;
-    }
-    false
-}
-
-fn has_embedded_otp_digits(bytes: &[u8]) -> bool {
-    // 支持独立 4..=8 位连续数字，或 3-3 分隔格式（如 123 456 / 123-456）
-    let n = bytes.len();
-    let mut i = 0;
-    while i < n {
-        if !bytes[i].is_ascii_digit() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < n && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        let run = i - start;
-        if (4..=8).contains(&run) {
-            return true;
-        }
-        if run == 3
-            && i + 4 <= n
-            && (bytes[i] == b' ' || bytes[i] == b'-')
-            && bytes[i + 1..i + 4].iter().all(|b| b.is_ascii_digit())
-            && (i + 4 == n || !bytes[i + 4].is_ascii_digit())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_verification_code_text(text: &str) -> bool {
-    let trimmed = text.trim();
-    let char_len = trimmed.chars().count();
-    if char_len == 0 || char_len > 200 {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    for secret_kw in [
-        "密码",
-        "口令",
-        "私钥",
-        "安全码",
-        "恢复码",
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "api_key",
-        "apikey",
-        "private key",
-        "security code",
-        "passcode",
-        "recovery code",
-        "cvv",
-        "cvc",
-        "pin",
-    ] {
-        if secret_kw.is_ascii() {
-            if has_word_token(&lower, secret_kw) {
-                return false;
-            }
-        } else if lower.contains(secret_kw) {
-            return false;
-        }
-    }
-    let bytes = trimmed.as_bytes();
-    // 敏感剪贴板无关键词时仅放行最常见的 4 位 / 6 位短信与 TOTP 验证码（排除 4-4 恢复码与 8 位 PIN）
-    let is_pure_4_or_6 =
-        (bytes.len() == 4 || bytes.len() == 6) && bytes.iter().all(|b| b.is_ascii_digit());
-    let is_split_6 = bytes.len() == 7
-        && (bytes[3] == b' ' || bytes[3] == b'-')
-        && bytes[..3].iter().all(|b| b.is_ascii_digit())
-        && bytes[4..].iter().all(|b| b.is_ascii_digit());
-    if is_pure_4_or_6 || is_split_6 {
-        return true;
-    }
-    let has_otp_kw = ["验证码", "动态码", "校验码", "确认码"]
-        .iter()
-        .any(|kw| lower.contains(kw))
-        || ["verification code", "one-time code", "auth code", "otp"]
-            .iter()
-            .any(|kw| has_word_token(&lower, kw));
-    has_otp_kw && has_embedded_otp_digits(bytes)
-}
-
 pub fn read_clipboard_content(max_bytes: u64) -> Option<ClipboardContent> {
     unsafe {
         if OpenClipboard(null_mut()) == 0 {
             return None;
         }
         let result = (|| -> Option<ClipboardContent> {
-            let sensitive = is_sensitive_clipboard_present();
-            if sensitive {
-                // 敏感剪贴板严控拷贝上限（<= 1024 字节），只放行一次性验证码文本，密码/大文本/图片/文件一律不读
-                const MAX_SENSITIVE_UTF16_BYTES: usize = 1024;
-                if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
-                    let h = GetClipboardData(CF_UNICODETEXT);
-                    if !h.is_null() {
-                        let sz = GlobalSize(h);
-                        if sz > 0 && sz <= MAX_SENSITIVE_UTF16_BYTES {
-                            let ptr = GlobalLock(h) as *const u16;
-                            if !ptr.is_null() {
-                                let max_u16 = sz / 2;
-                                let slice = std::slice::from_raw_parts(ptr, max_u16);
-                                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                                let text = String::from_utf16_lossy(&slice[..end]);
-                                GlobalUnlock(h);
-                                if is_verification_code_text(&text) {
-                                    return Some(ClipboardContent::Text(text));
-                                }
-                            }
-                        }
-                    }
-                }
-                return None;
-            }
+            // 自建私有同步服务器场景不过滤敏感剪贴板，允许密码管理器、验证码等内容正常同步
             // 1. Registered PNG format
             let png_fmt = RegisterClipboardFormatW(to_wide("PNG").as_ptr());
             if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0 {
@@ -1085,21 +925,58 @@ pub fn read_clipboard_content(max_bytes: u64) -> Option<ClipboardContent> {
                     return None;
                 }
             }
-            // 3. CF_UNICODETEXT
+            // 3. CF_UNICODETEXT（超长截断保留前段，尽量附带 HTML Format 富文本）
             if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
                 let h = GetClipboardData(CF_UNICODETEXT);
                 if !h.is_null() {
                     let sz = GlobalSize(h);
-                    if sz > 0 && (sz as u64) <= max_bytes * 2 {
+                    if sz > 0 {
                         let ptr = GlobalLock(h) as *const u16;
                         if !ptr.is_null() {
-                            let max_u16 = sz / 2;
-                            let slice = std::slice::from_raw_parts(ptr, max_u16);
-                            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                            let text = String::from_utf16_lossy(&slice[..end]);
+                            let total_u16 = sz / 2;
+                            let cap_u16 = total_u16.min((max_bytes as usize).saturating_add(1));
+                            let slice = std::slice::from_raw_parts(ptr, cap_u16);
+                            let mut end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                            let raw_truncated = end == cap_u16 && cap_u16 < total_u16;
+                            if end > 0 && (0xD800..=0xDBFF).contains(&slice[end - 1]) {
+                                end -= 1;
+                            }
+                            let decoded = String::from_utf16_lossy(&slice[..end]);
                             GlobalUnlock(h);
-                            if !text.is_empty() && (text.len() as u64) <= max_bytes {
-                                return Some(ClipboardContent::Text(text));
+                            let truncated =
+                                crate::sync_clipboard::truncate_utf8_bytes(&decoded, max_bytes as usize);
+                            let was_truncated = raw_truncated || truncated.len() < decoded.len();
+                            if !truncated.is_empty() {
+                                let mut html = String::new();
+                                if !was_truncated {
+                                    let html_fmt = RegisterClipboardFormatW(to_wide("HTML Format").as_ptr());
+                                    if html_fmt != 0 && IsClipboardFormatAvailable(html_fmt) != 0 {
+                                        let hh = GetClipboardData(html_fmt);
+                                        if !hh.is_null() {
+                                            let hsz = GlobalSize(hh);
+                                            if hsz > 0 && (hsz as u64) <= max_bytes.saturating_add(65536) {
+                                                let hptr = GlobalLock(hh) as *const u8;
+                                                if !hptr.is_null() {
+                                                    let raw = std::slice::from_raw_parts(hptr, hsz).to_vec();
+                                                    GlobalUnlock(hh);
+                                                    if let Some(frag) =
+                                                        crate::sync_clipboard::extract_cf_html_fragment(&raw)
+                                                    {
+                                                        if truncated.len().saturating_add(frag.len())
+                                                            <= max_bytes as usize
+                                                        {
+                                                            html = frag;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                return Some(ClipboardContent::Text {
+                                    text: truncated.to_string(),
+                                    html,
+                                });
                             }
                         }
                     }
@@ -1132,8 +1009,17 @@ pub fn read_clipboard_content(max_bytes: u64) -> Option<ClipboardContent> {
 }
 
 pub fn write_clipboard_text(text: &str) -> bool {
+    write_clipboard_rich_text(text, "")
+}
+
+pub fn write_clipboard_rich_text(text: &str, html: &str) -> bool {
     let wide = to_wide(text);
     let byte_len = wide.len() * 2;
+    let cf_html = if html.is_empty() {
+        None
+    } else {
+        Some(crate::sync_clipboard::wrap_cf_html(html))
+    };
     unsafe {
         if OpenClipboard(null_mut()) == 0 {
             return false;
@@ -1155,6 +1041,30 @@ pub fn write_clipboard_text(text: &str) -> bool {
         let ok = !SetClipboardData(CF_UNICODETEXT, h).is_null();
         if !ok {
             GlobalFree(h);
+        }
+        if ok {
+            if let Some(html_bytes) = cf_html {
+                let html_fmt = RegisterClipboardFormatW(to_wide("HTML Format").as_ptr());
+                if html_fmt != 0 {
+                    let hh = GlobalAlloc(GMEM_MOVEABLE, html_bytes.len());
+                    if !hh.is_null() {
+                        let hptr = GlobalLock(hh) as *mut u8;
+                        if !hptr.is_null() {
+                            std::ptr::copy_nonoverlapping(
+                                html_bytes.as_ptr(),
+                                hptr,
+                                html_bytes.len(),
+                            );
+                            GlobalUnlock(hh);
+                            if SetClipboardData(html_fmt, hh).is_null() {
+                                GlobalFree(hh);
+                            }
+                        } else {
+                            GlobalFree(hh);
+                        }
+                    }
+                }
+            }
         }
         CloseClipboard();
         ok

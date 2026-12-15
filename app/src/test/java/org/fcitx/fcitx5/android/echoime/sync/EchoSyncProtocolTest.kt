@@ -99,54 +99,23 @@ class EchoSyncProtocolTest {
     }
 
     @Test
-    fun sensitiveAndLoopGuardRulesBlockUnsafeOrLoopedPushes() {
-        val secretEntry = ClipboardEntry(text = "MyP@ssw0rd!", sensitive = true)
-        assertFalse(
-            SyncClipboardCoordinator.shouldPushEntry(
-                entry = secretEntry,
-                lastPulledHash = null,
-                lastPulledAtMs = 0L,
-                lastPushedHash = null,
-                lastPushedAtMs = 0L,
-                nowMs = 10_000L
-            )
-        )
-        // 带敏感标记的密码、恢复码、安全码、CVV、含无关词 footprint 均不得放行
-        for (blocked in listOf(
+    fun sensitiveAndLoopGuardRulesAllowPrivateSyncAndBlockLoops() {
+        // 自建私有服务器场景下，密码、恢复码、安全码、验证码等敏感剪贴板均允许正常同步
+        for (sample in listOf(
+            "MyP@ssw0rd!",
             "您的密码重置码 123456",
             "1234-5678",
             "12345678",
             "信用卡安全码 4829",
             "Your security code is 482910",
-            "Device passcode 123456",
-            "footprint 123456"
-        )) {
-            assertFalse(
-                "Sensitive secret must be blocked: $blocked",
-                SyncClipboardCoordinator.shouldPushEntry(
-                    entry = ClipboardEntry(text = blocked, sensitive = true),
-                    lastPulledHash = null,
-                    lastPulledAtMs = 0L,
-                    lastPushedHash = null,
-                    lastPushedAtMs = 0L,
-                    nowMs = 10_000L
-                )
-            )
-        }
-        // 短信/2FA 一次性验证码即便带 EXTRA_IS_SENSITIVE 标记也允许同步（含分组格式与中英短信）
-        for (otp in listOf(
             "482910",
-            "8394",
             "123 456",
-            "123-456",
-            "【某平台】您的验证码是 482910，5分钟内有效",
-            "验证码：123-456（5分钟内有效）",
-            "Your verification code is 123 456"
+            "【某平台】您的验证码是 482910，5分钟内有效"
         )) {
             assertTrue(
-                "OTP should be synced: $otp",
+                "Private SyncClipboard should sync sensitive content: $sample",
                 SyncClipboardCoordinator.shouldPushEntry(
-                    entry = ClipboardEntry(text = otp, sensitive = true),
+                    entry = ClipboardEntry(text = sample, sensitive = true),
                     lastPulledHash = null,
                     lastPulledAtMs = 0L,
                     lastPushedHash = null,
@@ -926,23 +895,65 @@ class EchoSyncProtocolTest {
                 EchoFileTransferEngine.validateTransferRelativeDir("${EchoFileTransferEngine.INBOX_ROOT_SUBDIR}/../_nodes")
             }.isFailure)
 
-            // 超限文本载荷在自动模式下静默跳过而不抛异常
+            // 超限文本载荷改为截断保留前段、丢弃尾部，不再整条跳过
             server.enqueue(
                 MockResponse()
                     .setResponseCode(200)
-                    .setBody("""{"type":"Text","text":"1234567890","hash":"","hasData":false,"dataName":"","size":10}""")
+                    .setBody("""{"type":"Text","text":"1234567890","hash":"","hasData":false,"dataName":"","size":10,"html":"<b>1234567890</b>"}""")
             )
             val oversizeText = client.pull(
                 downloadAttachment = true,
                 maxDownloadBytes = 4L,
                 skipOversizeAttachment = true
             ).getOrThrow() as SyncClipboardClient.PullResult.Updated
-            assertTrue(oversizeText.attachmentSkippedOversize)
-            assertEquals(null, oversizeText.resolvedText)
+            assertFalse(oversizeText.attachmentSkippedOversize)
+            assertEquals("1234", oversizeText.resolvedText)
+            assertEquals("", oversizeText.resolvedHtml)
         } finally {
             tempDir.deleteRecursively()
             server.shutdown()
         }
+    }
+
+    @Test
+    fun richTextAndUtf8TruncationPreservePrefixAndFormat() {
+        assertEquals("你好", SyncClipboardHash.truncateUtf8Bytes("你好世界", 7))
+        assertEquals("A", SyncClipboardHash.truncateUtf8Bytes("A😀B", 4))
+        assertEquals("A😀", SyncClipboardHash.truncateUtf8Bytes("A😀B", 5))
+        // UTF-16 截断不得劈开 emoji 代理对
+        assertEquals("A", SyncClipboardHash.truncateUtf16Chars("A😀B", 2))
+        assertEquals("A😀", SyncClipboardHash.truncateUtf16Chars("A😀B", 3))
+
+        val (t1, h1) = SyncClipboardHash.prepareRichText("hello", "<b>hello</b>", 64)
+        assertEquals("hello", t1)
+        assertEquals("<b>hello</b>", h1)
+
+        val (t2, h2) = SyncClipboardHash.prepareRichText("hello", "<b>hello</b>", 10)
+        assertEquals("hello", t2)
+        assertEquals("", h2)
+
+        val (t3, h3) = SyncClipboardHash.prepareRichText("你好世界", "<b>你好世界</b>", 7)
+        assertEquals("你好", t3)
+        assertEquals("", h3)
+
+        assertEquals(SyncClipboardHash.hashText("纯文本"), SyncClipboardHash.hashRichText("纯文本", ""))
+        assertTrue(
+            SyncClipboardHash.hashText("加粗") != SyncClipboardHash.hashRichText("加粗", "<b>加粗</b>")
+        )
+        // 相同纯文本但远端带富文本格式时，自动拉取不应被误判为本地已一致
+        val richHash = SyncClipboardHash.hashRichText("hello", "<b>hello</b>")
+        assertFalse(
+            SyncClipboardCoordinator.shouldSkipAutoApplyPulledText(
+                textHash = richHash,
+                forceManualPull = false,
+                lastPulledHash = null,
+                lastPushedHash = null,
+                currentLocalText = "hello",
+                pulledText = "hello",
+                pulledHtml = "<b>hello</b>",
+                currentLocalHtml = ""
+            )
+        )
     }
 
     @Test

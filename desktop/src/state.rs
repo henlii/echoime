@@ -5,7 +5,7 @@
 use crate::clipboard_history::{ClipboardHistoryItem, ClipboardHistoryStore};
 use crate::config::{data_dir, AppConfig};
 use crate::failover::EndpointConfig;
-use crate::sync_clipboard::{CachedAttachment, PendingLargeAttachment};
+use crate::sync_clipboard::{CachedAttachment, PendingLargeAttachment, SyncClipboardClient};
 use crate::transfer::{RemoteTransferFile, SyncNetworkNode};
 use crate::transfer_chat::{PeerConnectionState, TransferChatStore};
 use chrono::Local;
@@ -85,6 +85,10 @@ pub struct AppState {
     pub sc_healthy: AtomicBool,
     pub webdav_healthy: AtomicBool,
     pub sse_connected: AtomicBool,
+    pub sse_last_frame_ms: AtomicU64,
+    pub sc_pull_in_flight: AtomicBool,
+    pub sc_pull_pending: AtomicBool,
+    pub sc_client: Mutex<Option<((String, Option<String>, String, String, u64), Arc<SyncClipboardClient>)>>,
     pub push_seq: AtomicU64,
     pub sc_status: RwLock<String>,
     pub rime_status: RwLock<String>,
@@ -144,6 +148,10 @@ impl AppState {
             sc_healthy: AtomicBool::new(false),
             webdav_healthy: AtomicBool::new(false),
             sse_connected: AtomicBool::new(false),
+            sse_last_frame_ms: AtomicU64::new(0),
+            sc_pull_in_flight: AtomicBool::new(false),
+            sc_pull_pending: AtomicBool::new(false),
+            sc_client: Mutex::new(None),
             push_seq: AtomicU64::new(0),
             sc_status: RwLock::new("等待首次同步".to_string()),
             rime_status: RwLock::new("等待首次同步".to_string()),
@@ -192,6 +200,56 @@ impl AppState {
 
     pub fn sc_endpoint(&self) -> EndpointConfig {
         self.config.read().unwrap().effective_clipboard_endpoint()
+    }
+
+    /// 复用长连接池与主备粘滞状态，避免每次推送/拉取重建 TCP/TLS 连接或反复等主端点超时。
+    pub fn get_or_create_sc_client(
+        &self,
+        ep: &EndpointConfig,
+        max_b: u64,
+    ) -> Option<Arc<SyncClipboardClient>> {
+        let key = (
+            ep.primary_url.clone(),
+            ep.backup_url.clone(),
+            ep.username.clone(),
+            ep.password.clone(),
+            max_b,
+        );
+        if let Ok(mut guard) = self.sc_client.lock() {
+            if let Some((cached_key, client)) = guard.as_ref() {
+                if *cached_key == key {
+                    return Some(client.clone());
+                }
+            }
+            let client = Arc::new(SyncClipboardClient::new(ep.clone(), max_b).ok()?);
+            *guard = Some((key, client.clone()));
+            return Some(client);
+        }
+        SyncClipboardClient::new(ep.clone(), max_b).ok().map(Arc::new)
+    }
+
+    pub fn prefer_backup_for_sc(&self) -> bool {
+        self.sc_client
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, c)| c.is_preferring_backup()))
+            .unwrap_or(false)
+    }
+
+    pub fn mark_sse_frame(&self) {
+        self.sse_last_frame_ms
+            .store(crate::sync_clipboard::now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn is_sse_fresh(&self) -> bool {
+        if !self.sse_connected.load(Ordering::Relaxed) {
+            return false;
+        }
+        let last = self.sse_last_frame_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        crate::sync_clipboard::now_ms().saturating_sub(last) <= 40_000
     }
 
     pub fn webdav_endpoint(&self) -> EndpointConfig {

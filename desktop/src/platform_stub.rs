@@ -11,7 +11,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum ClipboardContent {
-    Text(String),
+    Text { text: String, html: String },
     PngImage(Vec<u8>),
     SingleFile(PathBuf),
 }
@@ -94,6 +94,9 @@ pub fn read_clipboard_content(_max_bytes: u64) -> Option<ClipboardContent> {
     None
 }
 pub fn write_clipboard_text(_text: &str) -> bool {
+    false
+}
+pub fn write_clipboard_rich_text(_text: &str, _html: &str) -> bool {
     false
 }
 pub fn write_clipboard_image_file(_path: &Path) -> Option<String> {

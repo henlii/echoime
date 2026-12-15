@@ -27,7 +27,9 @@ data class SyncClipboardPayload(
     @JsonNames("File")
     val dataName: String = "",
     @SerialName("size")
-    val size: Long = 0L
+    val size: Long = 0L,
+    @SerialName("html")
+    val html: String = ""
 ) {
     fun isTextType(): Boolean = type.equals(TYPE_TEXT, ignoreCase = true)
 

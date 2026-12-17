@@ -540,7 +540,11 @@ abstract class BaseKeyboard(
                                             swipeDownText != null && allowSwipeDown && event.totalY > 0
                                         when {
                                             isSwipeAlt -> onPopupAction(
-                                                PopupAction.PreviewUpdateAction(view.id, it.alternative)
+                                                PopupAction.PreviewUpdateAction(
+                                                    view.id,
+                                                    it.alternative,
+                                                    transform = it.transformAlternative
+                                                )
                                             )
                                             isSwipeUp -> onPopupAction(
                                                 PopupAction.PreviewUpdateAction(

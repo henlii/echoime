@@ -205,7 +205,7 @@ pub struct AppConfig {
 }
 
 fn default_enabled_dict_packs() -> Vec<String> {
-    vec!["hotwords".to_string()]
+    vec!["daily_chat".to_string(), "hotwords".to_string()]
 }
 
 fn default_true() -> bool {

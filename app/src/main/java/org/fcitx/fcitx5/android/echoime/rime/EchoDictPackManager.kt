@@ -98,10 +98,15 @@ object EchoDictPackManager {
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
+    private val defaultPackIds = listOf("daily_chat", "hotwords")
+
     private fun rootDir(ctx: Context): File = File(ctx.applicationContext.dataDir, "data/dict-packs")
     private fun packsDir(ctx: Context): File = File(rootDir(ctx), "packs")
     private fun manifestFile(ctx: Context): File = File(rootDir(ctx), "manifest.json")
-    private fun extraDictsFile(ctx: Context): File = File(ctx.applicationContext.dataDir, "data/wowtype/extra_dicts.tsv")
+    private fun extraDictsFile(
+        ctx: Context,
+        extDataDir: File = RimeBootstrap.resolveExtDataDir(ctx.applicationContext)
+    ): File = File(RimeBootstrap.wowtypeUserDir(extDataDir), "extra_dicts.tsv")
 
     private fun packFile(ctx: Context, id: String): File {
         val safe = id.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
@@ -119,6 +124,12 @@ object EchoDictPackManager {
         )
         return DictManifest(
             packs = listOf(
+                mk(
+                    "daily_chat",
+                    "日常口语与常用语",
+                    "日常聊天回应、生活出行、外卖网购、数码软件与职场沟通高频口语短语",
+                    true
+                ),
                 mk("hotwords", "网络热词与新词", "近期流行网络热词、AI 与科技新词，每周自动整理", true),
                 mk("tech_it", "科技与开发", "计算机、软件工程、互联网与开发常用术语", false),
                 mk("finance", "财经与商业", "金融、证券、财会与商业职场高频词汇", false),
@@ -131,14 +142,71 @@ object EchoDictPackManager {
     }
 
     private fun loadCachedManifest(ctx: Context): DictManifest {
+        val seed = seedManifest()
         val f = manifestFile(ctx)
         if (f.isFile) {
             runCatching {
                 val m = json.decodeFromString<DictManifest>(f.readText(Charsets.UTF_8))
-                if (m.packs.isNotEmpty()) return m
+                if (m.packs.isNotEmpty()) {
+                    val existing = m.packs.map { it.id }.toSet()
+                    val missing = seed.packs.filter { it.id !in existing }
+                    return if (missing.isEmpty()) m else m.copy(packs = missing + m.packs)
+                }
             }
         }
-        return seedManifest()
+        return seed
+    }
+
+    /**
+     * 首次启动或升级后，将随包预置的分类词库初始副本复制到本地 packs/（已有则不覆盖，保留后续云端热更新版），
+     * 并合并生成 extra_dicts.tsv。
+     */
+    fun ensureBundledSeedPacks(
+        ctx: Context,
+        extDataDir: File = RimeBootstrap.resolveExtDataDir(ctx.applicationContext),
+        triggerReload: Boolean = false
+    ) {
+        val appCtx = ctx.applicationContext
+        val prefs = AppPrefs.getInstance().internal
+        val seed = seedManifest()
+        val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
+        val known = loadIdList(prefs.knownDictPacksJson.getValue(), defaultPackIds)
+        var prefChanged = false
+        for (p in seed.packs) {
+            if (p.id !in known) {
+                known.add(p.id)
+                prefChanged = true
+                if (p.defaultEnabled && p.id !in enabled) {
+                    enabled.add(p.id)
+                }
+            }
+        }
+        if (prefChanged) {
+            prefs.knownDictPacksJson.setValue(saveIdList(known))
+            prefs.enabledDictPacksJson.setValue(saveIdList(enabled))
+        }
+
+        val seedDir = File(RimeBootstrap.wowtypeDataDir(extDataDir), "seed-packs")
+        var seededAny = false
+        for (id in enabled) {
+            val safe = id.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+            val dst = packFile(appCtx, id)
+            if (!dst.isFile) {
+                val src = File(seedDir, "$safe.tsv")
+                if (src.isFile) {
+                    writeAtomic(dst, src.readBytes())
+                    seededAny = true
+                }
+            }
+        }
+
+        val targetExtra = extraDictsFile(appCtx, extDataDir)
+        if (seededAny || !targetExtra.isFile) {
+            writeMergedExtraDicts(appCtx, enabled, targetExtra)
+            if (triggerReload) {
+                bgScope.launch { RimeSyncController.triggerDeploy() }
+            }
+        }
     }
 
     private fun loadIdList(raw: String, fallback: List<String>): MutableList<String> {
@@ -151,13 +219,13 @@ object EchoDictPackManager {
 
     fun enabledCount(): Int {
         val prefs = AppPrefs.getInstance().internal
-        return loadIdList(prefs.enabledDictPacksJson.getValue(), listOf("hotwords")).size
+        return loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds).size
     }
 
     fun refreshUiState(ctx: Context, statusMsg: String? = null) {
         val appCtx = ctx.applicationContext
         val prefs = AppPrefs.getInstance().internal
-        val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), listOf("hotwords")).toSet()
+        val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds).toSet()
         val manifest = loadCachedManifest(appCtx)
         val cur = _state.value
         val views = manifest.packs.map { p ->
@@ -182,8 +250,9 @@ object EchoDictPackManager {
     fun checkInBackgroundIfDue(ctx: Context, force: Boolean = false) {
         val appCtx = ctx.applicationContext
         val prefs = AppPrefs.getInstance().internal
+        ensureBundledSeedPacks(appCtx, triggerReload = true)
         if (!force && !prefs.dictAutoUpdate.getValue()) return
-        val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), listOf("hotwords"))
+        val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
         val anyMissing = enabled.any { !packFile(appCtx, it).isFile }
         val lastMs = prefs.lastDictCheckMs.getValue().toLongOrNull() ?: 0L
         val due = force || anyMissing || (System.currentTimeMillis() - lastMs >= CHECK_INTERVAL_MS)
@@ -209,8 +278,8 @@ object EchoDictPackManager {
             val manifest = json.decodeFromString<DictManifest>(manifestBytes.toString(Charsets.UTF_8))
             writeAtomic(manifestFile(appCtx), manifestBytes)
 
-            val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), listOf("hotwords"))
-            val known = loadIdList(prefs.knownDictPacksJson.getValue(), listOf("hotwords"))
+            val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
+            val known = loadIdList(prefs.knownDictPacksJson.getValue(), defaultPackIds)
             var prefChanged = false
             for (p in manifest.packs) {
                 if (p.id !in known) {
@@ -263,8 +332,8 @@ object EchoDictPackManager {
         withContext(Dispatchers.IO) {
             val appCtx = ctx.applicationContext
             val prefs = AppPrefs.getInstance().internal
-            val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), listOf("hotwords"))
-            val known = loadIdList(prefs.knownDictPacksJson.getValue(), listOf("hotwords"))
+            val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
+            val known = loadIdList(prefs.knownDictPacksJson.getValue(), defaultPackIds)
 
             try {
                 if (enable && !packFile(appCtx, packId).isFile) {
@@ -300,7 +369,7 @@ object EchoDictPackManager {
             }
         }
 
-    private suspend fun rebuildExtraDictsAndReload(ctx: Context, enabledIds: List<String>) {
+    private fun writeMergedExtraDicts(ctx: Context, enabledIds: List<String>, targetExtra: File) {
         val sb = StringBuilder("# EchoIME active categorized dictionaries (auto-generated)\n")
         for (id in enabledIds) {
             val f = packFile(ctx, id)
@@ -309,7 +378,11 @@ object EchoDictPackManager {
                 if (!sb.endsWith('\n')) sb.append('\n')
             }
         }
-        writeAtomic(extraDictsFile(ctx), sb.toString().toByteArray(Charsets.UTF_8))
+        writeAtomic(targetExtra, sb.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private suspend fun rebuildExtraDictsAndReload(ctx: Context, enabledIds: List<String>) {
+        writeMergedExtraDicts(ctx, enabledIds, extraDictsFile(ctx))
         RimeSyncController.triggerDeploy()
     }
 

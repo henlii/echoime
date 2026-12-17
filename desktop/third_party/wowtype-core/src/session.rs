@@ -1612,6 +1612,13 @@ impl<'e> Session<'e> {
         if let Some(c) = visible_symbol(sym).filter(|&c| !(c == '\'' && self.composing() && !self.wubi_code())) {
             return self.symbol_key(c, key);
         }
+        // 原串标点/网址模式下，小键盘数字与小键盘运算符也一并进输入栏，不漏给应用
+        if self.composing() && self.is_literal_symbol_input() {
+            if let Some(c) = keypad_ascii(sym) {
+                self.push_input(c);
+                return true;
+            }
+        }
         if (u32::from(b'a')..=u32::from(b'z')).contains(&sym)
             || (u32::from(b'A')..=u32::from(b'Z')).contains(&sym)
         {
@@ -2483,6 +2490,14 @@ impl<'e> Session<'e> {
             return false;
         }
         if self.composing() {
+            // 中文拼音状态下，输入字母后再输标点/符号时直接进入预编辑输入栏，不立刻顶字上屏
+            if !self.wubi_code()
+                && !self.t9
+                && self.remaining().bytes().any(|b| b.is_ascii_alphabetic())
+            {
+                self.push_input(c);
+                return true;
+            }
             for _ in 0..16 {
                 if !self.composing() {
                     break;
@@ -2795,35 +2810,42 @@ impl<'e> Session<'e> {
                 }
             }
         }
-        if let Some(nth) = self.select_key_index(sym) {
-            // 分号选第 2 个、引号选第 3 个；这一页没这么多就什么都不做
-            let (start, len) = self.page_range(n);
-            if nth <= len {
-                self.choose_now(start + nth - 1);
-            }
-            return Some(true);
-        }
-        if let Some(last) = self.pick_char_key(sym) {
-            // 以词定字：没有能拆的候选时交给外壳（照常当标点）
-            if self.pick_char(last) {
-                return Some(true);
-            }
-            return None;
-        }
-        if self.t9_digit(sym).is_none() {
-            if let Some(digit) = key.digit() {
-                // 数字按当前页选词
+        let literal_sym = self.is_literal_symbol_input();
+        if !literal_sym {
+            if let Some(nth) = self.select_key_index(sym) {
+                // 分号选第 2 个、引号选第 3 个；这一页没这么多就什么都不做
                 let (start, len) = self.page_range(n);
-                if (1..=len).contains(&digit) {
-                    self.choose_now(start + digit - 1);
+                if nth <= len {
+                    self.choose_now(start + nth - 1);
                 }
                 return Some(true);
             }
+            if let Some(last) = self.pick_char_key(sym) {
+                // 以词定字：没有能拆的候选时交给外壳（照常当标点）
+                if self.pick_char(last) {
+                    return Some(true);
+                }
+                return None;
+            }
+            if self.t9_digit(sym).is_none() {
+                if let Some(digit) = key.digit() {
+                    // 数字按当前页选词
+                    let (start, len) = self.page_range(n);
+                    if (1..=len).contains(&digit) {
+                        self.choose_now(start + digit - 1);
+                    }
+                    return Some(true);
+                }
+            }
         }
-        if sym == keysym::SEMICOLON && self.semicolon_is_key() {
+        if sym == keysym::SEMICOLON && !literal_sym && self.semicolon_is_key() {
             // 微软、搜狗、紫光双拼用分号当 ing：等第二个键时分号进编辑区，不当标点
             self.push_input(';');
             return Some(true);
+        }
+        if literal_sym && (visible_symbol(sym).is_some() || key.digit().is_some() || keypad_ascii(sym).is_some()) {
+            // 网址/代码/文件名等原串标点输入中，数字（含小键盘）与标点直接进输入栏
+            return None;
         }
         if n == 0 {
             return None;
@@ -3261,16 +3283,34 @@ impl<'e> Session<'e> {
         })
     }
 
-    /// 双拼等第二个键（还没选词的部分按了奇数个键）时，分号是韵母键。
+    /// 双拼等第二个键（最后一个字母段按了奇数个键）时，分号是韵母键。
     fn semicolon_is_key(&self) -> bool {
-        self.shuangpin_semicolon()
-            && self.remaining().bytes().filter(|&c| c != b'\'').count() % 2 == 1
+        if !self.shuangpin_semicolon() {
+            return false;
+        }
+        let mut run = 0usize;
+        for b in self.remaining().bytes() {
+            if b.is_ascii_alphabetic() {
+                run += 1;
+            } else if b == b'\'' {
+                continue;
+            } else if b == b';' && run % 2 == 1 {
+                run += 1;
+            } else {
+                run = 0;
+            }
+        }
+        run % 2 == 1
     }
 
     fn push_input(&mut self, c: char) {
-        // 还没选词的部分最多 MAX_PENDING_BYTES 个键：再长的键吃掉不收。候选是每按一个键重算的，
-        // 一长串只打声母的输入（zhzhzh…）耗时涨得比长度快，56 个字母时一个键要 200 ms
-        if self.remaining().len() >= MAX_PENDING_BYTES && !self.calc_active() {
+        // 还没选词的部分最多 MAX_PENDING_BYTES 个键（带内联标点的网址/路径放宽到 128 字节）
+        let max_bytes = if has_inline_punct_sp(self.remaining(), self.shuangpin_semicolon()) {
+            128
+        } else {
+            MAX_PENDING_BYTES
+        };
+        if self.remaining().len() >= max_bytes && !self.calc_active() {
             self.pending_spatial.clear();
             return;
         }
@@ -3673,6 +3713,9 @@ impl<'e> Session<'e> {
         let context = self.context.clone() + &self.selected_text();
         engine.set_context(utf8_tail(&context, CONTEXT_BYTES));
         engine.set_right_context(utf8_head(&self.right_context, RIGHT_CONTEXT_BYTES));
+        if !self.t9 && has_inline_punct_sp(pinyin, self.shuangpin_semicolon()) {
+            return self.compute_inline_punct_candidates(engine, pinyin, input.len(), &context);
+        }
         let mut used_spatial = false;
         if !self.t9 && self.spatial_alts.len() == self.input.len() {
             let start = (self.selected_bytes() + skip).min(self.input.len());
@@ -3865,8 +3908,11 @@ impl<'e> Session<'e> {
 
     fn segmented_remaining_shown(&mut self) -> String {
         let input = self.remaining().to_owned();
-        if self.calc_active() || self.wubi_code() {
-            // 算式原样显示（双拼时不能当成按键换成全拼）
+        if self.calc_active()
+            || self.wubi_code()
+            || (!self.t9 && has_inline_punct_sp(&input, self.shuangpin_semicolon()))
+        {
+            // 算式与含标点的混合串原样显示（双拼时不能当成按键换成全拼）
             return input;
         }
         if let Some(engine) = self.engine {
@@ -3959,6 +4005,145 @@ impl<'e> Session<'e> {
         self.frame(handled)
     }
 
+    /// 同步内部高亮光标到指定全局候选下标（供外层网格导航与 `[`/`]`、`Ctrl+Delete`、标点顶字保持一致）。
+    pub fn set_cursor_index(&mut self, index: usize) {
+        let n = self.candidates().len();
+        if n == 0 {
+            self.cursor = 0;
+            self.page = 0;
+            return;
+        }
+        let idx = index.min(n - 1);
+        self.cursor = idx;
+        self.page = idx / self.page_size();
+    }
+
+    fn compute_inline_punct_candidates(
+        &self,
+        engine: &Engine,
+        pinyin: &str,
+        consumed: usize,
+        base_context: &str,
+    ) -> Vec<Candidate> {
+        let raw = Candidate::plain(pinyin.to_owned(), consumed);
+        if is_ascii_code_or_url_punct(pinyin) {
+            return vec![raw];
+        }
+        if let Some(composed) = self.compose_chinese_with_punct(engine, pinyin, base_context) {
+            if composed != pinyin {
+                return vec![Candidate::plain(composed, consumed), raw];
+            }
+        }
+        vec![raw]
+    }
+
+    fn compose_chinese_with_punct(
+        &self,
+        engine: &Engine,
+        input: &str,
+        base_context: &str,
+    ) -> Option<String> {
+        let sp_semi = self.shuangpin_semicolon();
+        let bytes = input.as_bytes();
+        let mut out = String::new();
+        let mut running_ctx = base_context.to_owned();
+        let mut quotes = self.quotes;
+        let mut prev_char = self.selected_text().chars().last().or(self.last_char);
+        let mut seg_start: Option<usize> = None;
+        let mut seg_key_count = 0usize;
+        let mut has_chinese_seg = false;
+
+        let mut flush_seg =
+            |seg: &str, out: &mut String, running_ctx: &mut String, prev_char: &mut Option<char>| -> bool {
+                if seg.is_empty() {
+                    return true;
+                }
+                engine.set_context(utf8_tail(running_ctx, CONTEXT_BYTES));
+                let Ok(found) = engine.try_input(seg) else {
+                    return false;
+                };
+                let best = found.into_iter().next().filter(|c| {
+                    let consumed = if c.consumed == 0 || c.consumed > seg.len() {
+                        seg.len()
+                    } else {
+                        c.consumed
+                    };
+                    consumed == seg.len() && c.text.chars().any(|ch| !ch.is_ascii())
+                });
+                let Some(best) = best else {
+                    return false;
+                };
+                out.push_str(&best.text);
+                running_ctx.push_str(&best.text);
+                *prev_char = best.text.chars().last();
+                has_chinese_seg = true;
+                true
+            };
+
+        for (byte_idx, ch) in input.char_indices() {
+            let is_apostrophe_sep = ch == '\''
+                && seg_start.is_some()
+                && byte_idx > 0
+                && bytes[byte_idx - 1].is_ascii_alphabetic()
+                && bytes.get(byte_idx + 1).is_some_and(|b| b.is_ascii_alphabetic());
+            let is_sp_semi = ch == ';' && sp_semi && seg_key_count % 2 == 1;
+            if ch.is_ascii_alphabetic() || is_apostrophe_sep || is_sp_semi {
+                if seg_start.is_none() {
+                    seg_start = Some(byte_idx);
+                    seg_key_count = 0;
+                }
+                if ch != '\'' {
+                    seg_key_count += 1;
+                }
+            } else {
+                if let Some(start) = seg_start.take() {
+                    if !flush_seg(&input[start..byte_idx], &mut out, &mut running_ctx, &mut prev_char) {
+                        return None;
+                    }
+                    seg_key_count = 0;
+                }
+                if let Some(mapped) =
+                    crate::symbols::punct_with(ch, self.config.punct_style, prev_char, &mut quotes)
+                {
+                    out.push_str(mapped);
+                    running_ctx.push_str(mapped);
+                    prev_char = mapped.chars().last();
+                } else {
+                    out.push(ch);
+                    running_ctx.push(ch);
+                    prev_char = Some(ch);
+                }
+            }
+        }
+        if let Some(start) = seg_start {
+            if !flush_seg(&input[start..], &mut out, &mut running_ctx, &mut prev_char) {
+                return None;
+            }
+        }
+        if has_chinese_seg { Some(out) } else { None }
+    }
+
+    /// 当前是否处于 V 模式计算器输入中（与内部 `calc_active` 保持完全一致）。
+    pub fn is_calc_active(&self) -> bool {
+        self.calc_active()
+    }
+
+    /// 当前输入栏是否处于「字母 + 标点」且已识别为英文/网址/代码等纯原串候选（此时数字与翻页标点也应直接进输入栏）。
+    pub fn is_literal_symbol_input(&self) -> bool {
+        let rem = self.remaining();
+        let skip = self.pinyin_skip();
+        let pinyin = &rem[skip..];
+        if !has_inline_punct_sp(pinyin, self.shuangpin_semicolon())
+            || !pinyin.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            return false;
+        }
+        if is_ascii_code_or_url_punct(pinyin) {
+            return true;
+        }
+        self.candidates.len() == 1 && self.candidates[0].text == pinyin
+    }
+
     /// 选候选框里显示的第 index 个（一页，或展开面板的一屏），见 [`Session::choose`]。
     pub fn select(&mut self, index: usize) -> Frame {
         self.last_choice = None;
@@ -3999,6 +4184,15 @@ impl<'e> Session<'e> {
             }
             CandidateKind::Plain if chosen.consumed >= remaining => {
                 let text = self.selected_text() + &chosen.text;
+                for ch in chosen.text.chars() {
+                    match ch {
+                        '“' => self.quotes[0] = true,
+                        '”' => self.quotes[0] = false,
+                        '‘' => self.quotes[1] = true,
+                        '’' => self.quotes[1] = false,
+                        _ => {}
+                    }
+                }
                 self.finish(text);
                 self.set_last_choice(chosen, index);
             }
@@ -4354,6 +4548,67 @@ fn typed_key(sym: u32) -> bool {
 fn visible_symbol(sym: u32) -> Option<char> {
     let c = char::from_u32(sym).filter(|c| c.is_ascii_graphic())?;
     (!c.is_ascii_alphabetic()).then_some(c)
+}
+
+/// 小键盘数字与运算符转为对应 ASCII 字符（供原串/网址/代码输入模式使用）。
+fn keypad_ascii(sym: u32) -> Option<char> {
+    if (keysym::KP_0..=keysym::KP_9).contains(&sym) {
+        return Some(char::from(b'0' + (sym - keysym::KP_0) as u8));
+    }
+    match sym {
+        keysym::KP_DECIMAL => Some('.'),
+        keysym::KP_ADD => Some('+'),
+        keysym::KP_SUBTRACT => Some('-'),
+        keysym::KP_MULTIPLY => Some('*'),
+        keysym::KP_DIVIDE => Some('/'),
+        _ => None,
+    }
+}
+
+/// 除隔音符 `'` 及双拼韵母位 `;`（`ing`）之外，是否包含 ASCII 标点/符号。
+fn has_inline_punct_sp(s: &str, shuangpin_semicolon: bool) -> bool {
+    let mut run = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_alphabetic() {
+            run += 1;
+        } else if b == b'\'' {
+            continue;
+        } else if b == b';' && shuangpin_semicolon && run % 2 == 1 {
+            run += 1;
+        } else if b.is_ascii_punctuation() {
+            return true;
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+/// 判断含标点的编码串是否明确属于网址、路径、邮箱、标识符或代码片段（而非普通中文标点句段）。
+/// 注意：保留 `\`（顿号）、`^`（省略号）、`_`（破折号）、`<`/`>`（书名号）、`~`、`$`、`{`/`}`、`[`/`]`、`` ` ``
+/// 优先尝试中文标点合成（仅当拼音段无完整中文命中时自然回退为英文原串，例如 `foo_bar`）。
+fn is_ascii_code_or_url_punct(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_digit() || b.is_ascii_uppercase() {
+            return true;
+        }
+        if matches!(b, b'@' | b'/' | b'#' | b'%' | b'&' | b'*' | b'+' | b'=' | b'|') {
+            return true;
+        }
+        if let Some(&next) = bytes.get(i + 1) {
+            if b == b'.' && next.is_ascii_alphanumeric() {
+                return true;
+            }
+            if b == b':' && (next == b'/' || next.is_ascii_alphanumeric()) {
+                return true;
+            }
+            if b == b'-' && next.is_ascii_alphanumeric() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn utf8_tail(text: &str, max_bytes: usize) -> &str {

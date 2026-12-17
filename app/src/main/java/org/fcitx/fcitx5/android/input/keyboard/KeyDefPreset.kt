@@ -45,21 +45,23 @@ class AlphabetKey(
     val character: String,
     val punctuation: String,
     variant: Variant = Variant.Normal,
-    popup: Array<Popup>? = null
+    popup: Array<Popup>? = null,
+    literalPunctuation: Boolean = false
 ) : KeyDef(
     Appearance.AltText(
         displayText = character,
         altText = punctuation,
         textSize = 21.5f,
-        variant = variant
+        variant = variant,
+        literalAltText = literalPunctuation
     ),
     setOf(
         Behavior.Press(KeyAction.FcitxKeyAction(character)),
         Behavior.Swipe(
-            if (punctuation.length == 1 && punctuation[0].code < 128) {
+            if (!literalPunctuation && punctuation.length == 1 && punctuation[0].code < 128) {
                 KeyAction.FcitxKeyAction(punctuation)
             } else {
-                KeyAction.CommitAction(punctuation)
+                KeyAction.CommitAction(punctuation, allowPreedit = literalPunctuation)
             }
         ),
         Behavior.SwipeUp(
@@ -79,6 +81,7 @@ class AlphabetKey(
         Popup.AltPreview(
             content = character,
             alternative = punctuation,
+            transformAlternative = !literalPunctuation,
             swipeUpContent = character.uppercase(),
             transformSwipeUp = false,
             swipeDownContent = character.uppercase(),

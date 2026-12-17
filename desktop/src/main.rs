@@ -62,6 +62,7 @@ fn main() {
     let mut sync_rime_once = false;
     let mut open_ui_on_start = false;
     let mut after_update = false;
+    let mut activate_ime_on_start = false;
     let mut apply_staged_update = false;
     let mut send_files: Vec<String> = Vec::new();
 
@@ -70,6 +71,7 @@ fn main() {
         match args[i].as_str() {
             "--apply-staged-update" => {
                 apply_staged_update = true;
+                i += 1;
             }
             "--config" if i + 1 < args.len() => {
                 config_path = PathBuf::from(&args[i + 1]);
@@ -85,6 +87,10 @@ fn main() {
             }
             "--after-update" => {
                 after_update = true;
+                i += 1;
+            }
+            "--activate-ime" => {
+                activate_ime_on_start = true;
                 i += 1;
             }
             "--send" => {
@@ -127,7 +133,7 @@ fn main() {
     // Single-instance check (Win32 WM_COPYDATA forwarding, zero local TCP ports)
     let _single_guard = {
         let mut guard = platform::acquire_single_instance();
-        if guard.is_none() && after_update {
+        if guard.is_none() && (after_update || activate_ime_on_start) {
             for _ in 0..15 {
                 thread::sleep(Duration::from_millis(200));
                 guard = platform::acquire_single_instance();
@@ -196,6 +202,16 @@ fn main() {
             }
             if let Some(ime_handle) = ime_server::try_start_builtin_ime(&st, tx) {
                 *st.builtin_ime.write().unwrap() = Some(ime_handle);
+                dict_packs::ensure_bundled_seed_packs(&st);
+                if activate_ime_on_start {
+                    // 给命名管道监听线程短暂时间完成首次 CreateNamedPipeW，再切换系统输入法
+                    thread::sleep(Duration::from_millis(120));
+                    match platform::activate_tsf_ime_profile() {
+                        Ok(true) => st.log("安装/更新完成：已自动切换回 EchoIME 输入法"),
+                        Ok(false) => {}
+                        Err(e) => st.log(format!("安装/更新完成：自动切换回 EchoIME 失败（{e}）")),
+                    }
+                }
             }
         });
     }

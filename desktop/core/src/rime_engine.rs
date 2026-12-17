@@ -876,6 +876,7 @@ impl EchoRimeEngine {
                                         overlay.push(ImeCandidate {
                                             text: top.text.clone(),
                                             comment: format!("纠错: {hint}"),
+                                            ..Default::default()
                                         });
                                     }
                                 }
@@ -942,6 +943,7 @@ impl EchoRimeEngine {
             let promoted_cand = ImeCandidate {
                 text: p_text.clone(),
                 comment: p_comment.clone(),
+                ..Default::default()
             };
             self.promoted_override
                 .insert(session_id, (promoted, promoted_cand));
@@ -1129,6 +1131,7 @@ impl EchoRimeEngine {
                     out.candidates.push(ImeCandidate {
                         text: unsafe { cstr_to_string(cand.text) },
                         comment: clean_comment,
+                        ..Default::default()
                     });
                 }
             }
@@ -1533,10 +1536,12 @@ mod tests {
                     ImeCandidate {
                         text: "你好".into(),
                         comment: String::new(),
+                        ..Default::default()
                     },
                     ImeCandidate {
                         text: "拟好".into(),
                         comment: String::new(),
+                        ..Default::default()
                     },
                 ]
             } else {

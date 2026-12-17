@@ -1,0 +1,875 @@
+# EchoIME 日常口语与高频常用语词库 (daily_chat)
+# 格式: 拼音<TAB>词<TAB>频次
+# SPDX-License-Identifier: GPL-3.0-or-later
+# --- 聊天高频回应与收尾 ---
+xian zhe yang	先这样	30000
+xian zhe yang ba	先这样吧	32000
+jiu zhe yang	就这样	30000
+jiu zhe yang ba	就这样吧	32000
+na xian zhe yang	那先这样	32000
+xian zhe yang ha	先这样哈	32000
+hao de shou dao	好的收到	32000
+shou dao xie xie	收到谢谢	32000
+shou dao la	收到啦	30000
+yi shou dao	已收到	30000
+shou dao le	收到了	30000
+shou dao ma shang chu li	收到马上处理	32000
+hao de ne	好的呢	30000
+hao de ya	好的呀	30000
+hao de ba	好的吧	30000
+hao lei	好嘞	28000
+hao di	好滴	28000
+hao da	好哒	28000
+hao de mei wen ti	好的没问题	32000
+xing ba	行吧	28000
+hao ba	好吧	28000
+na xing	那行	28000
+na hao ba	那好吧	30000
+na xing ba	那行吧	30000
+dou xing	都行	28000
+dou xing ba	都行吧	30000
+dou ke yi	都可以	30000
+ke yi de	可以的	30000
+ke yi ke yi	可以可以	32000
+mei wen ti	没问题	30000
+mei mao bing	没毛病	30000
+wan quan mei wen ti	完全没问题	32000
+jue dui mei wen ti	绝对没问题	32000
+en en	嗯嗯	28000
+en ne	嗯呢	28000
+o o	哦哦	28000
+a a	啊啊	28000
+ha ha	哈哈	28000
+ha ha ha	哈哈哈	30000
+ha ha ha ha	哈哈哈哈	32000
+ha ha ha ha ha	哈哈哈哈哈	32000
+hei hei	嘿嘿	28000
+xi xi	嘻嘻	28000
+wa sai	哇塞	28000
+hao ye	好耶	28000
+niu a	牛啊	28000
+li hai le	厉害了	30000
+tai qiang le	太强了	30000
+tai niu le	太牛了	30000
+xin ku le	辛苦了	30000
+xin ku la	辛苦啦	30000
+ma fan le	麻烦了	30000
+ma fan la	麻烦啦	30000
+ma fan ni le	麻烦你了	32000
+tai ma fan ni le	太麻烦你了	32000
+bu hao yi si	不好意思	32000
+bu hao yi si da rao le	不好意思打扰了	32000
+shi zai bu hao yi si	实在不好意思	32000
+zhen bu hao yi si	真不好意思	32000
+bao qian bao qian	抱歉抱歉	32000
+mei shi er	没事儿	30000
+mei shi mei shi	没事没事	32000
+mei guan xi	没关系	30000
+mei guan xi la	没关系啦	32000
+xiao shi qing	小事情	30000
+xiao shi yi zhuang	小事一桩	32000
+bu ke qi	不客气	30000
+bie ke qi	别客气	30000
+bu yong xie	不用谢	30000
+ke qi sha	客气啥	30000
+tai ke qi le	太客气了	32000
+na li na li	哪里哪里	32000
+ying gai de	应该的	30000
+xie xie la	谢谢啦	30000
+xie xie ya	谢谢呀	30000
+duo xie duo xie	多谢多谢	32000
+gan xie gan xie	感谢感谢	32000
+tai gan xie le	太感谢了	32000
+wan fen gan xie	万分感谢	32000
+hui tou liao	回头聊	30000
+hui tou jian	回头见	30000
+hui tou zai shuo	回头再说	32000
+gai tian liao	改天聊	30000
+gai tian jian	改天见	30000
+gai tian zai yue	改天再约	32000
+xia ci jian	下次见	30000
+xia ci yi ding	下次一定	32000
+xia hui jian	下回见	30000
+ming tian jian	明天见	30000
+hou tian jian	后天见	30000
+zhou yi jian	周一见	30000
+wan shang jian	晚上见	30000
+yi hui jian	一会见	30000
+dai hui jian	待会见	30000
+yi hui liao	一会聊	30000
+dai hui liao	待会聊	30000
+deng xia liao	等下聊	30000
+deng xia zai shuo	等下再说	32000
+wan dian liao	晚点聊	30000
+wan dian zai shuo	晚点再说	32000
+you kong liao	有空聊	30000
+you kong zai shuo	有空再说	32000
+mang wan zai shuo	忙完再说	32000
+mang wan liao	忙完聊	30000
+xian mang ba	先忙吧	30000
+ni xian mang	你先忙	30000
+wo xian mang le	我先忙了	32000
+xian qu mang le	先去忙了	32000
+gang mang wan	刚忙完	30000
+gang kan dao	刚看到	30000
+gang kan jian	刚看见	30000
+gang hui lai	刚回来	30000
+gang dao jia	刚到家	30000
+gang qi chuang	刚起床	30000
+gang xia ban	刚下班	30000
+gang chi wan	刚吃完	30000
+gang xi wan zao	刚洗完澡	32000
+zhun bei shui le	准备睡了	32000
+zhun bei chu men	准备出门	32000
+zhun bei xia ban	准备下班	32000
+zai lu shang	在路上	30000
+kuai dao le	快到了	30000
+ma shang dao	马上到	30000
+ma shang jiu hao	马上就好	32000
+ma shang lai	马上来	30000
+ma shang guo qu	马上过去	32000
+dao le shuo	到了说	30000
+dao le jiao wo	到了叫我	32000
+dao le fa xiao xi	到了发消息	32000
+dao jia shuo yi sheng	到家说一声	32000
+dao jia le ma	到家了吗	32000
+dao le ma	到了吗	30000
+kuai le kuai le	快了快了	32000
+zao an	早安	28000
+wan an	晚安	28000
+zao dian shui	早点睡	30000
+zao dian xiu xi	早点休息	32000
+hao hao xiu xi	好好休息	32000
+zhu yi xiu xi	注意休息	32000
+zhu yi an quan	注意安全	32000
+man dian kai	慢点开	30000
+lu shang xiao xin	路上小心	32000
+duo he re shui	多喝热水	32000
+bie ao ye	别熬夜	30000
+tian leng jia yi	天冷加衣	32000
+ji de dai san	记得带伞	32000
+bai bai	拜拜	28000
+hui jian	回见	28000
+xian che le	先撤了	30000
+xian zou le	先走了	30000
+xian xia le	先下了	30000
+xian shui le	先睡了	30000
+qu shui le	去睡了	30000
+# --- 日常沟通与口语短句 ---
+bang wo kan xia	帮我看下	28000
+bang wo kan yi xia	帮我看一下	28000
+ma fan kan yi xia	麻烦看一下	28000
+xin ku kan yi xia	辛苦看一下	28000
+wo xian kan kan	我先看看	28000
+ni kan kan	你看看	26000
+kan xia	看下	24000
+kan yi xia	看一下	26000
+kan yi yan	看一眼	26000
+wo shi shi	我试试	26000
+ni shi shi	你试试	26000
+shi yi xia	试一下	26000
+shi shi kan	试试看	26000
+fa yi xia	发一下	26000
+fa wo yi xia	发我一下	28000
+fa wo xia	发我下	26000
+fa gei ni	发给你	26000
+fa ni le	发你了	26000
+deng xia fa ni	等下发你	28000
+wan dian fa ni	晚点发你	28000
+dai hui fa ni	待会发你	28000
+yi hui fa ni	一会发你	28000
+zhuan gei ni	转给你	26000
+zhuan fa gei ni	转发给你	28000
+chong xin fa yi xia	重新发一下	28000
+wen yi xia	问一下	26000
+shun bian wen yi xia	顺便问一下	28000
+shun bian shuo yi xia	顺便说一下	28000
+shun bian dai yi xia	顺便带一下	28000
+shun bian kan kan	顺便看看	28000
+deng yi xia	等一下	26000
+shao deng yi xia	稍等一下	28000
+deng hui er	等会儿	26000
+yi hui er	一会儿	26000
+dai hui er	待会儿	26000
+deng wo yi xia	等我一下	28000
+deng wo liang fen zhong	等我两分钟	28000
+kan ni ba	看你吧	26000
+ni ding ba	你定吧	26000
+ni jue ding ba	你决定吧	28000
+ting ni de	听你的	26000
+ting wo de	听我的	26000
+an ni shuo de	按你说的	28000
+sui ni bian	随你便	26000
+sui bian ba	随便吧	26000
+wu suo wei	无所谓	26000
+kan qing kuang	看情况	26000
+kan shi jian	看时间	26000
+dao shi hou kan	到时候看	28000
+dao shi hou zai shuo	到时候再说	28000
+zai kan ba	再看吧	26000
+cha bu duo	差不多	26000
+cha bu duo ba	差不多吧	28000
+cha bu duo xing le	差不多行了	28000
+cha bu duo de le	差不多得了	28000
+da cha bu cha	大差不差	28000
+ji ben ke yi	基本可以	28000
+hai ke yi	还可以	26000
+hai xing	还行	24000
+hai xing ba	还行吧	26000
+ting hao de	挺好的	26000
+zhen bu cuo	真不错	26000
+man hao de	蛮好的	26000
+hen bu cuo	很不错	26000
+xiang dang bu cuo	相当不错	28000
+suan le ba	算了吧	26000
+la dao ba	拉倒吧	26000
+de le ba	得了吧	26000
+de le	得了	24000
+xing le xing le	行了行了	28000
+gou le gou le	够了够了	28000
+bie shuo le	别说了	26000
+bie ti le	别提了	26000
+bie nao	别闹	24000
+bie nao le	别闹了	26000
+bie ji	别急	24000
+bie zhao ji	别着急	26000
+bu zhao ji	不着急	26000
+man man lai	慢慢来	26000
+bu ji bu ji	不急不急	28000
+bie wang le	别忘了	26000
+bie guan le	别管了	26000
+bie zai yi	别在意	26000
+bie jie yi	别介意	26000
+bie zhe teng le	别折腾了	28000
+bie zhao liang	别着凉	26000
+bie tai lei	别太累	26000
+zhen de jia de	真的假的	28000
+bu shi ba	不是吧	26000
+bu hui ba	不会吧	26000
+na you	哪有	24000
+na you de shi	哪有的事	28000
+kai wan xiao	开玩笑	26000
+nao zhe wan	闹着玩	26000
+hu shuo	胡说	24000
+xia shuo	瞎说	24000
+che dan	扯淡	24000
+li pu	离谱	24000
+li da pu	离大谱	26000
+tai li pu le	太离谱了	28000
+zhen li pu	真离谱	26000
+shuo shi hua	说实话	26000
+shuo zhen de	说真的	26000
+jiang zhen de	讲真的	26000
+lao shi shuo	老实说	26000
+shuo bai le	说白了	26000
+you yi shuo yi	有一说一	28000
+jiang dao li	讲道理	26000
+qi shi ba	其实吧	26000
+wo jue de	我觉得	26000
+wo gan jue	我感觉	26000
+wo yi wei	我以为	26000
+wo ji de	我记得	26000
+wo cai	我猜	24000
+wo xiang xiang	我想想	26000
+bu hao shuo	不好说	26000
+shuo bu zhun	说不准	26000
+shuo bu ding	说不定	26000
+gao bu hao	搞不好	26000
+zhi bu ding	指不定	26000
+bu yi ding	不一定	26000
+wei bi ba	未必吧	26000
+zen me shuo	怎么说	26000
+zen me hui shi	怎么回事	28000
+za hui shi	咋回事	26000
+sha yi si	啥意思	26000
+shen me yi si	什么意思	28000
+zen me ban	怎么办	26000
+za ban	咋办	24000
+zen me yang	怎么样	26000
+za yang	咋样	24000
+zen me nong	怎么弄	26000
+za nong	咋弄	24000
+zen me gao	怎么搞	26000
+za gao	咋搞	24000
+zen me le	怎么了	26000
+za le	咋了	24000
+xing bu xing	行不行	26000
+yao bu yao	要不要	26000
+you mei you	有没有	26000
+shi bu shi	是不是	26000
+dui bu dui	对不对	26000
+hao bu hao	好不好	26000
+neng bu neng	能不能	26000
+ke bu ke yi	可不可以	28000
+fang bu fang bian	方不方便	28000
+lai bu lai de ji	来不来得及	28000
+lai bu ji	来不及	26000
+lai bu ji le	来不及了	28000
+lai de ji	来得及	26000
+zai ma	在吗	24000
+mang ma	忙吗	24000
+zai gan ma	在干嘛	26000
+gan ma ne	干嘛呢	26000
+gan sha ne	干啥呢	26000
+zai gan sha	在干啥	26000
+shui le ma	睡了吗	26000
+chi le ma	吃了吗	26000
+jin tian mang ma	今天忙吗	28000
+ming tian you kong ma	明天有空吗	28000
+zhou mo you kong ma	周末有空吗	28000
+zhou mo gan ma	周末干嘛	28000
+you kong ma	有空吗	26000
+shen me shi hou you kong	什么时候有空	28000
+ji dian le	几点了	26000
+shen me shi hou	什么时候	28000
+zai na li	在哪里	26000
+zai na ne	在哪呢	26000
+duo shao qian	多少钱	26000
+zen me mai	怎么买	26000
+na li mai	哪里买	26000
+zen me yong	怎么用	26000
+zen me qu	怎么去	26000
+zen me zou	怎么走	26000
+hai you ma	还有吗	26000
+hai you shi ma	还有事吗	28000
+mei sha shi	没啥事	26000
+you sha shi	有啥事	26000
+mei bi yao	没必要	26000
+mei ban fa	没办法	26000
+mei shi jian	没时间	26000
+mei kong	没空	24000
+mei kan dao	没看到	26000
+mei ting qing	没听清	26000
+mei kan qing	没看清	26000
+mei zhu yi	没注意	26000
+hai mei chi	还没吃	26000
+hai mei dao	还没到	26000
+hai mei hao	还没好	26000
+hai zai mang	还在忙	26000
+hai zai jia ban	还在加班	28000
+hai zai lu shang	还在路上	28000
+gao ding	搞定	24000
+gao ding le	搞定了	26000
+gao qi lai	搞起来	26000
+an pai shang	安排上	26000
+an pai hao le	安排好了	28000
+wen tuo	稳妥	24000
+kao pu	靠谱	24000
+bu kao pu	不靠谱	26000
+hao shi	好使	24000
+bu hao shi	不好使	26000
+zheng bu ming bai	整不明白	28000
+zheng yi ge	整一个	26000
+kan zhe ban	看着办	26000
+shuo hao le	说好了	26000
+yi yan wei ding	一言为定	28000
+hao jiu bu jian	好久不见	28000
+zui jin za yang	最近咋样	28000
+zui jin zen me yang	最近怎么样	28000
+zui jin mang bu mang	最近忙不忙	28000
+hai hao ma	还好吗	26000
+yi qie shun li	一切顺利	28000
+yi du bu hui	已读不回	28000
+miao hui	秒回	24000
+mei hui xiao xi	没回消息	28000
+gang kan jian xiao xi	刚看见消息	28000
+lou kan xiao xi le	漏看消息了	28000
+bao qian hui wan le	抱歉回晚了	28000
+# --- 职场办公与研发协作 ---
+kai ge hui	开个会	24000
+la ge hui	拉个会	24000
+yue ge hui	约个会	24000
+teng xun hui yi	腾讯会议	26000
+fei shu hui yi	飞书会议	26000
+ding ding hui yi	钉钉会议	26000
+gong xiang ping mu	共享屏幕	26000
+la ge qun	拉个群	24000
+jian ge qun	建个群	24000
+la wo jin qun	拉我进群	26000
+la yi xia qun	拉一下群	26000
+qun li shuo	群里说	24000
+fa qun li	发群里	24000
+ai te yi xia	艾特一下	26000
+qing ge jia	请个假	24000
+qing yi tian jia	请一天假	26000
+qing ban tian jia	请半天假	26000
+qing bing jia	请病假	24000
+qing shi jia	请事假	24000
+xiu nian jia	休年假	24000
+tiao xiu	调休	22000
+nian jia	年假	22000
+jia ban	加班	22000
+jia ban fei	加班费	24000
+fa gong zi	发工资	24000
+zhang gong zi	涨工资	24000
+wang da ka le	忘打卡了	26000
+bu ka	补卡	22000
+kao qin	考勤	22000
+ji xiao	绩效	22000
+bao xiao	报销	22000
+zou liu cheng	走流程	24000
+shen pi	审批	22000
+shen pi tong guo	审批通过	26000
+ti shen pi	提审批	24000
+qian zi	签字	22000
+gai zhang	盖章	22000
+kai fa piao	开发票	24000
+fa you jian	发邮件	24000
+chao song yi xia	抄送一下	26000
+fa ge wen dang	发个文档	26000
+fa ge biao ge	发个表格	26000
+fa ge lian jie	发个链接	26000
+chuan yi xia wen jian	传一下文件	26000
+xie zhou bao	写周报	24000
+xie ri bao	写日报	24000
+xie wen dang	写文档	24000
+gai fang an	改方案	24000
+dui yi xia	对一下	24000
+he dui yi xia	核对一下	26000
+que ren yi xia	确认一下	26000
+tong bu yi xia	同步一下	26000
+gen jin yi xia	跟进一下	26000
+tui jin yi xia	推进一下	26000
+gou tong yi xia	沟通一下	26000
+ping gu yi xia	评估一下	26000
+pai cha yi xia	排查一下	26000
+fu pan yi xia	复盘一下	26000
+guo yi xia	过一下	24000
+chuan yi xia	串一下	24000
+liao yi xia	聊一下	24000
+peng yi xia	碰一下	24000
+la qi yi xia	拉齐一下	26000
+pai qi	排期	22000
+ti ce	提测	22000
+ce shi huan jing	测试环境	26000
+yu fa huan jing	预发环境	26000
+sheng chan huan jing	生产环境	26000
+xian shang huan jing	线上环境	26000
+hui du fa bu	灰度发布	26000
+shang xian	上线	22000
+fa ban	发版	22000
+fa bao	发包	22000
+da bao	打包	22000
+hui gun	回滚	22000
+re xiu fu	热修复	24000
+xiu yi xia	修一下	24000
+gai yi xia	改一下	24000
+ce yi xia	测一下	24000
+fu xian le	复现了	24000
+wu fa fu xian	无法复现	26000
+ou xian wen ti	偶现问题	26000
+bi xian wen ti	必现问题	26000
+yi zhi wen ti	已知问题	26000
+yi jie jue	已解决	24000
+yi xiu fu	已修复	24000
+dai que ren	待确认	24000
+dai chu li	待处理	24000
+dai wan shan	待完善	24000
+yi wan cheng	已完成	24000
+jin xing zhong	进行中	24000
+yi shang xian	已上线	24000
+yi guan bi	已关闭	24000
+xia ban qian fa ni	下班前发你	26000
+ming tian yi zao fa ni	明天一早发你	26000
+chou kong kan yi xia	抽空看一下	26000
+you jin zhan tong bu ni	有进展同步你	26000
+xin ku xie zhu yi xia	辛苦协助一下	26000
+ma fan bang mang kan yi xia	麻烦帮忙看一下	26000
+qing wen zhe ge zen me chu li	请问这个怎么处理	26000
+xian an zhe ge fang an lai	先按这个方案来	26000
+wo zhe bian ce wan mei wen ti	我这边测完没问题	26000
+# --- 数码手机与电脑日常 ---
+chong xia dian	充下电	24000
+mei dian le	没电了	24000
+kuai mei dian le	快没电了	26000
+chong dian bao	充电宝	24000
+shu ju xian	数据线	24000
+kuai chong tou	快充头	24000
+cha xian ban	插线板	24000
+kuo zhan wu	扩展坞	24000
+lan ya er ji	蓝牙耳机	26000
+jiang zao er ji	降噪耳机	26000
+shou ji ke	手机壳	24000
+gang hua mo	钢化膜	24000
+dian nao bao	电脑包	24000
+ji xie jian pan	机械键盘	26000
+wu xian shu biao	无线鼠标	26000
+xian shi ping	显示屏	24000
+xian shi qi	显示器	24000
+lu you qi	路由器	24000
+kai ge re dian	开个热点	26000
+lian xia wu xian	连下无线	26000
+chong lian yi xia	重连一下	26000
+lian bu shang wang	连不上网	26000
+duan wang le	断网了	24000
+mei wang le	没网了	24000
+mei xin hao	没信号	24000
+wang tai ka le	网太卡了	26000
+wang su hao man	网速好慢	26000
+deng bu shang	登不上	24000
+deng bu shang qu	登不上去	26000
+jin bu qu	进不去	24000
+da bu kai	打不开	24000
+dian bu kai	点不开	24000
+shou bu dao	收不到	24000
+fa bu chu qu	发不出去	26000
+shou bu dao yan zheng ma	收不到验证码	26000
+yan zheng ma	验证码	24000
+jia zai bu chu lai	加载不出来	26000
+shua bu chu lai	刷不出来	26000
+shan tui le	闪退了	24000
+ka si le	卡死了	24000
+ka zhu le	卡住了	24000
+you dian ka	有点卡	24000
+hao ka a	好卡啊	24000
+si ji le	死机了	24000
+hei ping le	黑屏了	24000
+bai ping le	白屏了	24000
+lan ping le	蓝屏了	24000
+bao cuo le	报错了	24000
+beng le	崩了	22000
+you beng le	又崩了	24000
+gua le	挂了	22000
+qing xia huan cun	清下缓存	26000
+shua xin yi xia	刷新一下	26000
+chong qi shi shi	重启试试	26000
+chong qi yi xia	重启一下	26000
+xie zai chong zhuang	卸载重装	26000
+chong zhuang yi xia	重装一下	26000
+geng xin yi xia	更新一下	26000
+sheng ji yi xia	升级一下	26000
+bei fen yi xia	备份一下	26000
+bao cun yi xia	保存一下	26000
+dao chu yi xia	导出一下	26000
+dao ru yi xia	导入一下	26000
+ya suo yi xia	压缩一下	26000
+jie ya yi xia	解压一下	26000
+jie ge tu	截个图	24000
+fa ge jie tu	发个截图	26000
+lu ge ping	录个屏	24000
+fa ge ding wei	发个定位	26000
+yu yin zhuan wen zi	语音转文字	26000
+sao ge ma	扫个码	24000
+sao yi xia	扫一下	24000
+sao fu kuan ma	扫付款码	26000
+dian ge zan	点个赞	24000
+jia ge hao you	加个好友	26000
+jia ge wei xin	加个微信	26000
+la hei le	拉黑了	24000
+shan diao le	删掉了	24000
+che hui le	撤回了	24000
+pai yi pai	拍一拍	24000
+zhi ding le	置顶了	24000
+jing yin le	静音了	24000
+mian da rao	免打扰	24000
+zhuan fa	转发	22000
+shou cang	收藏	22000
+peng you quan	朋友圈	24000
+fa peng you quan	发朋友圈	26000
+gong zhong hao	公众号	24000
+xiao cheng xu	小程序	24000
+shi pin hao	视频号	24000
+er wei ma	二维码	24000
+an zhuang bao	安装包	24000
+wen jian jia	文件夹	24000
+kuai jie jian	快捷键	24000
+jian tie ban	剪贴板	24000
+shu ru kuang	输入框	24000
+hou xuan ci	候选词	24000
+shu ru fa	输入法	24000
+biao dian fu hao	标点符号	26000
+da xiao xie	大小写	24000
+wei xin	微信	22000
+qi ye wei xin	企业微信	26000
+zhi fu bao	支付宝	24000
+dou yin	抖音	22000
+xiao hong shu	小红书	24000
+bi li bi li	哔哩哔哩	26000
+tao bao	淘宝	22000
+jing dong	京东	22000
+pin duo duo	拼多多	24000
+mei tuan	美团	22000
+e le me	饿了么	24000
+gao de di tu	高德地图	26000
+bai du di tu	百度地图	26000
+di di chu xing	滴滴出行	26000
+fei shu	飞书	22000
+ding ding	钉钉	22000
+# --- 饮食网购与出行生活 ---
+wan shang chi sha	晚上吃啥	24000
+zhong wu chi sha	中午吃啥	24000
+zao shang chi sha	早上吃啥	24000
+chi shen me hao	吃什么好	24000
+qu chi fan	去吃饭	22000
+gan fan	干饭	20000
+gan fan qu	干饭去	22000
+dian wai mai	点外卖	22000
+wai mai dao le	外卖到了	24000
+cui dan	催单	20000
+dian nai cha	点奶茶	22000
+he nai cha ma	喝奶茶吗	24000
+he ka fei ma	喝咖啡吗	24000
+dian ka fei	点咖啡	22000
+lai yi bei	来一杯	22000
+shao bing shao tang	少冰少糖	24000
+qu bing wei tang	去冰微糖	24000
+bu yao xiang cai	不要香菜	24000
+bu yao cong jiang suan	不要葱姜蒜	24000
+wei la	微辣	20000
+zhong la	中辣	20000
+te la	特辣	20000
+bu chi la	不吃辣	22000
+mian la	免辣	20000
+jia ge dan	加个蛋	22000
+duo fang la	多放辣	22000
+shao fang yan	少放盐	22000
+da bao dai zou	打包带走	24000
+zai zhe li chi	在这里吃	24000
+mai dan	买单	20000
+jie zhang	结账	20000
+chi huo guo	吃火锅	22000
+chi shao kao	吃烧烤	22000
+chi kao rou	吃烤肉	22000
+chi ri liao	吃日料	22000
+chi zi zhu	吃自助	22000
+chi ye xiao	吃夜宵	22000
+he dian sha	喝点啥	22000
+he yi bei	喝一杯	22000
+jin tui kuan	仅退款	22000
+tui huo tui kuan	退货退款	24000
+qi tian wu li you	七天无理由	24000
+yun fei xian	运费险	22000
+cou dan	凑单	20000
+pin dan	拼单	20000
+man jian	满减	20000
+bao you	包邮	20000
+cha ping	差评	20000
+hao ping	好评	20000
+hao ping fan xian	好评返现	24000
+tui huo	退货	20000
+huan huo	换货	20000
+tui huan huo	退换货	22000
+wu liu	物流	20000
+fa huo le ma	发货了吗	24000
+qu kuai di	取快递	22000
+na kuai di	拿快递	22000
+ji kuai di	寄快递	22000
+cai niao yi zhan	菜鸟驿站	24000
+feng chao kuai di gui	丰巢快递柜	24000
+song huo shang men	送货上门	24000
+fang men kou	放门口	22000
+tuan gou	团购	20000
+tuan gou quan	团购券	22000
+dai jin quan	代金券	22000
+you hui quan	优惠券	22000
+he xiao yi xia	核销一下	24000
+bang wo he xiao	帮我核销	24000
+pian yi dian	便宜点	22000
+ting pian yi de	挺便宜的	24000
+zhuan ni wei xin	转你微信	24000
+zhuan ni zhi fu bao	转你支付宝	24000
+zhuan zhang	转账	20000
+fa ge hong bao	发个红包	24000
+sao ma zhi fu	扫码支付	24000
+da che	打车	20000
+jiao ge che	叫个车	22000
+pin che	拼车	20000
+shun feng che	顺风车	22000
+wang yue che	网约车	22000
+sao ma qi che	扫码骑车	24000
+zuo di tie	坐地铁	22000
+zuo gao tie	坐高铁	22000
+du che le	堵车了	22000
+sai che	塞车	20000
+deng hong deng	等红灯	22000
+mai piao	买票	20000
+qiang piao	抢票	20000
+gai qian	改签	20000
+tui piao	退票	20000
+zhi ji	值机	20000
+guo an jian	过安检	22000
+deng ji kou	登机口	22000
+jian piao kou	检票口	22000
+hou che shi	候车室	22000
+ting che fei	停车费	22000
+ting che chang	停车场	22000
+chong dian zhuang	充电桩	22000
+jia you zhan	加油站	22000
+yin hang ka	银行卡	22000
+xin yong ka	信用卡	22000
+yi bao ka	医保卡	22000
+gong jiao ka	公交卡	22000
+dian hua ka	电话卡	22000
+liu liang ka	流量卡	22000
+shen fen zheng	身份证	22000
+jia shi zheng	驾驶证	22000
+liang ti wen	量体温	22000
+chi yao le ma	吃药了吗	24000
+duo chuan dian	多穿点	22000
+hao leng a	好冷啊	22000
+hao re a	好热啊	22000
+hao lei a	好累啊	22000
+hao kun a	好困啊	22000
+hao e a	好饿啊	22000
+zhang pang le	长胖了	22000
+jian fei	减肥	20000
+qu jian shen	去健身	22000
+qu pao bu	去跑步	22000
+guang chao shi	逛超市	22000
+mai cai	买菜	20000
+zuo fan	做饭	20000
+xi wan	洗碗	20000
+dao la ji	倒垃圾	22000
+# --- 网络日常口语与感叹表达 ---
+xiao si	笑死	20000
+xiao si wo le	笑死我了	24000
+xiao bu huo le	笑不活了	24000
+jue le	绝了	20000
+zhen jue le	真绝了	22000
+jue jue zi	绝绝子	22000
+wu yu	无语	20000
+wu yu si le	无语死了	24000
+fu le	服了	20000
+zhen de fu le	真的服了	24000
+beng bu zhu	绷不住	22000
+beng bu zhu le	绷不住了	24000
+beng bu zhu le	蚌埠住了	24000
+po fang	破防	20000
+po fang le	破防了	22000
+hong wen	红温	20000
+hong wen le	红温了	22000
+shang tou	上头	20000
+shang tou le	上头了	22000
+she si	社死	20000
+she si le	社死了	22000
+hao jia huo	好家伙	22000
+tai xiang le	太香了	22000
+zhen xiang	真香	20000
+zhen xiang ding lv	真香定律	24000
+chong ya	冲鸭	20000
+ao li gei	奥利给	22000
+jiu ming	救命	20000
+jiu da ming	救大命	22000
+chi gua	吃瓜	20000
+mo yu	摸鱼	20000
+bai lan	摆烂	20000
+tang ping	躺平	20000
+nei juan	内卷	20000
+tai juan le	太卷了	22000
+tai nan le	太难了	22000
+tai bang le	太棒了	22000
+tai zan le	太赞了	22000
+tai ku le	太酷了	22000
+tai shuai le	太帅了	22000
+tai mei le	太美了	22000
+tai ke ai le	太可爱了	24000
+tai hao xiao le	太好笑了	24000
+tai kua zhang le	太夸张了	24000
+tai xia ren le	太吓人了	24000
+tai gan ga le	太尴尬了	24000
+tai zhe mo le	太折磨了	24000
+hao fan a	好烦啊	22000
+hao kai xin	好开心	22000
+hao li hai	好厉害	22000
+hao ma fan	好麻烦	22000
+hao duo shi	好多事	22000
+hao duo ren	好多人	22000
+zhong cao	种草	20000
+ba cao	拔草	20000
+bi lei	避雷	20000
+cai lei	踩雷	20000
+cai keng	踩坑	20000
+ru keng	入坑	20000
+tui keng	退坑	20000
+an li	安利	20000
+she kong	社恐	20000
+she niu	社牛	20000
+da zi	搭子	20000
+fan da zi	饭搭子	22000
+lv you da zi	旅游搭子	24000
+you xi da zi	游戏搭子	24000
+xian yan bao	显眼包	22000
+dian zi zha cai	电子榨菜	24000
+jing shen nei hao	精神内耗	24000
+cao tai ban zi	草台班子	24000
+qing xu jia zhi	情绪价值	24000
+song chi gan	松弛感	22000
+han jin liang	含金量	22000
+ying kong	硬控	20000
+xing jia bi	性价比	22000
+tian hua ban	天花板	22000
+yao yao ling xian	遥遥领先	24000
+te zhong bing	特种兵	22000
+da gong ren	打工人	22000
+ban wei	班味	20000
+huo ren gan	活人感	22000
+pei de gan	配得感	22000
+nei he wen ding	内核稳定	24000
+shen xian cao zuo	神仙操作	24000
+si hua	丝滑	20000
+la man	拉满	20000
+na nie	拿捏	20000
+na nie le	拿捏了	22000
+tuo tuo de	妥妥的	22000
+wen le	稳了	20000
+wen de hen	稳得很	22000
+niu bi	牛逼	20000
+wo cao	卧槽	20000
+wo kao	我靠	20000
+tian na	天哪	20000
+ai ya	哎呀	20000
+ai yo	哎哟	20000
+ei ya	诶呀	20000
+you dao li	有道理	22000
+que shi	确实	20000
+di que	的确	20000
+ke bu shi ma	可不是嘛	24000
+na ke bu	那可不	22000
+ke bu za de	可不咋的	24000
+shuo de ye shi	说的也是	24000
+na shi bi xu de	那是必须的	24000
+shui shuo bu shi ne	谁说不是呢	24000
+ke suan shi	可算是	22000
+zong suan shi	总算是	22000
+hao bu rong yi	好不容易	24000
+cha yi dian	差一点	22000
+cha yuan le	差远了	22000
+dao teng	倒腾	20000
+zhe teng	折腾	20000
+shuo dao di	说到底	22000
+zong er yan zhi	总而言之	24000
+hua you shuo hui lai	话又说回来	24000
+bu guan zen me shuo	不管怎么说	24000
+zan lia	咱俩	20000
+zan men	咱们	20000
+# --- 节日祝福与日常礼貌 ---
+zhou mo yu kuai	周末愉快	22000
+jia qi yu kuai	假期愉快	22000
+lv tu yu kuai	旅途愉快	22000
+yi lu shun feng	一路顺风	22000
+yi lu ping an	一路平安	22000
+sheng ri kuai le	生日快乐	22000
+xin nian kuai le	新年快乐	22000
+jie ri kuai le	节日快乐	22000
+duan wu an kang	端午安康	22000
+zhong qiu kuai le	中秋快乐	22000
+guo qing kuai le	国庆快乐	22000
+yuan dan kuai le	元旦快乐	22000
+da ji da li	大吉大利	22000
+wan shi ru yi	万事如意	22000
+gong xi fa cai	恭喜发财	22000
+shen ti jian kang	身体健康	22000
+gong zuo shun li	工作顺利	22000
+xin xiang shi cheng	心想事成	22000
+ping ping an an	平平安安	22000
+shun shun li li	顺顺利利	22000
+kai kai xin xin	开开心心	22000
+yue lai yue hao	越来越好	22000
+zao ri kang fu	早日康复	22000
+tian tian kai xin	天天开心	22000
+yi qie an hao	一切安好	22000
+ping an xi le	平安喜乐	22000
+wan shi shun sui	万事顺遂	22000
+qian cheng si jin	前程似锦	22000
+gong xi gong xi	恭喜恭喜	22000
+zhu he zhu he	祝贺祝贺	22000

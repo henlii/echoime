@@ -242,11 +242,21 @@ def curate_pack(
     fetcher=fetch_text,
 ) -> List[Tuple[str, str, int]]:
     merged: Dict[Tuple[str, str], int] = {}
+    repo_root = Path(__file__).resolve().parent.parent
     for src in spec.get("sources", []):
-        text = fetcher(src["url"])
+        fmt = src["format"]
+        if fmt == "local_tsv":
+            local_path = Path(src["path"])
+            if not local_path.is_absolute():
+                local_path = repo_root / local_path
+            text = local_path.read_text(encoding="utf-8", errors="ignore")
+            parse_fmt = "tsv"
+        else:
+            text = fetcher(src["url"])
+            parse_fmt = fmt
         parsed = parse_source_text(
             text=text,
-            fmt=src["format"],
+            fmt=parse_fmt,
             default_freq=int(src.get("defaultFreq", 3000)),
             base_map=base_map,
         )

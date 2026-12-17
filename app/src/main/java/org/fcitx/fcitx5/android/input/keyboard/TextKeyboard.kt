@@ -72,7 +72,7 @@ class TextKeyboard(
             listOf(
                 CapsKey(),
                 AlphabetKey("Z", "@"),
-                AlphabetKey("X", "."),
+                AlphabetKey("X", ".", literalPunctuation = true),
                 AlphabetKey("C", "#"),
                 AlphabetKey("V", "、"),
                 AlphabetKey("B", "?"),
@@ -249,9 +249,9 @@ class TextKeyboard(
         }
     }
 
-    private fun transformPopupPreview(c: String, transformLetter: Boolean = true): String {
-        if (c.length != 1) return c
-        if (c[0].isLetter()) return if (transformLetter) transformAlphabet(c) else c
+    private fun transformPopupPreview(c: String, transform: Boolean = true): String {
+        if (!transform || c.length != 1) return c
+        if (c[0].isLetter()) return transformAlphabet(c)
         return transformPunctuation(c)
     }
 
@@ -259,7 +259,7 @@ class TextKeyboard(
         val newAction = when (action) {
             is PopupAction.PreviewAction -> action.copy(content = transformPopupPreview(action.content))
             is PopupAction.PreviewUpdateAction -> action.copy(
-                content = transformPopupPreview(action.content, transformLetter = action.transform)
+                content = transformPopupPreview(action.content, transform = action.transform)
             )
             is PopupAction.ShowKeyboardAction -> {
                 when (action.keyboard) {
@@ -339,7 +339,11 @@ class TextKeyboard(
                     updatePeriodCommaKey()
                     return@forEach
                 }
-                it.altText.text = transformPunctuation(it.def.altText)
+                it.altText.text = if (it.def.literalAltText) {
+                    it.def.altText
+                } else {
+                    transformPunctuation(it.def.altText)
+                }
             } else {
                 if (it.id == R.id.button_return || it.id == R.id.button_space) return@forEach
                 it.def as KeyDef.Appearance.Text

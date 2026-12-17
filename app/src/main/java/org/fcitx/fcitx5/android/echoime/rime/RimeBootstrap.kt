@@ -26,7 +26,7 @@ object RimeBootstrap {
     private const val ASSET_RIME_ICE_ZIP = "echoime/rime-ice.zip"
     private const val ASSET_WOWTYPE_DATA_ZIP = "echoime/wowtype-data.zip"
     private const val FILE_WOWTYPE_READY = ".wowtype_data_ready"
-    private const val WOWTYPE_DATA_MARKER = "v0.7.18-rime-ice-2026.12.04.8"
+    private const val WOWTYPE_DATA_MARKER = "v0.7.18-rime-ice-2026.12.04.8-daily1"
     private const val FILE_RIME_ICE_SCHEMA = "rime_ice.schema.yaml"
     private const val FILE_RIME_ICE_READY = ".rime_ice_ready"
     private const val FILE_DEFAULT_CUSTOM = "default.custom.yaml"
@@ -108,6 +108,14 @@ object RimeBootstrap {
                         .echoVoice.spellingCorrectionEnabled.getValue()
                 }.getOrDefault(true)
                 RimeGrammarManager.writeWowTypeConfigIni(extDataDir, schema, fuzzy, typoOn)
+            }
+
+            // 2b. 将随包预置的分类词库初始副本（如 daily_chat）初始化到本地 packs/ 并合并到 extra_dicts.tsv
+            runCatching {
+                val appCtx = FcitxApplication.getInstance().directBootAwareContext
+                EchoDictPackManager.ensureBundledSeedPacks(appCtx, extDataDir, triggerReload = false)
+            }.onFailure {
+                Timber.w(it, "Failed to initialize bundled seed dict packs")
             }
 
             ensureInstallationYaml(extDataDir, preferredInstallationId)

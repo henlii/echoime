@@ -136,6 +136,160 @@ pub fn is_tsf_ime_registered() -> bool {
     }
 }
 
+const ECHOIME_LANGID_HANS: u16 = 0x0804;
+const ECHOIME_TIP_STRING: &str =
+    "0x0804:{E7B4A912-3C8E-4F21-9A5D-6E1F8C2B4D10}{4A2D8E65-7B19-4C3A-8E0F-1D9C5B7A3E21}";
+const CLSID_ECHOIME_TEXT_SERVICE: windows::core::GUID =
+    windows::core::GUID::from_u128(0xe7b4a912_3c8e_4f21_9a5d_6e1f8c2b4d10);
+const GUID_ECHOIME_PROFILE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x4a2d8e65_7b19_4c3a_8e0f_1d9c5b7a3e21);
+
+fn install_echoime_layout_or_tip() -> bool {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    type InstallLayoutOrTipFn = unsafe extern "system" fn(*const u16, u32) -> i32;
+
+    let dll_name = to_wide("input.dll");
+    let tip = to_wide(ECHOIME_TIP_STRING);
+    unsafe {
+        let hmod = LoadLibraryExW(dll_name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if hmod.is_null() {
+            return false;
+        }
+        let proc = GetProcAddress(hmod, b"InstallLayoutOrTip\0".as_ptr());
+        let ok = if let Some(raw_fn) = proc {
+            let func: InstallLayoutOrTipFn = std::mem::transmute(raw_fn);
+            func(tip.as_ptr(), 0) != 0
+        } else {
+            false
+        };
+        FreeLibrary(hmod);
+        ok
+    }
+}
+
+/// 将当前 Windows 用户会话的活动输入法切换为 EchoIME。
+/// 返回 `Ok(true)` 表示已验证切换成功，`Ok(false)` 表示原本已激活或未注册 TSF。
+pub fn activate_tsf_ime_profile() -> Result<bool, String> {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
+    use windows::Win32::UI::TextServices::{
+        CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD, ITfInputProcessorProfileMgr,
+        ITfInputProcessorProfiles, TF_INPUTPROCESSORPROFILE, TF_IPPMF_ENABLEPROFILE,
+        TF_IPPMF_FORSESSION, TF_PROFILETYPE_INPUTPROCESSOR,
+    };
+
+    if !is_tsf_ime_registered() {
+        return Ok(false);
+    }
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let hr_co = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com_guard = if hr_co.is_ok() {
+        ComGuard(true)
+    } else if hr_co == RPC_E_CHANGED_MODE {
+        ComGuard(false)
+    } else {
+        return Err(format!("初始化 COM 失败：0x{:08X}", hr_co.0 as u32));
+    };
+
+    let mgr: ITfInputProcessorProfileMgr = unsafe {
+        CoCreateInstance(
+            &CLSID_TF_InputProcessorProfiles,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+    }
+    .map_err(|e| format!("创建 TSF 输入法管理器失败：{e}"))?;
+    let profiles: Option<ITfInputProcessorProfiles> = mgr.cast().ok();
+
+    let is_active = |m: &ITfInputProcessorProfileMgr| -> bool {
+        let mut active = TF_INPUTPROCESSORPROFILE::default();
+        if unsafe { m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active) }.is_err() {
+            return false;
+        }
+        active.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
+            && active.langid == ECHOIME_LANGID_HANS
+            && active.clsid == CLSID_ECHOIME_TEXT_SERVICE
+            && active.guidProfile == GUID_ECHOIME_PROFILE
+    };
+
+    if is_active(&mgr) {
+        return Ok(false);
+    }
+
+    let flags = TF_IPPMF_FORSESSION | TF_IPPMF_ENABLEPROFILE;
+    let try_switch_once = || -> windows::core::Result<()> {
+        // 若当前会话处于非简体中文语言（如英文 0x0409），先切换输入语言，避免 ActivateProfile 仅记下延迟激活
+        if let Some(ref p) = profiles {
+            if unsafe { p.GetCurrentLanguage() }.ok() != Some(ECHOIME_LANGID_HANS) {
+                let _ = unsafe { p.ChangeCurrentLanguage(ECHOIME_LANGID_HANS) };
+            }
+        }
+        unsafe {
+            mgr.ActivateProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR,
+                ECHOIME_LANGID_HANS,
+                &CLSID_ECHOIME_TEXT_SERVICE,
+                &GUID_ECHOIME_PROFILE,
+                HKL::default(),
+                flags,
+            )
+        }
+    };
+
+    let mut installed_tip = false;
+    let mut last_err: Option<String> = None;
+
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        match try_switch_once() {
+            Ok(()) => {
+                if is_active(&mgr) {
+                    return Ok(true);
+                }
+                last_err = None;
+            }
+            Err(e) => {
+                last_err = Some(e.to_string());
+            }
+        }
+
+        // 首次安装或刚执行过 regsvr32 时，当前用户配置可能尚未启用该 TIP，补充一次 InstallLayoutOrTip 后重试
+        if !installed_tip {
+            installed_tip = true;
+            if install_echoime_layout_or_tip() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if try_switch_once().is_ok() && is_active(&mgr) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    match last_err {
+        Some(e) => Err(format!("切换至 EchoIME 输入法失败：{e}")),
+        None => Err("已提交切换请求，但系统当前活动输入法尚未切到 EchoIME".to_string()),
+    }
+}
+
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }

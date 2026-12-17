@@ -35,6 +35,12 @@ pub struct ImeCandidate {
     pub text: String,
     #[serde(default)]
     pub comment: String,
+    /// 在横排候选网格中的起始列（0-based）。
+    #[serde(default)]
+    pub col_start: usize,
+    /// 在横排候选网格中占据的列数（1..=page_size；0 表示默认 1 列）。
+    #[serde(default)]
+    pub col_span: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,12 +77,15 @@ pub struct ImeContext {
     pub is_last_page: bool,
     #[serde(default)]
     pub select_labels: Vec<String>,
-    /// 横排非首行展开时的多行窗口（最多 5 行，当前行尽量居中；首行自动收起为空）。
+    /// 横排展开时的多行窗口（最多 5 行，自然滚动；收起单行态为空）。
     #[serde(default)]
     pub expanded_rows: Vec<ExpandedCandidateRow>,
-    /// 当前全部候选按 `page_size` 划分的总行数（总页数）。
+    /// 当前全部候选按动态列跨度划分的总行数。
     #[serde(default)]
     pub total_pages: usize,
+    /// 展开态多行窗口的顶部起始行号（0-based，用于绘制右侧滚动条）。
+    #[serde(default)]
+    pub expanded_view_start: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

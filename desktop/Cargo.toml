@@ -3,7 +3,7 @@ members = ["core", "third_party/wowtype-core"]
 
 [package]
 name = "echoime-companion"
-version = "0.4.15"
+version = "0.4.16"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "EchoIME desktop app with built-in pure-Rust pinyin engine (WowType), native UI, online/offline ASR & LLM AI assistant, WebDAV user dict sync, SyncClipboard, and file transfer"
@@ -37,6 +37,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Registry",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-numerics = "0.3"

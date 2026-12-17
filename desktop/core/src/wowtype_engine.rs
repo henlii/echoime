@@ -29,21 +29,133 @@ const SHIFT_TAP_MAX_MS: u64 = 500;
 const MAX_CONTEXT_CHARS: usize = 160;
 const SAVE_EVERY_COMMITS: u32 = 5;
 const SAVE_MIN_INTERVAL: Duration = Duration::from_secs(5);
-/// Windows 横排翻页展开时最多显示的候选行数。
+/// Windows 横排展开时最多显示的候选行数。
 pub const EXPANDED_MAX_ROWS: usize = 5;
 
-/// 计算横排非首行展开时应显示的页码区间 `[start_page, end_page)`：
-/// - 第 1 行（`page_no == 0`）或总行数不超过 1 时返回空区间（自动收起为单行）；
-/// - 非首行时最多展示 5 行，并尽量把当前行保持在正中（如共 8 行、当前选中第 4 行 `page_no = 3` → 显示第 2~6 行 `1..6`）。
-pub fn compute_expanded_page_range(page_no: usize, total_pages: usize) -> std::ops::Range<usize> {
-    if page_no == 0 || total_pages <= 1 {
-        return 0..0;
+/// 微信风格候选网格中的单个候选格。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridCell {
+    pub global_index: usize,
+    pub col_start: usize,
+    pub col_span: usize,
+}
+
+/// 微信风格候选网格中的一行（包含该行内全部候选及其起止列）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridRowLayout {
+    pub row_no: usize,
+    pub start_index: usize,
+    pub cells: Vec<GridCell>,
+}
+
+fn visual_char_units(s: &str) -> f32 {
+    let mut u = 0.0f32;
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            u += 0.55;
+        } else {
+            u += 1.0;
+        }
     }
-    let visible = total_pages.min(EXPANDED_MAX_ROWS);
-    let half = visible / 2;
-    let max_start = total_pages.saturating_sub(visible);
-    let start = page_no.saturating_sub(half).min(max_start);
-    start..(start + visible)
+    u
+}
+
+/// 按候选文字（含注释）视觉长度计算应占据的网格列数（`1..=grid_cols`）：
+/// - 1~2 个汉字（或等效短英文）占 1 列；
+/// - 3~6 个汉字占 2 列；
+/// - 7~10 个汉字占 3 列，依此类推。
+pub fn candidate_col_span(text: &str, comment: &str, grid_cols: usize) -> usize {
+    let cols = grid_cols.max(1);
+    let mut units = visual_char_units(text);
+    if !comment.is_empty() {
+        units += 0.4 + visual_char_units(comment) * 0.75;
+    }
+    let span = ((units + 1.55) / 4.1).ceil() as usize;
+    span.clamp(1, cols)
+}
+
+/// 按动态列跨度将候选列表排布为多行微信风格网格。
+pub fn pack_candidate_rows_from_pairs<'a, I>(items: I, grid_cols: usize) -> Vec<GridRowLayout>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let cols = grid_cols.max(1);
+    let mut rows: Vec<GridRowLayout> = Vec::new();
+    let mut cur_cells: Vec<GridCell> = Vec::new();
+    let mut used = 0usize;
+
+    for (idx, (text, comment)) in items.into_iter().enumerate() {
+        let span = candidate_col_span(text, comment, cols);
+        if used + span > cols && !cur_cells.is_empty() {
+            let start_index = cur_cells[0].global_index;
+            let row_no = rows.len();
+            rows.push(GridRowLayout {
+                row_no,
+                start_index,
+                cells: std::mem::take(&mut cur_cells),
+            });
+            used = 0;
+        }
+        cur_cells.push(GridCell {
+            global_index: idx,
+            col_start: used,
+            col_span: span,
+        });
+        used += span;
+    }
+    if !cur_cells.is_empty() {
+        let start_index = cur_cells[0].global_index;
+        let row_no = rows.len();
+        rows.push(GridRowLayout {
+            row_no,
+            start_index,
+            cells: cur_cells,
+        });
+    }
+    rows
+}
+
+/// 自然滚动的 5 行视口起始行计算（不锁定当前行居中）：
+/// - 仅在当前行滚出 `[view_start, view_start + 5)` 时按需上/下滚动视口。
+pub fn adjust_expanded_view_start(
+    active_row: usize,
+    total_rows: usize,
+    current_view_start: usize,
+) -> usize {
+    if total_rows <= EXPANDED_MAX_ROWS {
+        return 0;
+    }
+    let max_start = total_rows - EXPANDED_MAX_ROWS;
+    let mut start = current_view_start.min(max_start);
+    if active_row < start {
+        start = active_row;
+    } else if active_row >= start + EXPANDED_MAX_ROWS {
+        start = active_row + 1 - EXPANDED_MAX_ROWS;
+    }
+    start.min(max_start)
+}
+
+fn find_cursor_in_rows(rows: &[GridRowLayout], global_index: usize) -> (usize, usize) {
+    for (r_idx, row) in rows.iter().enumerate() {
+        for (c_idx, cell) in row.cells.iter().enumerate() {
+            if cell.global_index == global_index {
+                return (r_idx, c_idx);
+            }
+        }
+    }
+    (0, 0)
+}
+
+fn pick_cell_by_col(row: &GridRowLayout, target_col_start: usize) -> usize {
+    for cell in &row.cells {
+        if target_col_start >= cell.col_start && target_col_start < cell.col_start + cell.col_span {
+            return cell.global_index;
+        }
+    }
+    row.cells
+        .last()
+        .map(|c| c.global_index)
+        .unwrap_or(row.start_index)
 }
 
 /// 默认独立 WowType 用户数据目录（存放 `user.tsv`、`history.tsv`、`custom.tsv`）。
@@ -221,6 +333,18 @@ struct SessionState {
     shift_composing_down: Option<(u32, u64)>,
     last_cand_start: usize,
     last_cand_cursor: usize,
+    grid_expanded: bool,
+    grid_cursor: usize,
+    grid_view_start_row: usize,
+    grid_sig: String,
+}
+
+impl SessionState {
+    fn reset_grid(&mut self) {
+        self.grid_expanded = false;
+        self.grid_cursor = 0;
+        self.grid_view_start_row = 0;
+    }
 }
 
 /// 纯 Rust `wowtype-core` 多会话输入法后端（直接实现 `ImeBackend`）。
@@ -650,16 +774,117 @@ impl WowTypeEngine {
     }
 
     fn build_context(&self, st: &mut SessionState, frame: &Frame) -> ImeContext {
-        let page_size = self.session_cfg.page_size.max(1);
+        let page_size = self.session_cfg.page_size.clamp(3, 9);
+        let composing = st.session.composing();
+        let sig = format!("{}\x1f{}", st.session.input(), frame.preedit);
+        let sig_changed = !composing || sig != st.grid_sig;
+        if sig_changed {
+            st.reset_grid();
+            st.grid_sig = sig;
+        }
         let all = st.session.display_candidates();
+        if all.is_empty() {
+            st.grid_expanded = false;
+            st.grid_cursor = 0;
+            st.grid_view_start_row = 0;
+        }
+
+        if self.settings.horizontal && !all.is_empty() {
+            let rows = pack_candidate_rows_from_pairs(
+                all.iter().map(|c| (c.text.as_str(), c.comment.as_str())),
+                page_size,
+            );
+            let total_pages = rows.len();
+            st.grid_cursor = st.grid_cursor.min(all.len().saturating_sub(1));
+            let (active_row, active_col) = find_cursor_in_rows(&rows, st.grid_cursor);
+            if total_pages <= 1 {
+                st.grid_expanded = false;
+                st.grid_view_start_row = 0;
+            } else if st.grid_expanded {
+                st.grid_view_start_row =
+                    adjust_expanded_view_start(active_row, total_pages, st.grid_view_start_row);
+            } else {
+                st.grid_view_start_row = 0;
+            }
+            let synced_cursor = st.grid_cursor;
+            let cur_row = &rows[active_row];
+            let candidates: Vec<ImeCandidate> = cur_row
+                .cells
+                .iter()
+                .map(|cell| {
+                    let c = &all[cell.global_index];
+                    ImeCandidate {
+                        text: c.text.clone(),
+                        comment: c.comment.clone(),
+                        col_start: cell.col_start,
+                        col_span: cell.col_span,
+                    }
+                })
+                .collect();
+            let select_labels: Vec<String> = (1..=candidates.len()).map(|i| i.to_string()).collect();
+            st.last_cand_start = cur_row.start_index;
+            st.last_cand_cursor = active_col;
+
+            let expanded_rows = if st.grid_expanded && total_pages > 1 {
+                let end_row = (st.grid_view_start_row + EXPANDED_MAX_ROWS).min(total_pages);
+                rows[st.grid_view_start_row..end_row]
+                    .iter()
+                    .map(|row| {
+                        let row_cands: Vec<ImeCandidate> = row
+                            .cells
+                            .iter()
+                            .map(|cell| {
+                                let c = &all[cell.global_index];
+                                ImeCandidate {
+                                    text: c.text.clone(),
+                                    comment: c.comment.clone(),
+                                    col_start: cell.col_start,
+                                    col_span: cell.col_span,
+                                }
+                            })
+                            .collect();
+                        let row_labels = (1..=row_cands.len()).map(|i| i.to_string()).collect();
+                        ExpandedCandidateRow {
+                            page_no: row.row_no,
+                            start_index: row.start_index,
+                            candidates: row_cands,
+                            select_labels: row_labels,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            st.session.set_cursor_index(synced_cursor);
+
+            return ImeContext {
+                preedit: frame.preedit.clone(),
+                caret_pos: frame.preedit_cursor,
+                sel_start: 0,
+                sel_end: 0,
+                candidates,
+                highlighted_index: active_col,
+                page_no: active_row,
+                page_size,
+                is_last_page: active_row + 1 >= total_pages,
+                select_labels,
+                expanded_rows,
+                total_pages,
+                expanded_view_start: st.grid_view_start_row,
+            };
+        }
+
         let total_pages = all.len().div_ceil(page_size);
         let start = frame.cand_start.min(all.len());
         let end = frame.cand_start.saturating_add(frame.cand_count).min(all.len());
         let candidates: Vec<ImeCandidate> = all[start..end]
             .iter()
-            .map(|c| ImeCandidate {
+            .enumerate()
+            .map(|(i, c)| ImeCandidate {
                 text: c.text.clone(),
                 comment: c.comment.clone(),
+                col_start: i,
+                col_span: 1,
             })
             .collect();
         st.last_cand_start = start;
@@ -667,32 +892,6 @@ impl WowTypeEngine {
         st.last_cand_cursor = highlighted;
         let page_no = start / page_size;
         let select_labels = (1..=page_size).map(|i| i.to_string()).collect();
-
-        let expanded_rows = if self.settings.horizontal {
-            let range = compute_expanded_page_range(page_no, total_pages);
-            range
-                .map(|p| {
-                    let r_start = (p * page_size).min(all.len());
-                    let r_end = (r_start + page_size).min(all.len());
-                    let row_cands: Vec<ImeCandidate> = all[r_start..r_end]
-                        .iter()
-                        .map(|c| ImeCandidate {
-                            text: c.text.clone(),
-                            comment: c.comment.clone(),
-                        })
-                        .collect();
-                    let row_labels = (1..=row_cands.len()).map(|i| i.to_string()).collect();
-                    ExpandedCandidateRow {
-                        page_no: p,
-                        start_index: r_start,
-                        candidates: row_cands,
-                        select_labels: row_labels,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         ImeContext {
             preedit: frame.preedit.clone(),
@@ -705,12 +904,13 @@ impl WowTypeEngine {
             page_size,
             is_last_page: !frame.has_next,
             select_labels,
-            expanded_rows,
+            expanded_rows: Vec::new(),
             total_pages,
+            expanded_view_start: 0,
         }
     }
 
-    /// 供鼠标跨行点选使用：将指定会话跳转到目标页并校验目标列未越界，便于随后用数字键触发 TSF 提交。
+    /// 供鼠标跨行点选使用：将指定会话跳转到目标行并校验目标列未越界，便于随后用数字键触发 TSF 提交。
     pub fn jump_to_page(&mut self, session_id: u64, target_page: usize, col_index: usize) -> bool {
         let Some(st) = self.sessions.get_mut(&session_id) else {
             return false;
@@ -718,8 +918,29 @@ impl WowTypeEngine {
         if !st.session.composing() {
             return false;
         }
-        let page_size = self.session_cfg.page_size.max(1);
-        let total = st.session.display_candidates().len();
+        let page_size = self.session_cfg.page_size.clamp(3, 9);
+        let all = st.session.display_candidates();
+        if self.settings.horizontal {
+            let rows = pack_candidate_rows_from_pairs(
+                all.iter().map(|c| (c.text.as_str(), c.comment.as_str())),
+                page_size,
+            );
+            let Some(row) = rows.get(target_page) else {
+                return false;
+            };
+            let Some(cell) = row.cells.get(col_index) else {
+                return false;
+            };
+            let target_global = cell.global_index;
+            let row_start = row.start_index;
+            st.grid_cursor = target_global;
+            st.last_cand_start = row_start;
+            st.last_cand_cursor = col_index;
+            st.session.set_cursor_index(target_global);
+            return true;
+        }
+
+        let total = all.len();
         let total_pages = total.div_ceil(page_size);
         if total_pages == 0 || target_page >= total_pages {
             return false;
@@ -729,20 +950,11 @@ impl WowTypeEngine {
         if col_index >= row_len {
             return false;
         }
-        let cur_page = st.session.view().page;
-        if target_page > cur_page {
-            for _ in 0..(target_page - cur_page) {
-                let _ = st.session.key(&Key::action(KeyAction::NextPage));
-            }
-        } else if target_page < cur_page {
-            for _ in 0..(cur_page - target_page) {
-                let _ = st.session.key(&Key::action(KeyAction::PrevPage));
-            }
-        }
-        let new_page = st.session.view().page;
-        st.last_cand_start = new_page * page_size;
-        st.last_cand_cursor = 0;
-        new_page == target_page
+        let target_global = row_start + col_index;
+        st.session.set_cursor_index(target_global);
+        st.last_cand_start = row_start;
+        st.last_cand_cursor = col_index;
+        true
     }
 
     /// 删除指定页第 `index` 项的用户自造词/调频记录，并刷新候选列表。
@@ -755,8 +967,21 @@ impl WowTypeEngine {
         let Some(st) = self.sessions.get_mut(&session_id) else {
             return KeyProcessOutput::default();
         };
-        let page_size = self.session_cfg.page_size.max(1);
-        let global = page_no.saturating_mul(page_size).saturating_add(index);
+        let page_size = self.session_cfg.page_size.clamp(3, 9);
+        let global = if self.settings.horizontal {
+            let all = st.session.display_candidates();
+            let rows = pack_candidate_rows_from_pairs(
+                all.iter().map(|c| (c.text.as_str(), c.comment.as_str())),
+                page_size,
+            );
+            let Some(cell) = rows.get(page_no).and_then(|r| r.cells.get(index)) else {
+                let frame = st.session.frame(true);
+                return self.finish_frame(session_id, frame, Some(true));
+            };
+            cell.global_index
+        } else {
+            page_no.saturating_mul(page_size).saturating_add(index)
+        };
         let frame = st.session.forget(global);
         self.finish_frame(session_id, frame, Some(true))
     }
@@ -859,6 +1084,10 @@ impl ImeBackend for WowTypeEngine {
                 shift_composing_down: None,
                 last_cand_start: 0,
                 last_cand_cursor: 0,
+                grid_expanded: false,
+                grid_cursor: 0,
+                grid_view_start_row: 0,
+                grid_sig: String::new(),
             },
         );
         Ok((sid, status))
@@ -969,8 +1198,15 @@ impl ImeBackend for WowTypeEngine {
                         } else {
                             let mut commit_frame = if composing {
                                 if switch_mode == "commit_text" {
-                                    st.session.choose(0)
+                                    let pick = if self.settings.horizontal {
+                                        st.grid_cursor
+                                    } else {
+                                        st.last_cand_start.saturating_add(st.last_cand_cursor)
+                                    };
+                                    st.reset_grid();
+                                    st.session.choose(pick)
                                 } else {
+                                    st.reset_grid();
                                     st.session.reset(true)
                                 }
                             } else {
@@ -1042,7 +1278,13 @@ impl ImeBackend for WowTypeEngine {
                         }
                         let frame = {
                             let st = self.sessions.get_mut(&session_id).unwrap();
-                            let mut f = st.session.choose(0);
+                            let pick = if self.settings.horizontal {
+                                st.grid_cursor
+                            } else {
+                                st.last_cand_start.saturating_add(st.last_cand_cursor)
+                            };
+                            st.reset_grid();
+                            let mut f = st.session.choose(pick);
                             let mf = st.session.set_mode(Mode::English);
                             f.mode = mf.mode;
                             f.mode_changed = true;
@@ -1061,31 +1303,175 @@ impl ImeBackend for WowTypeEngine {
             }
         }
 
-        // 5. 横排模式下方向下/上与 PageUp/PageDown 统一走整页切换并吃掉边界键，
-        //    避免触发 session.rs 内置 5x5 网格，也避免第 1 行多按一下 ↑ 把编辑器光标移走
+        // 5. 横排模式微信风格候选网格交互：
+        //    - 方向键（← → ↑ ↓）四向选词；↓ 或 → 跨行自动展开 5 行自然滚动网格；
+        //    - 展开后回到第 1 行不收起，在第 1 行再次按「-」（或 PageUp / ,）收起回单行；
+        //    - 空格上屏当前选中词，数字 1..9 按当前选中行的实际候选个数上屏。
         if self.settings.horizontal
             && !release
-            && (mods & (modifier::CTRL | modifier::ALT | modifier::SUPER)) == 0
-            && matches!(
-                sym,
-                keysym::DOWN | keysym::UP | keysym::PAGE_DOWN | keysym::PAGE_UP
-            )
+            && (mods & (modifier::CTRL | modifier::ALT | modifier::SUPER | modifier::SHIFT)) == 0
         {
-            let composing = self
-                .sessions
-                .get(&session_id)
-                .is_some_and(|st| st.session.composing());
-            if composing {
-                let action = match sym {
-                    keysym::DOWN | keysym::PAGE_DOWN => KeyAction::NextPage,
-                    _ => KeyAction::PrevPage,
+            let grid_cols = self.session_cfg.page_size.clamp(3, 9);
+            let handled_frame: Option<Frame> = {
+                let st = self.sessions.get_mut(&session_id).unwrap();
+                let composing = st.session.composing();
+                let in_v_calc = st.session.is_calc_active();
+                let (all_len, rows) = if composing {
+                    let all = st.session.display_candidates();
+                    let r = pack_candidate_rows_from_pairs(
+                        all.iter().map(|c| (c.text.as_str(), c.comment.as_str())),
+                        grid_cols,
+                    );
+                    (all.len(), r)
+                } else {
+                    (0, Vec::new())
                 };
-                let frame = self
-                    .sessions
-                    .get_mut(&session_id)
-                    .unwrap()
-                    .session
-                    .key(&Key::action(action));
+                let in_literal_symbol = composing && st.session.is_literal_symbol_input();
+                let bypass_grid_keys = in_v_calc || in_literal_symbol;
+                if composing && all_len > 0 {
+                    let total_rows = rows.len();
+                    st.grid_cursor = st.grid_cursor.min(all_len.saturating_sub(1));
+                    let (active_row, active_col) = find_cursor_in_rows(&rows, st.grid_cursor);
+                    let cur_col_start = rows
+                        .get(active_row)
+                        .and_then(|r| r.cells.get(active_col))
+                        .map(|c| c.col_start)
+                        .unwrap_or(0);
+
+                    let is_next_row = sym == keysym::PAGE_DOWN
+                        || (!bypass_grid_keys
+                            && (sym == keysym::EQUAL
+                                || (self.settings.page_comma_period && sym == keysym::PERIOD)));
+                    let is_prev_row = sym == keysym::PAGE_UP
+                        || (!bypass_grid_keys
+                            && (sym == keysym::MINUS
+                                || (self.settings.page_comma_period && sym == keysym::COMMA)));
+                    let digit_idx = if (0x31..=0x39).contains(&sym) {
+                        Some((sym - 0x31) as usize)
+                    } else if ((keysym::KP_0 + 1)..=keysym::KP_9).contains(&sym) {
+                        Some((sym - (keysym::KP_0 + 1)) as usize)
+                    } else {
+                        None
+                    };
+
+                    if sym == keysym::RIGHT {
+                        if st.grid_cursor + 1 < all_len {
+                            st.grid_cursor += 1;
+                            let (new_row, _) = find_cursor_in_rows(&rows, st.grid_cursor);
+                            if new_row > 0 && total_rows > 1 {
+                                st.grid_expanded = true;
+                            }
+                            if st.grid_expanded {
+                                st.grid_view_start_row = adjust_expanded_view_start(
+                                    new_row,
+                                    total_rows,
+                                    st.grid_view_start_row,
+                                );
+                            }
+                        }
+                        st.session.set_cursor_index(st.grid_cursor);
+                        Some(st.session.frame(true))
+                    } else if sym == keysym::LEFT {
+                        st.grid_cursor = st.grid_cursor.saturating_sub(1);
+                        if st.grid_expanded {
+                            let (new_row, _) = find_cursor_in_rows(&rows, st.grid_cursor);
+                            st.grid_view_start_row = adjust_expanded_view_start(
+                                new_row,
+                                total_rows,
+                                st.grid_view_start_row,
+                            );
+                        }
+                        st.session.set_cursor_index(st.grid_cursor);
+                        Some(st.session.frame(true))
+                    } else if sym == keysym::DOWN {
+                        if active_row + 1 < total_rows {
+                            let next_row = active_row + 1;
+                            st.grid_expanded = true;
+                            st.grid_cursor = pick_cell_by_col(&rows[next_row], cur_col_start);
+                            st.grid_view_start_row = adjust_expanded_view_start(
+                                next_row,
+                                total_rows,
+                                st.grid_view_start_row,
+                            );
+                        }
+                        st.session.set_cursor_index(st.grid_cursor);
+                        Some(st.session.frame(true))
+                    } else if sym == keysym::UP {
+                        if active_row > 0 {
+                            let prev_row = active_row - 1;
+                            st.grid_cursor = pick_cell_by_col(&rows[prev_row], cur_col_start);
+                            if st.grid_expanded {
+                                st.grid_view_start_row = adjust_expanded_view_start(
+                                    prev_row,
+                                    total_rows,
+                                    st.grid_view_start_row,
+                                );
+                            }
+                        }
+                        st.session.set_cursor_index(st.grid_cursor);
+                        Some(st.session.frame(true))
+                    } else if is_next_row {
+                        if total_rows > 1 {
+                            if active_row + 1 < total_rows {
+                                let next_row = active_row + 1;
+                                st.grid_expanded = true;
+                                st.grid_cursor = rows[next_row].cells[0].global_index;
+                                st.grid_view_start_row = adjust_expanded_view_start(
+                                    next_row,
+                                    total_rows,
+                                    st.grid_view_start_row,
+                                );
+                                st.session.set_cursor_index(st.grid_cursor);
+                            }
+                            Some(st.session.frame(true))
+                        } else if sym == keysym::PAGE_DOWN {
+                            Some(st.session.frame(true))
+                        } else {
+                            None
+                        }
+                    } else if is_prev_row {
+                        if st.grid_expanded {
+                            if active_row > 0 {
+                                let prev_row = active_row - 1;
+                                st.grid_cursor = rows[prev_row].cells[0].global_index;
+                                st.grid_view_start_row = adjust_expanded_view_start(
+                                    prev_row,
+                                    total_rows,
+                                    st.grid_view_start_row,
+                                );
+                                st.session.set_cursor_index(st.grid_cursor);
+                            } else {
+                                // 第 1 行再次按「-」/上一行操作 -> 收起回单行
+                                st.grid_expanded = false;
+                                st.grid_view_start_row = 0;
+                            }
+                            Some(st.session.frame(true))
+                        } else if total_rows > 1 || sym == keysym::PAGE_UP {
+                            Some(st.session.frame(true))
+                        } else {
+                            None
+                        }
+                    } else if sym == keysym::SPACE {
+                        let pick = st.grid_cursor;
+                        st.reset_grid();
+                        Some(st.session.choose(pick))
+                    } else if !bypass_grid_keys && digit_idx.is_some() {
+                        let d = digit_idx.unwrap();
+                        if let Some(cell) = rows.get(active_row).and_then(|r| r.cells.get(d)) {
+                            let pick = cell.global_index;
+                            st.reset_grid();
+                            Some(st.session.choose(pick))
+                        } else {
+                            Some(st.session.frame(true))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(frame) = handled_frame {
                 return self.finish_frame(session_id, frame, Some(true));
             }
         }
@@ -1155,7 +1541,22 @@ impl ImeBackend for WowTypeEngine {
         let Some(st) = self.sessions.get_mut(&session_id) else {
             return KeyProcessOutput::default();
         };
-        let global = st.last_cand_start.saturating_add(index);
+        let global = if self.settings.horizontal {
+            let page_size = self.session_cfg.page_size.clamp(3, 9);
+            let all = st.session.display_candidates();
+            let rows = pack_candidate_rows_from_pairs(
+                all.iter().map(|c| (c.text.as_str(), c.comment.as_str())),
+                page_size,
+            );
+            let (active_row, _) = find_cursor_in_rows(&rows, st.grid_cursor);
+            rows.get(active_row)
+                .and_then(|r| r.cells.get(index))
+                .map(|c| c.global_index)
+                .unwrap_or_else(|| st.last_cand_start.saturating_add(index))
+        } else {
+            st.last_cand_start.saturating_add(index)
+        };
+        st.reset_grid();
         let frame = st.session.choose(global);
         self.finish_frame(session_id, frame, Some(true))
     }
@@ -1164,7 +1565,21 @@ impl ImeBackend for WowTypeEngine {
         let Some(st) = self.sessions.get_mut(&session_id) else {
             return KeyProcessOutput::default();
         };
-        let global = st.last_cand_start.saturating_add(index);
+        let global = if self.settings.horizontal {
+            let page_size = self.session_cfg.page_size.clamp(3, 9);
+            let all = st.session.display_candidates();
+            let rows = pack_candidate_rows_from_pairs(
+                all.iter().map(|c| (c.text.as_str(), c.comment.as_str())),
+                page_size,
+            );
+            let (active_row, _) = find_cursor_in_rows(&rows, st.grid_cursor);
+            rows.get(active_row)
+                .and_then(|r| r.cells.get(index))
+                .map(|c| c.global_index)
+                .unwrap_or_else(|| st.last_cand_start.saturating_add(index))
+        } else {
+            st.last_cand_start.saturating_add(index)
+        };
         let frame = st.session.forget(global);
         self.finish_frame(session_id, frame, Some(true))
     }
@@ -1182,6 +1597,21 @@ impl ImeBackend for WowTypeEngine {
         let Some(st) = self.sessions.get_mut(&session_id) else {
             return KeyProcessOutput::default();
         };
+        if self.settings.horizontal {
+            let page_size = self.session_cfg.page_size.clamp(3, 9);
+            let all = st.session.display_candidates();
+            let rows = pack_candidate_rows_from_pairs(
+                all.iter().map(|c| (c.text.as_str(), c.comment.as_str())),
+                page_size,
+            );
+            let (active_row, _) = find_cursor_in_rows(&rows, st.grid_cursor);
+            if let Some(cell) = rows.get(active_row).and_then(|r| r.cells.get(index)) {
+                st.grid_cursor = cell.global_index;
+                st.session.set_cursor_index(st.grid_cursor);
+            }
+            let frame = st.session.frame(true);
+            return self.finish_frame(session_id, frame, Some(true));
+        }
         let cur = st.last_cand_cursor;
         let mut frame = st.session.frame(true);
         if index > cur {
@@ -1200,6 +1630,54 @@ impl ImeBackend for WowTypeEngine {
         let Some(st) = self.sessions.get_mut(&session_id) else {
             return KeyProcessOutput::default();
         };
+        if self.settings.horizontal {
+            let composing = st.session.composing();
+            let page_size = self.session_cfg.page_size.clamp(3, 9);
+            let (all_len, rows) = if composing {
+                let all = st.session.display_candidates();
+                let r = pack_candidate_rows_from_pairs(
+                    all.iter().map(|c| (c.text.as_str(), c.comment.as_str())),
+                    page_size,
+                );
+                (all.len(), r)
+            } else {
+                (0, Vec::new())
+            };
+            if composing && all_len > 0 {
+                let total_rows = rows.len();
+                st.grid_cursor = st.grid_cursor.min(all_len.saturating_sub(1));
+                let (active_row, _) = find_cursor_in_rows(&rows, st.grid_cursor);
+                if backward {
+                    if st.grid_expanded {
+                        if active_row > 0 {
+                            let prev_row = active_row - 1;
+                            st.grid_cursor = rows[prev_row].cells[0].global_index;
+                            st.grid_view_start_row = adjust_expanded_view_start(
+                                prev_row,
+                                total_rows,
+                                st.grid_view_start_row,
+                            );
+                            st.session.set_cursor_index(st.grid_cursor);
+                        } else {
+                            st.grid_expanded = false;
+                            st.grid_view_start_row = 0;
+                        }
+                    }
+                } else if active_row + 1 < total_rows {
+                    let next_row = active_row + 1;
+                    st.grid_expanded = true;
+                    st.grid_cursor = rows[next_row].cells[0].global_index;
+                    st.grid_view_start_row = adjust_expanded_view_start(
+                        next_row,
+                        total_rows,
+                        st.grid_view_start_row,
+                    );
+                    st.session.set_cursor_index(st.grid_cursor);
+                }
+            }
+            let frame = st.session.frame(true);
+            return self.finish_frame(session_id, frame, Some(true));
+        }
         let action = if backward {
             KeyAction::PrevPage
         } else {
@@ -1620,37 +2098,47 @@ mod tests {
         router.backend_mut().sync_user_data_silent().unwrap();
         assert!(sync_dir.join("pc-test/echoime_wowtype.user.tsv").is_file());
 
-        // 11. 5 行展开窗口滑动居中与自动收起（前一步单按 Shift 切了英文，先切回中文）
+        // 11. 微信风格 5 行自然滚动展开、回到第 1 行不收起、第 1 行再按「-」收起、四方向键选词与跨行点选
         router.handle(IpcRequest::SetOption {
             session_id: sid,
             option: "ascii_mode".to_string(),
             value: false,
         });
+        let send_key = |r: &mut IpcRouter<WowTypeEngine>, sym: u32| {
+            r.handle(IpcRequest::ProcessKey {
+                session_id: sid,
+                keycode: sym as i32,
+                mask: 0,
+                has_surrounding: false,
+                left_context: String::new(),
+                right_context: String::new(),
+            })
+        };
+
         let ctx_p0 = type_ascii(&mut router, sid, "shi");
         assert_eq!(ctx_p0.page_no, 0);
-        assert!(ctx_p0.expanded_rows.is_empty(), "第 1 行不应展开");
+        assert!(ctx_p0.expanded_rows.is_empty(), "初始第 1 行应为单行态");
         assert!(ctx_p0.total_pages >= 8, "shi 应有多页候选，实际 {}", ctx_p0.total_pages);
 
-        // 按下方向下键（↓）进入第 2 行 -> 展开 5 行（第 1~5 行）
-        let (_, ev_p1) = router.handle(IpcRequest::ProcessKey {
-            session_id: sid,
-            keycode: keysym::DOWN as i32,
-            mask: 0,
-            has_surrounding: false,
-            left_context: String::new(),
-            right_context: String::new(),
-        });
+        // 方向右键（→）在单行内切换选中项，不展开
+        let (_, ev_r1) = send_key(&mut router, keysym::RIGHT);
+        let ctx_r1 = ev_r1.unwrap().context;
+        assert_eq!(ctx_r1.page_no, 0);
+        assert_eq!(ctx_r1.highlighted_index, 1);
+        assert!(ctx_r1.expanded_rows.is_empty());
+
+        // 方向下键（↓）进入第 2 行 -> 展开 5 行（第 1~5 行，视口从 0 起自然滚动），且保持同列对齐
+        let (_, ev_p1) = send_key(&mut router, keysym::DOWN);
         let ctx_p1 = ev_p1.unwrap().context;
         assert_eq!(ctx_p1.page_no, 1);
+        assert_eq!(ctx_p1.highlighted_index, 1);
+        assert_eq!(ctx_p1.expanded_view_start, 0);
         let pages_p1: Vec<usize> = ctx_p1.expanded_rows.iter().map(|r| r.page_no).collect();
         assert_eq!(pages_p1, vec![0, 1, 2, 3, 4]);
 
-        // 再翻两次到第 4 行（page_no = 3）-> 居中显示第 2~6 行（page_no = 1..=5）
+        // 连续下翻到第 4 行（page_no = 3）-> 不锁定居中，仍停留在 0..5；再翻到第 6 行（page_no = 5）才自然滚到 1..6
         for _ in 0..2 {
-            let _ = router.handle(IpcRequest::ChangePage {
-                session_id: sid,
-                backward: false,
-            });
+            let _ = send_key(&mut router, keysym::EQUAL);
         }
         let (st_resp, _) = router.handle(IpcRequest::GetStatus { session_id: sid });
         let ctx_p3 = match st_resp {
@@ -1659,20 +2147,25 @@ mod tests {
         };
         assert_eq!(ctx_p3.page_no, 3);
         let pages_p3: Vec<usize> = ctx_p3.expanded_rows.iter().map(|r| r.page_no).collect();
-        assert_eq!(pages_p3, vec![1, 2, 3, 4, 5]);
+        assert_eq!(pages_p3, vec![0, 1, 2, 3, 4], "第 4 行在 0..5 视口内不应锁定居中");
 
-        // 跨行跳转到第 2 行（page_no = 1）后直接选第 2 个词上屏
-        let expected_pick = ctx_p3.expanded_rows[0].candidates[1].text.clone();
+        for _ in 0..2 {
+            let _ = send_key(&mut router, keysym::EQUAL);
+        }
+        let (st_resp5, _) = router.handle(IpcRequest::GetStatus { session_id: sid });
+        let ctx_p5 = match st_resp5 {
+            IpcResponse::State { context, .. } => context,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(ctx_p5.page_no, 5);
+        let pages_p5: Vec<usize> = ctx_p5.expanded_rows.iter().map(|r| r.page_no).collect();
+        assert_eq!(pages_p5, vec![1, 2, 3, 4, 5], "第 6 行越出视口底部后自然下滚一行");
+
+        // 跨行跳转到第 2 行（page_no = 1）第 2 项并用数字键 2 上屏
+        let expected_pick = ctx_p5.expanded_rows[0].candidates[1].text.clone();
         assert!(router.backend_mut().jump_to_page(sid, 1, 1));
         assert!(!router.backend_mut().jump_to_page(sid, 1, 99));
-        let (pick_resp, _) = router.handle(IpcRequest::ProcessKey {
-            session_id: sid,
-            keycode: b'2' as i32,
-            mask: 0,
-            has_surrounding: false,
-            left_context: String::new(),
-            right_context: String::new(),
-        });
+        let (pick_resp, _) = send_key(&mut router, b'2' as u32);
         match pick_resp {
             IpcResponse::KeyResult { commit, .. } => {
                 assert_eq!(commit.as_deref(), Some(expected_pick.as_str()));
@@ -1680,39 +2173,159 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        // 切回第 1 行自动收起
+        // 展开后回到第 1 行不收起；在第 1 行再次按「-」收起回单行
         let _ = type_ascii(&mut router, sid, "shi");
-        let _ = router.handle(IpcRequest::ChangePage {
-            session_id: sid,
-            backward: false,
-        });
-        let (_, ev_back) = router.handle(IpcRequest::ChangePage {
-            session_id: sid,
-            backward: true,
-        });
-        let ctx_back = ev_back.unwrap().context;
-        assert_eq!(ctx_back.page_no, 0);
-        assert!(ctx_back.expanded_rows.is_empty(), "切回第 1 行必须自动收起");
+        let _ = send_key(&mut router, keysym::EQUAL); // 展开到第 2 行
+        let (_, ev_back0) = send_key(&mut router, keysym::MINUS); // 回到第 1 行 -> 保持展开
+        let ctx_back0 = ev_back0.unwrap().context;
+        assert_eq!(ctx_back0.page_no, 0);
+        assert_eq!(ctx_back0.expanded_rows.len(), 5, "展开后回到第 1 行不应自动收起");
+
+        let (_, ev_collapse) = send_key(&mut router, keysym::MINUS); // 第 1 行再按「-」-> 收起回单行
+        let ctx_collapse = ev_collapse.unwrap().context;
+        assert_eq!(ctx_collapse.page_no, 0);
+        assert!(ctx_collapse.expanded_rows.is_empty(), "第 1 行再次按「-」应回到单行");
+
+        // 方向键选中非首项后按空格直接上屏该选中项
+        let expected_space = ctx_collapse.candidates[2].text.clone();
+        let _ = send_key(&mut router, keysym::RIGHT);
+        let _ = send_key(&mut router, keysym::RIGHT);
+        let (sp_resp, _) = send_key(&mut router, keysym::SPACE);
+        match sp_resp {
+            IpcResponse::KeyResult { commit, .. } => {
+                assert_eq!(commit.as_deref(), Some(expected_space.as_str()));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 12. 中文状态输入字母后再输标点：标点进入预编辑输入栏，不立刻顶字上屏
+        let ctx_punc_zh = type_ascii(&mut router, sid, "nihao,");
+        assert_eq!(ctx_punc_zh.preedit, "nihao,", "逗号应进入预编辑栏");
+        assert_eq!(
+            ctx_punc_zh.candidates.first().map(|c| c.text.as_str()),
+            Some("你好，")
+        );
+        assert_eq!(
+            ctx_punc_zh.candidates.get(1).map(|c| c.text.as_str()),
+            Some("nihao,")
+        );
+        let (sp_zh, _) = send_key(&mut router, keysym::SPACE);
+        match sp_zh {
+            IpcResponse::KeyResult { commit, .. } => assert_eq!(commit.as_deref(), Some("你好，")),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 网址/标识符/代码片段（带点号、下划线、冒号、斜杠、数字）全部留在输入栏并保持英文原串
+        let ctx_url = type_ascii(&mut router, sid, "abc.def");
+        assert_eq!(ctx_url.preedit, "abc.def");
+        assert_eq!(
+            ctx_url.candidates.first().map(|c| c.text.as_str()),
+            Some("abc.def")
+        );
+        let (sp_url, _) = send_key(&mut router, keysym::SPACE);
+        match sp_url {
+            IpcResponse::KeyResult { commit, .. } => assert_eq!(commit.as_deref(), Some("abc.def")),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let ctx_code = type_ascii(&mut router, sid, "test_1.txt");
+        assert_eq!(ctx_code.preedit, "test_1.txt");
+        assert_eq!(
+            ctx_code.candidates.first().map(|c| c.text.as_str()),
+            Some("test_1.txt")
+        );
+        let (sp_code, _) = send_key(&mut router, keysym::SPACE);
+        match sp_code {
+            IpcResponse::KeyResult { commit, .. } => {
+                assert_eq!(commit.as_deref(), Some("test_1.txt"))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 中文书名号、顿号、引号配对状态同步，以及微软双拼分号键（ing）不受行内标点误判影响
+        let ctx_book = type_ascii(&mut router, sid, "kan<santi>");
+        assert_eq!(ctx_book.preedit, "kan<santi>");
+        assert_eq!(
+            ctx_book.candidates.first().map(|c| c.text.as_str()),
+            Some("看《三体》")
+        );
+        router.handle(IpcRequest::ClearComposition { session_id: sid });
+
+        let ctx_q1 = type_ascii(&mut router, sid, "nihao\"");
+        assert_eq!(ctx_q1.candidates.first().map(|c| c.text.as_str()), Some("你好“"));
+        let _ = send_key(&mut router, keysym::SPACE);
+        let ctx_q2 = type_ascii(&mut router, sid, "shijie\"");
+        assert_eq!(
+            ctx_q2.candidates.first().map(|c| c.text.as_str()),
+            Some("世界”"),
+            "上屏左引号后再次输入引号应自动配对右引号"
+        );
+        let _ = send_key(&mut router, keysym::SPACE);
+
+        let mut mspy_cfg = WowTypeSettings::default();
+        mspy_cfg.input_schema = "double_pinyin_mspy".to_string();
+        router.backend_mut().apply_settings(mspy_cfg);
+        let ctx_mspy = type_ascii(&mut router, sid, "m;");
+        assert!(
+            ctx_mspy.candidates.iter().any(|c| c.text == "明" || c.text == "名"),
+            "微软双拼 m; 应正常出 ming 候选，实际 {:?}",
+            ctx_mspy.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        router.handle(IpcRequest::ClearComposition { session_id: sid });
+        router.backend_mut().apply_settings(WowTypeSettings::default());
+
+        // 未输入字母时直接按标点仍立即上屏中文标点
+        let (bare_comma, _) = send_key(&mut router, b',' as u32);
+        match bare_comma {
+            IpcResponse::KeyResult { commit, status, .. } => {
+                assert_eq!(commit.as_deref(), Some("，"));
+                assert!(!status.is_composing);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn expanded_page_window_keeps_active_row_centered() {
-        // 共 8 行：
-        assert_eq!(compute_expanded_page_range(0, 8), 0..0); // 第 1 行收起
-        assert_eq!(compute_expanded_page_range(1, 8), 0..5); // 第 2 行 -> 12345
-        assert_eq!(compute_expanded_page_range(2, 8), 0..5); // 第 3 行 -> 12345
-        assert_eq!(compute_expanded_page_range(3, 8), 1..6); // 第 4 行 -> 23456
-        assert_eq!(compute_expanded_page_range(4, 8), 2..7); // 第 5 行 -> 34567
-        assert_eq!(compute_expanded_page_range(5, 8), 3..8); // 第 6 行 -> 45678
-        assert_eq!(compute_expanded_page_range(6, 8), 3..8); // 第 7 行 -> 45678
-        assert_eq!(compute_expanded_page_range(7, 8), 3..8); // 第 8 行 -> 45678
+    fn wechat_grid_variable_span_and_natural_viewport_scroll() {
+        // 6 列网格按长度自动跨列：9 字占 3 列 + 4 字占 2 列 + 2 字占 1 列 = 满 1 行；后续 6 个短词满第 2 行
+        let sample = [
+            ("你好腻害哈哈哈哈哈", ""),
+            ("你好腻害", ""),
+            ("你好", ""),
+            ("你号", ""),
+            ("拟好", ""),
+            ("你哈", ""),
+            ("你", ""),
+            ("呢", ""),
+            ("拟", ""),
+        ];
+        let rows = pack_candidate_rows_from_pairs(sample, 6);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cells.len(), 3);
+        assert_eq!(
+            rows[0].cells.iter().map(|c| (c.col_start, c.col_span)).collect::<Vec<_>>(),
+            vec![(0, 3), (3, 2), (5, 1)]
+        );
+        assert_eq!(rows[1].cells.len(), 6);
+        assert_eq!(
+            rows[1].cells.iter().map(|c| (c.col_start, c.col_span)).collect::<Vec<_>>(),
+            vec![(0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)]
+        );
 
-        // 不足 5 行时展示全部行：
-        assert_eq!(compute_expanded_page_range(0, 3), 0..0);
-        assert_eq!(compute_expanded_page_range(1, 3), 0..3);
-        assert_eq!(compute_expanded_page_range(2, 3), 0..3);
-        assert_eq!(compute_expanded_page_range(0, 1), 0..0);
+        // 自然滚动视口（共 8 行，每屏 5 行）：不锁定居中，越界才滚动
+        let mut v = 0;
+        for row in 0..=4 {
+            v = adjust_expanded_view_start(row, 8, v);
+            assert_eq!(v, 0, "row={row} 仍在 0..5 内不应滚屏");
+        }
+        v = adjust_expanded_view_start(5, 8, v);
+        assert_eq!(v, 1);
+        v = adjust_expanded_view_start(4, 8, v);
+        assert_eq!(v, 1, "回退到 row=4 仍在 1..6 内不应跳屏");
+        v = adjust_expanded_view_start(0, 8, v);
+        assert_eq!(v, 0);
+        assert_eq!(adjust_expanded_view_start(2, 3, 0), 0);
     }
 }

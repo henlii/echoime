@@ -10,6 +10,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.FcitxAPI
+import org.fcitx.fcitx5.android.core.KeyStates
 import org.fcitx.fcitx5.android.core.RawConfig
 import org.fcitx.fcitx5.android.daemon.launchOnReady
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
@@ -127,8 +128,20 @@ class CommonKeyActionListener :
                     }
                 }
                 is CommitAction -> service.postFcitxJob {
-                    commitAndReset()
-                    service.lifecycleScope.launch { service.commitText(action.text) }
+                    val isComposing =
+                        clientPreeditCached.isNotEmpty() || inputPanelCached.preedit.isNotEmpty()
+                    if (
+                        action.allowPreedit &&
+                        isComposing &&
+                        inputMethodEntryCached.uniqueName == "wowtype" &&
+                        action.text.length == 1 &&
+                        action.text[0].code in 0x21..0x7E
+                    ) {
+                        sendKey(action.text, KeyStates.Virtual.states, 0)
+                    } else {
+                        commitAndReset()
+                        service.lifecycleScope.launch { service.commitText(action.text) }
+                    }
                 }
                 is QuickPhraseAction -> service.postFcitxJob {
                     commitAndReset()

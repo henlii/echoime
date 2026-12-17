@@ -9,6 +9,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$ROOT_DIR/desktop/runtime/wowtype-data"
 S2T_SRC="$ROOT_DIR/desktop/third_party/wowtype-core/data/s2t.tsv"
 OPENCC_LIC_SRC="$ROOT_DIR/desktop/third_party/wowtype-core/data/OPENCC-LICENSE"
+DAILY_SEED_SRC="$ROOT_DIR/scripts/daily-colloquial.tsv"
 
 DATA_TAG="v0.7.18"
 DATA_FILE="wowtype-data-rime-ice-2026.12.04.8.tar.gz"
@@ -21,6 +22,14 @@ if [[ "${1:-}" == "--force" ]]; then
 fi
 
 ANDROID_ZIP="$ROOT_DIR/app/src/main/assets/echoime/wowtype-data.zip"
+
+sync_seed_packs() {
+    local dst_dir="$1"
+    if [[ -f "$DAILY_SEED_SRC" ]]; then
+        mkdir -p "$dst_dir/seed-packs"
+        cp "$DAILY_SEED_SRC" "$dst_dir/seed-packs/daily_chat.tsv"
+    fi
+}
 
 pack_android_zip() {
     mkdir -p "$(dirname "$ANDROID_ZIP")"
@@ -38,6 +47,7 @@ include_files = [
     "OPENCC-LICENSE",
     "SOURCE.txt",
     "VERSION",
+    "seed-packs/daily_chat.tsv",
 ]
 tmp_zip = dst_zip + ".tmp"
 with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -53,8 +63,9 @@ PY
 if [[ "$FORCE" -eq 0 && -f "$OUT_DIR/lexicon.tsv" && -f "$OUT_DIR/s2t.tsv" && -f "$OUT_DIR/.source.sha256" ]]; then
     cur_sha="$(tr -d '[:space:]' < "$OUT_DIR/.source.sha256" || true)"
     if [[ "$cur_sha" == "$DATA_SHA256" ]]; then
+        sync_seed_packs "$OUT_DIR"
         echo "WowType 数据目录已就绪（SHA256 匹配）：$OUT_DIR"
-        if [[ ! -f "$ANDROID_ZIP" ]]; then
+        if [[ ! -f "$ANDROID_ZIP" || ( -f "$DAILY_SEED_SRC" && "$DAILY_SEED_SRC" -nt "$ANDROID_ZIP" ) ]]; then
             pack_android_zip
         fi
         exit 0
@@ -126,6 +137,7 @@ fi
 if [[ -f "$OPENCC_LIC_SRC" ]]; then
     cp "$OPENCC_LIC_SRC" "$STAGE/OPENCC-LICENSE"
 fi
+sync_seed_packs "$STAGE"
 printf '%s\n' "$DATA_SHA256" > "$STAGE/.source.sha256"
 
 mkdir -p "$(dirname "$OUT_DIR")"

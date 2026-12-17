@@ -129,6 +129,12 @@ pub fn seed_manifest() -> DictManifest {
         updated_at: String::new(),
         last_category_added_at: String::new(),
         packs: vec![
+            mk(
+                "daily_chat",
+                "日常口语与常用语",
+                "日常聊天回应、生活出行、外卖网购、数码软件与职场沟通高频口语短语",
+                true,
+            ),
             mk("hotwords", "网络热词与新词", "近期流行网络热词、AI 与科技新词，每周自动整理", true),
             mk("tech_it", "科技与开发", "计算机、软件工程、互联网与开发常用术语", false),
             mk("finance", "财经与商业", "金融、证券、财会与商业职场高频词汇", false),
@@ -141,15 +147,96 @@ pub fn seed_manifest() -> DictManifest {
 }
 
 pub fn load_cached_manifest() -> DictManifest {
+    let seed = seed_manifest();
     let path = cached_manifest_path();
     if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(m) = serde_json::from_str::<DictManifest>(&raw) {
+        if let Ok(mut m) = serde_json::from_str::<DictManifest>(&raw) {
             if !m.packs.is_empty() {
+                // 补齐本地内置清单新增的默认分类，避免云端清单尚未刷新前界面不可见
+                let existing: HashSet<String> = m.packs.iter().map(|p| p.id.clone()).collect();
+                let mut missing: Vec<DictPackMeta> = seed
+                    .packs
+                    .into_iter()
+                    .filter(|p| !existing.contains(&p.id))
+                    .collect();
+                if !missing.is_empty() {
+                    missing.extend(m.packs);
+                    m.packs = missing;
+                }
                 return m;
             }
         }
     }
-    seed_manifest()
+    seed
+}
+
+fn find_bundled_seed_pack(pack_id: &str) -> Option<PathBuf> {
+    let safe: String = pack_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let file_name = format!("{safe}.tsv");
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("wowtype-data").join("seed-packs").join(&file_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for rel in [
+        format!("desktop/runtime/wowtype-data/seed-packs/{file_name}"),
+        format!("runtime/wowtype-data/seed-packs/{file_name}"),
+    ] {
+        let p = PathBuf::from(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 首次启动或升级后，将安装包随带的预置分类词库（如 `daily_chat`）初始化到本地 `packs/` 目录，
+/// 仅在目标文件尚不存在时复制，绝不覆盖后续云端热更新下载的新版本；随后立即重建并热重载 `extra_dicts.tsv`。
+pub fn ensure_bundled_seed_packs(state: &Arc<AppState>) {
+    let seed = seed_manifest();
+    let enabled_ids = {
+        let mut cfg = state.config.write().unwrap();
+        if merge_discovered_categories(&mut cfg, &seed) {
+            let _ = cfg.save_atomic(&state.config_path);
+        }
+        cfg.enabled_dict_packs.clone()
+    };
+
+    let mut seeded_any = false;
+    for id in &enabled_ids {
+        let dst = pack_file_path(id);
+        if !dst.is_file() {
+            if let Some(src) = find_bundled_seed_pack(id) {
+                if let Ok(bytes) = fs::read(&src) {
+                    if write_atomic(&dst, &bytes).is_ok() {
+                        seeded_any = true;
+                        state.log(format!("已初始化预置分类词库：{id}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let need_rebuild = seeded_any
+        || state
+            .builtin_ime
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|h| !h.wowtype_dir().join("extra_dicts.tsv").is_file());
+    if need_rebuild {
+        if let Ok(loaded) = rebuild_active_extra_dicts(state) {
+            if loaded > 0 {
+                state.log(format!("启动已载入分类词库：{loaded} 条扩展词"));
+            }
+        }
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {

@@ -94,7 +94,9 @@ mod win_impl {
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-    use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT,
+    };
     use windows::Win32::Graphics::DirectWrite::{
         DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
@@ -423,11 +425,10 @@ mod win_impl {
 
             let has_preedit = !ev.context.preedit.is_empty();
             let has_cands = !ev.context.candidates.is_empty();
-            let is_expanded_multi = horizontal
-                && has_cands
-                && ev.context.page_no > 0
-                && !ev.context.expanded_rows.is_empty();
-            let show_pager = has_cands && (ev.context.page_no > 0 || !ev.context.is_last_page);
+            let is_expanded_multi =
+                horizontal && has_cands && !ev.context.expanded_rows.is_empty();
+            let show_pager =
+                has_cands && (ev.context.page_no > 0 || !ev.context.is_last_page || is_expanded_multi);
 
             let pre_measured = if has_preedit {
                 measure_text(&self.d2d.dwrite_factory, &fmt_pre, &ev.context.preedit)
@@ -443,9 +444,15 @@ mod win_impl {
             };
             let pre_w = pre_measured.as_ref().map(|(w, _, _)| *w + 26.0).unwrap_or(0.0);
 
+            // 固定序号子列宽度（所有行共用该左缩进，保证文字垂直严格左对齐）
+            let digit_sample_w = measure_text(&self.d2d.dwrite_factory, &fmt_label, "8")
+                .map(|(w, _, _)| w)
+                .unwrap_or(9.0);
+            let num_col_w = (digit_sample_w + 6.0).max(16.0);
+            let cell_pad_x = 8.0f32;
+
             struct MeasuredCand {
                 label: String,
-                label_w: f32,
                 label_h: f32,
                 label_layout: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
                 text_w: f32,
@@ -455,6 +462,8 @@ mod win_impl {
                 pill_w: f32,
                 pill_h: f32,
                 col: usize,
+                col_start: usize,
+                col_span: usize,
                 hit_idx: usize,
             }
 
@@ -462,13 +471,14 @@ mod win_impl {
                 page_no: usize,
                 is_active: bool,
                 items: Vec<MeasuredCand>,
-                row_w: f32,
                 row_h: f32,
-                band_rect: D2D_RECT_F,
+                row_top: f32,
             }
 
             let mut measured_cands: Vec<MeasuredCand> = Vec::new();
             let mut measured_rows: Vec<MeasuredRow> = Vec::new();
+            let mut grid_cols = ev.context.page_size.clamp(3, 9);
+            let mut grid_req_col_w = (font_sz * 3.8).max(58.0);
             let page_ind_measured = if is_expanded_multi {
                 let total_p = ev.context.total_pages.max(ev.context.page_no + 1);
                 let ind_str = format!("{}/{}", ev.context.page_no + 1, total_p);
@@ -481,6 +491,7 @@ mod win_impl {
                 for row in &ev.context.expanded_rows {
                     let is_active = row.page_no == ev.context.page_no;
                     let mut items: Vec<MeasuredCand> = Vec::with_capacity(row.candidates.len());
+                    let mut fallback_col = 0usize;
                     for (col, cand) in row.candidates.iter().enumerate() {
                         let Some((tw, th, tl)) =
                             measure_text(&self.d2d.dwrite_factory, &fmt_cand, &cand.text)
@@ -493,49 +504,59 @@ mod win_impl {
                             None
                         };
                         let cw = comment.as_ref().map(|(w, _, _)| *w + 4.0).unwrap_or(0.0);
-                        let (lbl, lw, lh, ll, pill_w) = if is_active {
+                        let c_span = if cand.col_span > 0 { cand.col_span } else { 1 };
+                        let c_start = if cand.col_span > 0 {
+                            cand.col_start
+                        } else {
+                            let s = fallback_col;
+                            fallback_col += 1;
+                            s
+                        };
+                        grid_cols = grid_cols.max(c_start + c_span);
+
+                        let (lbl, lh, ll) = if is_active {
                             let lstr = row
                                 .select_labels
                                 .get(col)
                                 .filter(|s| !s.is_empty())
                                 .cloned()
                                 .unwrap_or_else(|| format!("{}", col + 1));
-                            if let Some((w, h, lay)) =
+                            if let Some((_, h, lay)) =
                                 measure_text(&self.d2d.dwrite_factory, &fmt_label, &lstr)
                             {
-                                (lstr, w, h, Some(lay), (8.0 + w + 4.0 + tw + cw + 8.0).max(38.0))
+                                (lstr, h, Some(lay))
                             } else {
-                                (String::new(), 0.0, 0.0, None, (10.0 + tw + cw + 10.0).max(34.0))
+                                (String::new(), 0.0, None)
                             }
                         } else {
-                            (String::new(), 0.0, 0.0, None, (10.0 + tw + cw + 10.0).max(34.0))
+                            (String::new(), 0.0, None)
                         };
+                        let req_cell_w = cell_pad_x + num_col_w + tw + cw + cell_pad_x + 4.0;
+                        grid_req_col_w = grid_req_col_w.max(req_cell_w / (c_span as f32));
                         let pill_h = (th.max(lh) + 8.0).max(28.0);
                         items.push(MeasuredCand {
                             label: lbl,
-                            label_w: lw,
                             label_h: lh,
                             label_layout: ll,
                             text_w: tw,
                             text_h: th,
                             text_layout: tl,
                             comment,
-                            pill_w,
+                            pill_w: req_cell_w,
                             pill_h,
                             col,
+                            col_start: c_start,
+                            col_span: c_span,
                             hit_idx: 0,
                         });
                     }
-                    let items_w: f32 = items.iter().map(|c| c.pill_w).sum::<f32>()
-                        + (items.len().saturating_sub(1) as f32) * 4.0;
                     let max_h = items.iter().map(|c| c.pill_h).fold(28.0f32, f32::max);
                     measured_rows.push(MeasuredRow {
                         page_no: row.page_no,
                         is_active,
                         items,
-                        row_w: 22.0 + items_w + 10.0,
-                        row_h: max_h + 6.0,
-                        band_rect: D2D_RECT_F::default(),
+                        row_h: max_h + 8.0,
+                        row_top: 0.0,
                     });
                 }
             } else {
@@ -548,7 +569,7 @@ mod win_impl {
                         .filter(|s| !s.is_empty())
                         .cloned()
                         .unwrap_or_else(|| format!("{}", idx + 1));
-                    let Some((lw, lh, ll)) =
+                    let Some((_, lh, ll)) =
                         measure_text(&self.d2d.dwrite_factory, &fmt_label, &lbl)
                     else {
                         continue;
@@ -564,11 +585,10 @@ mod win_impl {
                         None
                     };
                     let cw = comment.as_ref().map(|(w, _, _)| *w + 4.0).unwrap_or(0.0);
-                    let pill_w = (8.0 + lw + 4.0 + tw + cw + 8.0).max(38.0);
+                    let pill_w = (cell_pad_x + num_col_w + tw + cw + cell_pad_x).max(40.0);
                     let pill_h = (th.max(lh) + 10.0).max(30.0);
                     measured_cands.push(MeasuredCand {
                         label: lbl,
-                        label_w: lw,
                         label_h: lh,
                         label_layout: Some(ll),
                         text_w: tw,
@@ -578,11 +598,17 @@ mod win_impl {
                         pill_w,
                         pill_h,
                         col: idx,
+                        col_start: cand.col_start,
+                        col_span: cand.col_span.max(1),
                         hit_idx: idx,
                     });
                 }
             }
 
+            let show_scrollbar =
+                is_expanded_multi && ev.context.total_pages > measured_rows.len().max(1);
+            let scrollbar_gutter = if show_scrollbar { 10.0 } else { 0.0 };
+            let grid_side_pad = 6.0f32;
             let pager_w = if show_pager { 52.0 } else { 0.0 };
             let header_min_w = if is_expanded_multi {
                 let ind_w = page_ind_measured.as_ref().map(|(w, _, _)| *w + 10.0).unwrap_or(0.0);
@@ -593,13 +619,11 @@ mod win_impl {
             let (cand_area_w, cand_area_h) = if !has_cands {
                 (0.0, 0.0)
             } else if is_expanded_multi {
-                let max_row_w = measured_rows
-                    .iter()
-                    .map(|r| r.row_w)
-                    .fold(168.0f32, f32::max);
-                let rows_h: f32 = measured_rows.iter().map(|r| r.row_h).sum::<f32>()
-                    + (measured_rows.len().saturating_sub(1) as f32) * 3.0;
-                (max_row_w, rows_h + 12.0)
+                let grid_w = grid_side_pad * 2.0
+                    + (grid_cols as f32) * grid_req_col_w
+                    + scrollbar_gutter;
+                let rows_h: f32 = measured_rows.iter().map(|r| r.row_h).sum::<f32>();
+                (grid_w.max(220.0), rows_h + 8.0)
             } else if horizontal {
                 let items_w: f32 = measured_cands.iter().map(|c| c.pill_w).sum::<f32>()
                     + (measured_cands.len().saturating_sub(1) as f32) * 4.0;
@@ -645,7 +669,7 @@ mod win_impl {
             self.cand_hits.clear();
             self.prev_rect = None;
             self.next_rect = None;
-            let cand_top = SHADOW_PAD + pre_row_h + 6.0;
+            let cand_top = SHADOW_PAD + pre_row_h + if is_expanded_multi { 4.0 } else { 6.0 };
             if has_cands {
                 if is_expanded_multi {
                     if show_pager {
@@ -664,22 +688,22 @@ mod win_impl {
                             bottom: py + 24.0,
                         });
                     }
+                    let grid_left = SHADOW_PAD + grid_side_pad;
+                    let col_w = ((card_w - grid_side_pad * 2.0 - scrollbar_gutter)
+                        / (grid_cols as f32))
+                        .max(16.0);
                     let mut y = cand_top;
                     for row in &mut measured_rows {
-                        row.band_rect = D2D_RECT_F {
-                            left: SHADOW_PAD + 6.0,
-                            top: y,
-                            right: SHADOW_PAD + card_w - 6.0,
-                            bottom: y + row.row_h,
-                        };
-                        let mut x = SHADOW_PAD + 14.0;
+                        row.row_top = y;
                         for item in &mut row.items {
-                            let pill_top = y + (row.row_h - item.pill_h) * 0.5;
+                            let cell_left = grid_left + (item.col_start as f32) * col_w;
+                            let cell_right =
+                                grid_left + ((item.col_start + item.col_span) as f32) * col_w;
                             let r = D2D_RECT_F {
-                                left: x,
-                                top: pill_top,
-                                right: x + item.pill_w,
-                                bottom: pill_top + item.pill_h,
+                                left: cell_left + 2.0,
+                                top: y + 3.0,
+                                right: (cell_right - 2.0).max(cell_left + 16.0),
+                                bottom: y + row.row_h - 3.0,
                             };
                             let hit_idx = self.cand_hits.len();
                             item.hit_idx = hit_idx;
@@ -689,9 +713,8 @@ mod win_impl {
                                 label: item.label.clone(),
                                 rect: r,
                             });
-                            x += item.pill_w + 4.0;
                         }
-                        y += row.row_h + 3.0;
+                        y += row.row_h;
                     }
                 } else if horizontal {
                     let mut x = SHADOW_PAD + 8.0;
@@ -706,7 +729,7 @@ mod win_impl {
                         item.hit_idx = hit_idx;
                         self.cand_hits.push(CandHitRegion {
                             page_no: ev.context.page_no,
-                            index: idx,
+                            index: item.col,
                             label: item.label.clone(),
                             rect: r,
                         });
@@ -741,7 +764,7 @@ mod win_impl {
                         item.hit_idx = hit_idx;
                         self.cand_hits.push(CandHitRegion {
                             page_no: ev.context.page_no,
-                            index: idx,
+                            index: item.col,
                             label: item.label.clone(),
                             rect: r,
                         });
@@ -768,7 +791,7 @@ mod win_impl {
 
             let hover = self.cand_hover;
             let hi_idx = ev.context.highlighted_index;
-            let has_prev = ev.context.page_no > 0;
+            let has_prev = ev.context.page_no > 0 || is_expanded_multi;
             let has_next = !ev.context.is_last_page;
             let prev_rect = self.prev_rect;
             let next_rect = self.next_rect;
@@ -797,10 +820,34 @@ mod win_impl {
                 |rt, _dw| {
                     draw_card_with_shadow(rt, card_rect, theme.corner_radius_px as f32, &theme);
 
-                    // 1. 预编辑栏 + 品牌色竖光标（展开态同时在右上角显示页码与翻页箭头）
+                    // 1. 预编辑栏 + 品牌色竖光标（展开态同时在右上角显示页码与翻页箭头，预编辑超长时裁剪防重叠）
                     if let Some((_, pre_h, ref pre_layout)) = pre_measured {
                         let px = card_rect.left + 12.0;
                         let py = card_rect.top + (pre_row_h - pre_h) * 0.5;
+                        let pre_right_limit = if is_expanded_multi {
+                            let ind_w = page_ind_measured
+                                .as_ref()
+                                .map(|(w, _, _)| *w + 12.0)
+                                .unwrap_or(0.0);
+                            prev_rect
+                                .map(|pr| pr.left - ind_w - 6.0)
+                                .unwrap_or(card_rect.right - 10.0)
+                        } else {
+                            card_rect.right - 10.0
+                        }
+                        .max(px + 20.0);
+                        let pre_clip = D2D_RECT_F {
+                            left: card_rect.left + 6.0,
+                            top: card_rect.top,
+                            right: pre_right_limit,
+                            bottom: card_rect.top + pre_row_h,
+                        };
+                        unsafe {
+                            rt.PushAxisAlignedClip(
+                                &pre_clip,
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            );
+                        }
                         draw_layout(rt, px, py, pre_layout, theme.text_primary_argb);
 
                         let mut cx = 0.0f32;
@@ -825,6 +872,7 @@ mod win_impl {
                                     );
                                 }
                             }
+                            rt.PopAxisAlignedClip();
                         }
                     }
 
@@ -861,38 +909,26 @@ mod win_impl {
                         }
                     }
 
-                    // 2. 候选词胶囊（多行展开态 vs 单行/竖排态）
+                    // 2. 候选词（微信风格多行对齐网格 vs 单行/竖排态）
                     if is_expanded_multi {
-                        let active_row_bg = if theme.is_dark {
-                            (0x2E << 24) | (theme.accent_argb & 0x00FF_FFFF)
-                        } else {
-                            (0x18 << 24) | (theme.accent_argb & 0x00FF_FFFF)
-                        };
-                        for row in &measured_rows {
-                            if row.is_active {
-                                if let Some(rb) = make_brush(rt, active_row_bg) {
-                                    let rr = D2D1_ROUNDED_RECT {
-                                        rect: row.band_rect,
-                                        radiusX: 8.0,
-                                        radiusY: 8.0,
-                                    };
+                        for (row_idx, row) in measured_rows.iter().enumerate() {
+                            // 行间细分割线（微信风格）
+                            if row_idx > 0 {
+                                if let Some(div_b) = make_brush(rt, theme.divider_argb()) {
                                     unsafe {
-                                        rt.FillRoundedRectangle(&rr, &rb);
-                                    }
-                                }
-                                if let Some(ab) = make_brush(rt, theme.accent_argb) {
-                                    let bar = D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: row.band_rect.left + 1.0,
-                                            top: row.band_rect.top + 5.0,
-                                            right: row.band_rect.left + 4.0,
-                                            bottom: row.band_rect.bottom - 5.0,
-                                        },
-                                        radiusX: 1.5,
-                                        radiusY: 1.5,
-                                    };
-                                    unsafe {
-                                        rt.FillRoundedRectangle(&bar, &ab);
+                                        rt.DrawLine(
+                                            Vector2 {
+                                                X: card_rect.left + 8.0,
+                                                Y: row.row_top,
+                                            },
+                                            Vector2 {
+                                                X: card_rect.right - 8.0 - scrollbar_gutter,
+                                                Y: row.row_top,
+                                            },
+                                            &div_b,
+                                            0.8,
+                                            None,
+                                        );
                                     }
                                 }
                             }
@@ -900,6 +936,7 @@ mod win_impl {
                                 let Some(&rect) = hit_rects.get(item.hit_idx) else {
                                     continue;
                                 };
+                                // 只有当前选中项显示背景色（整行不额外加背景色或左侧色条）
                                 let is_hi = row.is_active && item.col == hi_idx;
                                 let is_hov =
                                     hover == CandHit::Candidate(item.hit_idx) && !is_hi;
@@ -944,37 +981,81 @@ mod win_impl {
                                 };
 
                                 let item_h = rect.bottom - rect.top;
-                                let mut tx = if item.label_layout.is_some() {
-                                    rect.left + 8.0
-                                } else {
-                                    rect.left + 10.0
+                                let text_clip = D2D_RECT_F {
+                                    left: rect.left,
+                                    top: rect.top,
+                                    right: (rect.right - cell_pad_x * 0.5).max(rect.left + 8.0),
+                                    bottom: rect.bottom,
                                 };
+                                unsafe {
+                                    rt.PushAxisAlignedClip(
+                                        &text_clip,
+                                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                    );
+                                }
+                                // 仅选中行绘制序号，序号占固定左子列；文字统一从固定缩进位置起笔，保持各行严格左对齐
                                 if let Some(ref ll) = item.label_layout {
                                     draw_layout(
                                         rt,
-                                        tx,
+                                        rect.left + cell_pad_x,
                                         rect.top + (item_h - item.label_h) * 0.5,
                                         ll,
                                         lbl_color,
                                     );
-                                    tx += item.label_w + 4.0;
                                 }
+                                let text_x = rect.left + cell_pad_x + num_col_w;
                                 draw_layout(
                                     rt,
-                                    tx,
+                                    text_x,
                                     rect.top + (item_h - item.text_h) * 0.5,
                                     &item.text_layout,
                                     txt_color,
                                 );
                                 if let Some((_, ch, ref cl)) = item.comment {
-                                    tx += item.text_w + 4.0;
                                     draw_layout(
                                         rt,
-                                        tx,
+                                        text_x + item.text_w + 4.0,
                                         rect.top + (item_h - ch) * 0.5,
                                         cl,
                                         cmt_color,
                                     );
+                                }
+                                unsafe {
+                                    rt.PopAxisAlignedClip();
+                                }
+                            }
+                        }
+
+                        // 右侧细滚动条指示器（多于 5 行时显示）
+                        if show_scrollbar {
+                            let track_top = cand_top + 4.0;
+                            let track_bottom = (card_rect.bottom - 6.0).max(track_top + 20.0);
+                            let track_h = track_bottom - track_top;
+                            let vis_rows = measured_rows.len().max(1) as f32;
+                            let tot_rows = ev.context.total_pages.max(measured_rows.len()).max(1) as f32;
+                            let thumb_h = (track_h * (vis_rows / tot_rows)).clamp(18.0, track_h);
+                            let max_scroll = (tot_rows - vis_rows).max(1.0);
+                            let ratio = (ev.context.expanded_view_start as f32 / max_scroll).clamp(0.0, 1.0);
+                            let thumb_top = track_top + (track_h - thumb_h) * ratio;
+                            let thumb_color = if theme.is_dark {
+                                0x48FF_FFFFu32
+                            } else {
+                                0x3800_0000u32
+                            };
+                            if let Some(sb) = make_brush(rt, thumb_color) {
+                                let thumb_rect = D2D_RECT_F {
+                                    left: card_rect.right - 7.5,
+                                    top: thumb_top,
+                                    right: card_rect.right - 3.5,
+                                    bottom: thumb_top + thumb_h,
+                                };
+                                let rr = D2D1_ROUNDED_RECT {
+                                    rect: thumb_rect,
+                                    radiusX: 2.0,
+                                    radiusY: 2.0,
+                                };
+                                unsafe {
+                                    rt.FillRoundedRectangle(&rr, &sb);
                                 }
                             }
                         }
@@ -1025,30 +1106,28 @@ mod win_impl {
                                 theme.comment_argb()
                             };
 
-                            let mut tx = rect.left + 8.0;
                             let item_h = rect.bottom - rect.top;
                             if let Some(ref ll) = item.label_layout {
                                 draw_layout(
                                     rt,
-                                    tx,
+                                    rect.left + cell_pad_x,
                                     rect.top + (item_h - item.label_h) * 0.5,
                                     ll,
                                     lbl_color,
                                 );
-                                tx += item.label_w + 4.0;
                             }
+                            let text_x = rect.left + cell_pad_x + num_col_w;
                             draw_layout(
                                 rt,
-                                tx,
+                                text_x,
                                 rect.top + (item_h - item.text_h) * 0.5,
                                 &item.text_layout,
                                 txt_color,
                             );
                             if let Some((_, ch, ref cl)) = item.comment {
-                                tx += item.text_w + 4.0;
                                 draw_layout(
                                     rt,
-                                    tx,
+                                    text_x + item.text_w + 4.0,
                                     rect.top + (item_h - ch) * 0.5,
                                     cl,
                                     cmt_color,
@@ -1939,7 +2018,10 @@ mod win_impl {
                                     });
                                 }
                             }
-                            CandHit::PrevPage if ev.context.page_no > 0 => {
+                            CandHit::PrevPage
+                                if ev.context.page_no > 0
+                                    || !ev.context.expanded_rows.is_empty() =>
+                            {
                                 send_cmd(ImeUiCommand::ChangePage {
                                     session_id: ev.session_id,
                                     backward: true,
@@ -1983,7 +2065,9 @@ mod win_impl {
                 UI_STATE.with(|cell| {
                     if let Some(ref st) = *cell.borrow() {
                         if let Some(ref ev) = st.last_event {
-                            if delta > 0 && ev.context.page_no > 0 {
+                            if delta > 0
+                                && (ev.context.page_no > 0 || !ev.context.expanded_rows.is_empty())
+                            {
                                 send_cmd(ImeUiCommand::ChangePage {
                                     session_id: ev.session_id,
                                     backward: true,

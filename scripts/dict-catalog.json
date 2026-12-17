@@ -11,6 +11,20 @@
   },
   "categories": [
     {
+      "id": "daily_chat",
+      "name": "日常口语与常用语",
+      "description": "日常聊天回应、生活出行、外卖网购、数码软件与职场沟通高频口语短语",
+      "defaultEnabled": true,
+      "maxWords": 5000,
+      "sources": [
+        {
+          "format": "local_tsv",
+          "path": "scripts/daily-colloquial.tsv",
+          "defaultFreq": 24000
+        }
+      ]
+    },
+    {
       "id": "hotwords",
       "name": "网络热词与新词",
       "description": "近期流行网络热词、AI 与科技新词，每周自动整理",

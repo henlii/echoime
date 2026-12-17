@@ -3,7 +3,7 @@
 
 #define MyAppName "EchoIME 输入法"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.15"
+  #define MyAppVersion "0.4.16"
 #endif
 #ifndef TsfSrcSha
   #define TsfSrcSha ""
@@ -29,6 +29,8 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+CloseApplicationsFilter=echoime-companion.exe
+RestartApplications=no
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
@@ -67,12 +69,12 @@ Root: HKCU; Subkey: "Software\Classes\*\shell\EchoIMESendFile\command"; ValueTyp
 Root: HKCU; Subkey: "Software\Classes\*\shell\EchoIMESendFile"; Flags: uninsdeletekey dontcreatekey
 
 [Run]
-Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\echoime-tsf-x64.dll"""; Flags: runhidden waituntilterminated; Tasks: registerime
-Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""{app}\echoime-tsf-x86.dll"""; Flags: runhidden waituntilterminated; Tasks: registerime
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\echoime-tsf-x64.dll"""; Flags: runhidden waituntilterminated; Tasks: registerime; Check: NeedRegisterTsf64
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""{app}\echoime-tsf-x86.dll"""; Flags: runhidden waituntilterminated; Tasks: registerime; Check: NeedRegisterTsf86
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""EchoIME Direct Transfer"""; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""EchoIME Direct Transfer"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes"; Flags: runhidden waituntilterminated
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--open-ui"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--after-update"; Flags: nowait skipifnotsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:GetInteractiveRunParams}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:GetSilentRunParams}"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "KillEchoIme"
@@ -82,9 +84,15 @@ Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\echoime-tsf-x64.dll""
 Filename: "{syswow64}\regsvr32.exe"; Parameters: "/u /s ""{app}\echoime-tsf-x86.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregTsf32"
 
 [Code]
+const
+  ECHOIME_CLSID = '{E7B4A912-3C8E-4F21-9A5D-6E1F8C2B4D10}';
+  ECHOIME_PROFILE_GUID = '{4A2D8E65-7B19-4C3A-8E0F-1D9C5B7A3E21}';
+
 var
   Tsf64NeedsCopy: Boolean;
   Tsf86NeedsCopy: Boolean;
+  Tsf64NeedsRegister: Boolean;
+  Tsf86NeedsRegister: Boolean;
 
 function ReadTrimmedSha(const Path: String): String;
 var
@@ -95,16 +103,37 @@ begin
     Result := Lowercase(Trim(String(Raw)));
 end;
 
+function IsTsfRegistered(RootKey: Integer; const ExpectedDllPath: String): Boolean;
+var
+  RegisteredPath: String;
+  InprocKey, TipProfileKey: String;
+begin
+  Result := False;
+  InprocKey := 'SOFTWARE\Classes\CLSID\' + ECHOIME_CLSID + '\InprocServer32';
+  if not RegQueryStringValue(RootKey, InprocKey, '', RegisteredPath) then
+    Exit;
+  if CompareText(RemoveQuotes(Trim(RegisteredPath)), RemoveQuotes(Trim(ExpectedDllPath))) <> 0 then
+    Exit;
+  TipProfileKey := 'SOFTWARE\Microsoft\CTF\TIP\' + ECHOIME_CLSID + '\LanguageProfile\0x00000804\' + ECHOIME_PROFILE_GUID;
+  if not RegKeyExists(HKLM64, TipProfileKey) then
+    Exit;
+  Result := True;
+end;
+
 procedure ComputeTsfUpdateFlags;
 var
-  Expected, Installed: String;
+  Expected, Installed, Dll64Path, Dll86Path: String;
   Changed: Boolean;
 begin
   Expected := Lowercase(Trim('{#TsfSrcSha}'));
   Installed := ReadTrimmedSha(ExpandConstant('{app}\tsf.sha256'));
   Changed := (Expected = '') or (Installed <> Expected);
-  Tsf64NeedsCopy := Changed or (not FileExists(ExpandConstant('{app}\echoime-tsf-x64.dll')));
-  Tsf86NeedsCopy := Changed or (not FileExists(ExpandConstant('{app}\echoime-tsf-x86.dll')));
+  Dll64Path := ExpandConstant('{app}\echoime-tsf-x64.dll');
+  Dll86Path := ExpandConstant('{app}\echoime-tsf-x86.dll');
+  Tsf64NeedsCopy := Changed or (not FileExists(Dll64Path));
+  Tsf86NeedsCopy := Changed or (not FileExists(Dll86Path));
+  Tsf64NeedsRegister := Tsf64NeedsCopy or (not IsTsfRegistered(HKLM64, Dll64Path));
+  Tsf86NeedsRegister := Tsf86NeedsCopy or (not IsTsfRegistered(HKLM32, Dll86Path));
 end;
 
 function NeedCopyTsf64: Boolean;
@@ -115,6 +144,32 @@ end;
 function NeedCopyTsf86: Boolean;
 begin
   Result := Tsf86NeedsCopy;
+end;
+
+function NeedRegisterTsf64: Boolean;
+begin
+  Result := Tsf64NeedsRegister;
+end;
+
+function NeedRegisterTsf86: Boolean;
+begin
+  Result := Tsf86NeedsRegister;
+end;
+
+function GetInteractiveRunParams(Param: String): String;
+begin
+  if WizardIsTaskSelected('registerime') then
+    Result := '--open-ui --activate-ime'
+  else
+    Result := '--open-ui';
+end;
+
+function GetSilentRunParams(Param: String): String;
+begin
+  if WizardIsTaskSelected('registerime') then
+    Result := '--after-update --activate-ime'
+  else
+    Result := '--after-update';
 end;
 
 function NeedWriteTsfSha: Boolean;
@@ -179,6 +234,12 @@ begin
     Exec('schtasks.exe', '/Create /F /TN "EchoIME_AutoUpdate" /XML "' + XmlPath + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     DeleteFile(XmlPath);
   end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  ComputeTsfUpdateFlags;
+  Result := '';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

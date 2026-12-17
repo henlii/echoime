@@ -42,6 +42,10 @@ rm -rf "$STAGE_DIR/rime.dll" "$STAGE_DIR/rime-ice.zip" "$STAGE_DIR/rime-data" "$
 cp "$DESKTOP_DIR/target/x86_64-pc-windows-gnu/release/echoime-companion.exe" "$STAGE_DIR/"
 cp "$DESKTOP_DIR/runtime/WebView2Loader.dll" "$STAGE_DIR/"
 cp -r "$DESKTOP_DIR/runtime/wowtype-data" "$STAGE_DIR/wowtype-data"
+if [ -f "$ROOT_DIR/scripts/daily-colloquial.tsv" ]; then
+    mkdir -p "$STAGE_DIR/wowtype-data/seed-packs"
+    cp "$ROOT_DIR/scripts/daily-colloquial.tsv" "$STAGE_DIR/wowtype-data/seed-packs/daily_chat.tsv"
+fi
 cp "$DESKTOP_DIR/tsf/build/echoime-tsf-x64.dll" "$STAGE_DIR/"
 cp "$DESKTOP_DIR/tsf/build/echoime-tsf-x86.dll" "$STAGE_DIR/"
 cp "$DESKTOP_DIR/assets/echoime.ico" "$STAGE_DIR/"

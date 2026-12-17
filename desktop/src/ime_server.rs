@@ -366,6 +366,11 @@ fn handle_ime_ui_commands(
                     {
                         continue;
                     }
+                    // jump_to_page 已把 grid_cursor 与 Session 光标定位到目标候选，发 VK_SPACE 直接上屏，
+                    // 兼容变长跨列网格与 v 模式计算器（避免数字键拼进算式）
+                    drop(guard);
+                    platform::send_single_vk(0x20);
+                    continue;
                 }
                 let select_vk = if label.is_empty() {
                     if index < 9 {

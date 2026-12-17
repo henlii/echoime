@@ -107,11 +107,11 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         )
         val enabledDictPacksJson = string(
             "echo_dict_enabled_packs",
-            "[\"hotwords\"]"
+            "[\"daily_chat\",\"hotwords\"]"
         )
         val knownDictPacksJson = string(
             "echo_dict_known_packs",
-            "[\"hotwords\"]"
+            "[\"daily_chat\",\"hotwords\"]"
         )
         val lastDictCheckMs = string(
             "echo_dict_last_dict_check_ms",

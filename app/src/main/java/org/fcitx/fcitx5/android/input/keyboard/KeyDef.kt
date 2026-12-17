@@ -64,7 +64,8 @@ open class KeyDef(
             viewId: Int = -1,
             val altOnTop: Boolean = false,
             val altTopCentered: Boolean = false,
-            val altDiagonal: Boolean = false
+            val altDiagonal: Boolean = false,
+            val literalAltText: Boolean = false
         ) : Text(displayText, textSize, textStyle, percentWidth, variant, border, margin, viewId)
 
         class Image(
@@ -132,6 +133,7 @@ open class KeyDef(
         class AltPreview(
             content: String,
             val alternative: String,
+            val transformAlternative: Boolean = true,
             val swipeUpContent: String? = null,
             val transformSwipeUp: Boolean = true,
             val swipeDownContent: String? = null,

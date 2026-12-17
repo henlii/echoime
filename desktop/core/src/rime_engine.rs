@@ -34,6 +34,14 @@ pub trait ImeBackend {
     fn clear_composition(&mut self, session_id: u64) -> KeyProcessOutput;
     fn select_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput;
     fn delete_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput;
+    fn delete_candidate_on_page(
+        &mut self,
+        session_id: u64,
+        _page_no: usize,
+        index: usize,
+    ) -> KeyProcessOutput {
+        self.delete_candidate(session_id, index)
+    }
     fn highlight_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput;
     fn change_page(&mut self, session_id: u64, backward: bool) -> KeyProcessOutput;
     fn set_option(&mut self, session_id: u64, option: &str, value: bool) -> (ImeContext, ImeStatus);
@@ -59,6 +67,7 @@ pub struct IpcRouter<B: ImeBackend> {
     last_status: HashMap<u64, ImeStatus>,
     fallback_ascii_mode: bool,
     fallback_simplified: bool,
+    fallback_caps_lock: Option<bool>,
     emoji_enabled: bool,
     auto_space_cn_en: bool,
     last_committed_char: HashMap<u64, char>,
@@ -110,6 +119,7 @@ impl<B: ImeBackend> IpcRouter<B> {
             last_status: HashMap::new(),
             fallback_ascii_mode: false,
             fallback_simplified: true,
+            fallback_caps_lock: None,
             emoji_enabled: true,
             auto_space_cn_en: false,
             last_committed_char: HashMap::new(),
@@ -156,7 +166,8 @@ impl<B: ImeBackend> IpcRouter<B> {
             self.per_app_ascii.insert(key, cur);
             return None;
         };
-        let (context, status) = self.backend.set_option(session_id, "ascii_mode", target_ascii);
+        let (context, mut status) = self.backend.set_option(session_id, "ascii_mode", target_ascii);
+        status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
         self.last_status.insert(session_id, status.clone());
         self.fallback_ascii_mode = status.is_ascii_mode;
         let caret = self.carets.get(&session_id).copied().unwrap_or_default();
@@ -171,13 +182,18 @@ impl<B: ImeBackend> IpcRouter<B> {
         })
     }
 
-    /// 删除当前候选页第 `index` 项的用户自造词/调频记录，并刷新候选列表。
+    /// 删除指定候选页（或当前页）第 `index` 项的用户自造词/调频记录，并刷新候选列表。
     pub fn delete_candidate_on_current_page(
         &mut self,
         session_id: u64,
+        page_no: Option<usize>,
         index: usize,
     ) -> Option<UiRenderEvent> {
-        let out = self.backend.delete_candidate(session_id, index);
+        let mut out = match page_no {
+            Some(p) => self.backend.delete_candidate_on_page(session_id, p, index),
+            None => self.backend.delete_candidate(session_id, index),
+        };
+        out.status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
         self.last_status.insert(session_id, out.status.clone());
         let caret = self.carets.get(&session_id).copied().unwrap_or_default();
         Some(UiRenderEvent {
@@ -241,16 +257,30 @@ impl<B: ImeBackend> IpcRouter<B> {
         self.fallback_ascii_mode
     }
 
-    fn detect_mode_badge(&mut self, session_id: u64, new_status: &ImeStatus) -> Option<String> {
-        let badge = self.last_status.get(&session_id).and_then(|prev| {
-            if prev.is_ascii_mode != new_status.is_ascii_mode {
-                Some(if new_status.is_ascii_mode { "英" } else { "中" }.to_string())
-            } else if prev.is_simplified != new_status.is_simplified {
-                Some(if new_status.is_simplified { "简" } else { "繁" }.to_string())
+    fn detect_mode_badge(
+        &mut self,
+        session_id: u64,
+        new_status: &ImeStatus,
+        is_caps_down: bool,
+    ) -> Option<String> {
+        let caps_changed = is_caps_down && self.fallback_caps_lock != Some(new_status.is_caps_lock);
+        let badge = if caps_changed {
+            if new_status.is_caps_lock {
+                Some("大写".to_string())
             } else {
-                None
+                Some(if new_status.is_ascii_mode { "英" } else { "中" }.to_string())
             }
-        });
+        } else {
+            self.last_status.get(&session_id).and_then(|prev| {
+                if prev.is_ascii_mode != new_status.is_ascii_mode {
+                    Some(if new_status.is_ascii_mode { "英" } else { "中" }.to_string())
+                } else if prev.is_simplified != new_status.is_simplified {
+                    Some(if new_status.is_simplified { "简" } else { "繁" }.to_string())
+                } else {
+                    None
+                }
+            })
+        };
         self.last_status.insert(session_id, new_status.clone());
         self.fallback_ascii_mode = new_status.is_ascii_mode;
         self.fallback_simplified = new_status.is_simplified;
@@ -295,6 +325,7 @@ impl<B: ImeBackend> IpcRouter<B> {
             status: ImeStatus {
                 is_ascii_mode: self.fallback_ascii_mode,
                 is_simplified: self.fallback_simplified,
+                is_caps_lock: self.fallback_caps_lock.unwrap_or(false),
                 ..Default::default()
             },
             mode_badge: badge,
@@ -304,8 +335,9 @@ impl<B: ImeBackend> IpcRouter<B> {
     pub fn handle(&mut self, req: IpcRequest) -> (IpcResponse, Option<UiRenderEvent>) {
         match req {
             IpcRequest::StartSession { app_name } => match self.backend.create_session(&app_name) {
-                Ok((session_id, status)) => {
+                Ok((session_id, mut status)) => {
                     let _ = self.backend.set_option(session_id, "emoji", self.emoji_enabled);
+                    status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
                     self.focused_session = Some(session_id);
                     self.last_status.insert(session_id, status.clone());
                     self.last_committed_char.remove(&session_id);
@@ -331,6 +363,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                         status: ImeStatus {
                             is_ascii_mode: self.fallback_ascii_mode,
                             is_simplified: self.fallback_simplified,
+                            is_caps_lock: self.fallback_caps_lock.unwrap_or(false),
                             ..Default::default()
                         },
                         mode_badge: None,
@@ -354,7 +387,11 @@ impl<B: ImeBackend> IpcRouter<B> {
                     self.backend
                         .update_surrounding_context(session_id, &left_context, &right_context);
                 }
-                let out = self.backend.process_key(session_id, keycode, mask);
+                let mut out = self.backend.process_key(session_id, keycode, mask);
+                // TSF key_event.cpp 遵循 X11 约定：VK_CAPITAL 按下时已对 kLockMask 取反（传翻转前状态），
+                // 松开时传翻转后状态，因此按下时再异或一次得到翻转后的真实大写状态。
+                let is_caps_down = keycode == 0xffe5 && (mask & 0x4000_0000) == 0;
+                out.status.is_caps_lock = ((mask & 0x02) != 0) ^ is_caps_down;
                 let commit = self.apply_commit_spacing(session_id, out.commit);
                 if !out.eaten && (mask & 0x4000_0000) == 0 {
                     // 含 Ctrl/Alt/Super 的组合快捷键（如 Ctrl+C/V/A）或导航/删除/回车键均重置自动空格记忆
@@ -368,7 +405,8 @@ impl<B: ImeBackend> IpcRouter<B> {
                         self.last_committed_char.remove(&session_id);
                     }
                 }
-                let mode_badge = self.detect_mode_badge(session_id, &out.status);
+                let mode_badge = self.detect_mode_badge(session_id, &out.status, is_caps_down);
+                self.fallback_caps_lock = Some(out.status.is_caps_lock);
                 let caret = self.carets.get(&session_id).copied().unwrap_or_default();
                 let visible = out.status.is_composing
                     && (!out.context.preedit.is_empty() || !out.context.candidates.is_empty());
@@ -392,7 +430,8 @@ impl<B: ImeBackend> IpcRouter<B> {
                 )
             }
             IpcRequest::CommitComposition { session_id } => {
-                let out = self.backend.commit_composition(session_id);
+                let mut out = self.backend.commit_composition(session_id);
+                out.status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
                 let commit = self.apply_commit_spacing(session_id, out.commit);
                 let caret = self.carets.get(&session_id).copied().unwrap_or_default();
                 let ev = UiRenderEvent {
@@ -415,7 +454,8 @@ impl<B: ImeBackend> IpcRouter<B> {
                 )
             }
             IpcRequest::ClearComposition { session_id } => {
-                let out = self.backend.clear_composition(session_id);
+                let mut out = self.backend.clear_composition(session_id);
+                out.status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
                 let caret = self.carets.get(&session_id).copied().unwrap_or_default();
                 let ev = UiRenderEvent {
                     session_id,
@@ -437,7 +477,8 @@ impl<B: ImeBackend> IpcRouter<B> {
                 )
             }
             IpcRequest::SelectCandidate { session_id, index } => {
-                let out = self.backend.select_candidate(session_id, index);
+                let mut out = self.backend.select_candidate(session_id, index);
+                out.status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
                 let commit = self.apply_commit_spacing(session_id, out.commit);
                 let caret = self.carets.get(&session_id).copied().unwrap_or_default();
                 let visible = out.status.is_composing && !out.context.candidates.is_empty();
@@ -461,7 +502,8 @@ impl<B: ImeBackend> IpcRouter<B> {
                 )
             }
             IpcRequest::HighlightCandidate { session_id, index } => {
-                let out = self.backend.highlight_candidate(session_id, index);
+                let mut out = self.backend.highlight_candidate(session_id, index);
+                out.status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
                 let caret = self.carets.get(&session_id).copied().unwrap_or_default();
                 let visible = out.status.is_composing && !out.context.candidates.is_empty();
                 let ev = UiRenderEvent {
@@ -487,7 +529,8 @@ impl<B: ImeBackend> IpcRouter<B> {
                 session_id,
                 backward,
             } => {
-                let out = self.backend.change_page(session_id, backward);
+                let mut out = self.backend.change_page(session_id, backward);
+                out.status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
                 let caret = self.carets.get(&session_id).copied().unwrap_or_default();
                 let visible = out.status.is_composing && !out.context.candidates.is_empty();
                 let ev = UiRenderEvent {
@@ -512,7 +555,8 @@ impl<B: ImeBackend> IpcRouter<B> {
             IpcRequest::FocusIn { session_id, .. } => {
                 self.focused_session = Some(session_id);
                 self.last_committed_char.remove(&session_id);
-                let (context, status) = self.backend.get_state(session_id);
+                let (context, mut status) = self.backend.get_state(session_id);
+                status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
                 self.last_status.insert(session_id, status.clone());
                 self.fallback_ascii_mode = status.is_ascii_mode;
                 self.fallback_simplified = status.is_simplified;
@@ -541,6 +585,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                         status: ImeStatus {
                             is_ascii_mode: self.fallback_ascii_mode,
                             is_simplified: self.fallback_simplified,
+                            is_caps_lock: self.fallback_caps_lock.unwrap_or(false),
                             ..Default::default()
                         },
                         mode_badge: None,
@@ -565,7 +610,8 @@ impl<B: ImeBackend> IpcRouter<B> {
                 };
                 self.carets.insert(session_id, rect);
                 let ev = if self.focused_session == Some(session_id) {
-                    let (context, status) = self.backend.get_state(session_id);
+                    let (context, mut status) = self.backend.get_state(session_id);
+                    status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
                     let visible = status.is_composing
                         && (!context.preedit.is_empty() || !context.candidates.is_empty());
                     if visible {
@@ -591,8 +637,9 @@ impl<B: ImeBackend> IpcRouter<B> {
                 option,
                 value,
             } => {
-                let (context, status) = self.backend.set_option(session_id, &option, value);
-                let mode_badge = self.detect_mode_badge(session_id, &status);
+                let (context, mut status) = self.backend.set_option(session_id, &option, value);
+                status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
+                let mode_badge = self.detect_mode_badge(session_id, &status, false);
                 let caret = self.carets.get(&session_id).copied().unwrap_or_default();
                 let visible = status.is_composing
                     && (!context.preedit.is_empty() || !context.candidates.is_empty());
@@ -622,7 +669,8 @@ impl<B: ImeBackend> IpcRouter<B> {
             }
             IpcRequest::ShowContextMenu { .. } => (IpcResponse::Ok, None),
             IpcRequest::GetStatus { session_id } => {
-                let (context, status) = self.backend.get_state(session_id);
+                let (context, mut status) = self.backend.get_state(session_id);
+                status.is_caps_lock = self.fallback_caps_lock.unwrap_or(false);
                 (IpcResponse::State { context, status }, None)
             }
         }
@@ -1711,5 +1759,76 @@ mod tests {
         });
         assert_eq!(ev_ipc_toggle.unwrap().mode_badge.as_deref(), Some("中"));
         assert!(!router.current_ascii_mode());
+    }
+
+    #[test]
+    fn ipc_router_emits_caps_lock_badge_and_preserves_state() {
+        let mut router = IpcRouter::new(MockBackend::new());
+        let (resp, _) = router.handle(IpcRequest::StartSession {
+            app_name: "notepad.exe".into(),
+        });
+        let sid = match resp {
+            IpcResponse::Session { session_id, .. } => session_id,
+            other => panic!("unexpected {other:?}"),
+        };
+
+        // 按 TSF key_event.cpp 约定：按下 VK_CAPITAL 开启大写时，传翻转前 mask = 0x00（OnTestKeyDown）
+        let (_, ev_on) = router.handle(IpcRequest::ProcessKey {
+            session_id: sid,
+            keycode: 0xffe5,
+            mask: 0x00,
+            has_surrounding: false,
+            left_context: String::new(),
+            right_context: String::new(),
+        });
+        let ev_on = ev_on.unwrap();
+        assert!(ev_on.status.is_caps_lock);
+        assert_eq!(ev_on.mode_badge.as_deref(), Some("大写"));
+
+        // 紧接着 OnKeyDown 再次传入相同按下事件，不重复弹窗
+        let (_, ev_on_dup) = router.handle(IpcRequest::ProcessKey {
+            session_id: sid,
+            keycode: 0xffe5,
+            mask: 0x00,
+            has_surrounding: false,
+            left_context: String::new(),
+            right_context: String::new(),
+        });
+        let ev_on_dup = ev_on_dup.unwrap();
+        assert!(ev_on_dup.status.is_caps_lock);
+        assert!(ev_on_dup.mode_badge.is_none());
+
+        // Caps Lock 松开（带 kReleaseMask 与翻转后 kLockMask = 0x02），不重复弹窗
+        let (_, ev_up) = router.handle(IpcRequest::ProcessKey {
+            session_id: sid,
+            keycode: 0xffe5,
+            mask: 0x4000_0002,
+            has_surrounding: false,
+            left_context: String::new(),
+            right_context: String::new(),
+        });
+        let ev_up = ev_up.unwrap();
+        assert!(ev_up.status.is_caps_lock);
+        assert!(ev_up.mode_badge.is_none());
+
+        // 非按键事件（GetStatus）保持大写状态不丢失
+        let (st_resp, _) = router.handle(IpcRequest::GetStatus { session_id: sid });
+        match st_resp {
+            IpcResponse::State { status, .. } => assert!(status.is_caps_lock),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Caps Lock 再次按下关闭（翻转前 mask = 0x02），恢复提示「中」
+        let (_, ev_off) = router.handle(IpcRequest::ProcessKey {
+            session_id: sid,
+            keycode: 0xffe5,
+            mask: 0x02,
+            has_surrounding: false,
+            left_context: String::new(),
+            right_context: String::new(),
+        });
+        let ev_off = ev_off.unwrap();
+        assert!(!ev_off.status.is_caps_lock);
+        assert_eq!(ev_off.mode_badge.as_deref(), Some("中"));
     }
 }

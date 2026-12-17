@@ -21,11 +21,11 @@ class CandidatesPagingSource(val fcitx: FcitxConnection, val total: Int, val off
         val candidates = fcitx.runOnReady {
             getCandidates(startIndex, pageSize)
         }
-        val prevKey = if (startIndex >= pageSize) startIndex - pageSize else null
+        val prevKey = if (startIndex > offset) (startIndex - pageSize).coerceAtLeast(offset) else null
         val nextKey = if (total > 0) {
-            if (startIndex + pageSize + 1 >= total) null else startIndex + pageSize
+            if (candidates.isEmpty() || startIndex + candidates.size >= total) null else startIndex + candidates.size
         } else {
-            if (candidates.size < pageSize) null else startIndex + pageSize
+            if (candidates.size < pageSize) null else startIndex + candidates.size
         }
         return LoadResult.Page(candidates.toList(), prevKey, nextKey)
     }

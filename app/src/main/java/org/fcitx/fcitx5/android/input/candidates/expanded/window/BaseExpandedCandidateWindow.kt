@@ -130,7 +130,7 @@ abstract class BaseExpandedCandidateWindow<T : BaseExpandedCandidateWindow<T>> :
         pinnedTabsAdapter.updateTabs(pinnedTabs)
     }
 
-    private var offsetJob: Job? = null
+    private var currentTotal: Int = -1
 
     private val candidatesPager by lazy {
         Pager(
@@ -141,8 +141,8 @@ abstract class BaseExpandedCandidateWindow<T : BaseExpandedCandidateWindow<T>> :
             pagingSourceFactory = {
                 CandidatesPagingSource(
                     fcitx,
-                    total = horizontalCandidate.adapter.total,
-                    offset = adapter.offset
+                    total = currentTotal,
+                    offset = 0
                 )
             }
         )
@@ -153,6 +153,15 @@ abstract class BaseExpandedCandidateWindow<T : BaseExpandedCandidateWindow<T>> :
 
     abstract fun nextPage()
 
+    private fun startCandidatesCollection() {
+        if (candidatesSubmitJob != null) return
+        candidatesSubmitJob = service.lifecycleScope.launch {
+            candidatesPager.flow.collectLatest {
+                adapter.submitData(it)
+            }
+        }
+    }
+
     override fun onAttached() {
         bar.expandButtonStateMachine.push(ExpandedCandidatesAttached)
         candidateLayout.embeddedKeyboard.also {
@@ -160,21 +169,18 @@ abstract class BaseExpandedCandidateWindow<T : BaseExpandedCandidateWindow<T>> :
             it.keyActionListener = keyActionListener
         }
         updateTabs(fcitx.runImmediately { inputPanelCached.tabs })
-        offsetJob = service.lifecycleScope.launch {
-            horizontalCandidate.expandedCandidateOffset.collect {
-                if (it <= 0) {
+        currentTotal = horizontalCandidate.adapter.total
+        if (horizontalCandidate.adapter.itemCount == 0) {
+            candidateLayout.post {
+                if (windowManager.isAttached(this) && horizontalCandidate.adapter.itemCount == 0) {
                     windowManager.attachWindow(KeyboardWindow)
-                } else {
-                    candidateLayout.resetPosition()
-                    adapter.refreshWithOffset(it)
                 }
             }
+            return
         }
-        candidatesSubmitJob = service.lifecycleScope.launch {
-            candidatesPager.flow.collectLatest {
-                adapter.submitData(it)
-            }
-        }
+        candidateLayout.resetPosition()
+        adapter.refreshWithOffset(0)
+        startCandidatesCollection()
     }
 
     fun bindCandidateUiViewHolder(holder: CandidateViewHolder) {
@@ -196,11 +202,24 @@ abstract class BaseExpandedCandidateWindow<T : BaseExpandedCandidateWindow<T>> :
     override fun onDetached() {
         bar.expandButtonStateMachine.push(
             ExpandedCandidatesDetached,
-            ExpandedCandidatesEmpty to (horizontalCandidate.adapter.total == adapter.offset)
+            ExpandedCandidatesEmpty to horizontalCandidate.isExpandedEmpty()
         )
         candidatesSubmitJob?.cancel()
-        offsetJob?.cancel()
+        candidatesSubmitJob = null
         candidateLayout.embeddedKeyboard.keyActionListener = null
+    }
+
+    override fun onCandidateUpdate(data: FcitxEvent.CandidateListEvent.Data) {
+        currentTotal = data.total
+        if (data.candidates.isEmpty()) {
+            if (windowManager.isAttached(this)) {
+                windowManager.attachWindow(KeyboardWindow)
+            }
+        } else {
+            startCandidatesCollection()
+            candidateLayout.resetPosition()
+            adapter.refreshWithOffset(0)
+        }
     }
 
     override fun onPreeditEmptyStateUpdate(empty: Boolean) {

@@ -254,7 +254,7 @@ pub fn rebuild_active_extra_dicts(state: &Arc<AppState>) -> Result<usize, String
     let Some(handle) = builtin else {
         return Ok(0);
     };
-    let target = handle.user_dir().join("extra_dicts.tsv");
+    let target = handle.wowtype_dir().join("extra_dicts.tsv");
     let packs_dir = dict_packs_root().join("packs");
     let _ = merge_enabled_packs_to_file(&enabled, &packs_dir, &target)?;
     handle.reload_extra_dicts()

@@ -55,12 +55,17 @@ pub struct BuiltinImeHandle {
     last_input_ms: Arc<AtomicU64>,
     is_composing: Arc<AtomicBool>,
     user_dir: PathBuf,
+    wowtype_dir: PathBuf,
     sync_dir: PathBuf,
 }
 
 impl BuiltinImeHandle {
     pub fn user_dir(&self) -> &PathBuf {
         &self.user_dir
+    }
+
+    pub fn wowtype_dir(&self) -> &PathBuf {
+        &self.wowtype_dir
     }
 
     pub fn sync_dir(&self) -> &PathBuf {
@@ -313,6 +318,7 @@ pub fn try_start_builtin_ime(
         last_input_ms: last_input_ms.clone(),
         is_composing: is_composing.clone(),
         user_dir,
+        wowtype_dir,
         sync_dir,
     };
 
@@ -346,10 +352,21 @@ fn handle_ime_ui_commands(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             ImeUiCommand::SelectCandidate {
-                session_id: _,
+                session_id,
+                page_no,
                 index,
                 label,
             } => {
+                if let Some(target_page) = page_no {
+                    let Ok(mut guard) = router.lock() else {
+                        continue;
+                    };
+                    if guard.focused_session_id() != Some(session_id)
+                        || !guard.backend_mut().jump_to_page(session_id, target_page, index)
+                    {
+                        continue;
+                    }
+                }
                 let select_vk = if label.is_empty() {
                     if index < 9 {
                         Some(0x31 + index as u16)
@@ -371,9 +388,15 @@ fn handle_ime_ui_commands(
                     platform::send_single_vk(vk);
                 }
             }
-            ImeUiCommand::DeleteCandidate { session_id, index } => {
+            ImeUiCommand::DeleteCandidate {
+                session_id,
+                page_no,
+                index,
+            } => {
                 if let Ok(mut guard) = router.lock() {
-                    if let Some(ev) = guard.delete_candidate_on_current_page(session_id, index) {
+                    if let Some(ev) =
+                        guard.delete_candidate_on_current_page(session_id, page_no, index)
+                    {
                         candidate_window::push_render_event(ev);
                     }
                 }
@@ -398,6 +421,9 @@ fn handle_ime_ui_commands(
                     guard.record_current_app_ascii(ev.status.is_ascii_mode);
                     candidate_window::push_render_event(ev);
                 }
+            }
+            ImeUiCommand::ToggleCapsLock => {
+                platform::send_single_vk(0x14);
             }
             ImeUiCommand::ToggleSimplification => {
                 if let Ok(mut guard) = router.lock() {

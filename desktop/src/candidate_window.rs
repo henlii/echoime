@@ -14,11 +14,13 @@ use std::sync::mpsc::Sender;
 pub enum ImeUiCommand {
     SelectCandidate {
         session_id: u64,
+        page_no: Option<usize>,
         index: usize,
         label: String,
     },
     DeleteCandidate {
         session_id: u64,
+        page_no: Option<usize>,
         index: usize,
     },
     ChangePage {
@@ -26,6 +28,7 @@ pub enum ImeUiCommand {
         backward: bool,
     },
     ToggleAsciiMode,
+    ToggleCapsLock,
     ToggleSimplification,
     ToggleHorizontal,
     HideFloatingBar,
@@ -98,7 +101,7 @@ mod win_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+        GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -124,10 +127,18 @@ mod win_impl {
     const TIMER_PILL_FADE: usize = 1;
     const TIMER_BAR_TOOLTIP: usize = 2;
     const TIMER_BAR_AUTOHIDE: usize = 3;
+    const TIMER_CAPS_POLL: usize = 4;
     const PILL_HOLD_MS: u128 = 650;
     const PILL_FADE_MS: u128 = 220;
     const BAR_TOOLTIP_DELAY_MS: u32 = 320;
     const BAR_AUTOHIDE_DEBOUNCE_MS: u32 = 250;
+    const CAPS_POLL_MS: u32 = 200;
+    const CAPS_TSF_DEBOUNCE_MS: u128 = 400;
+    const VK_CAPITAL_CODE: i32 = 0x14;
+
+    fn is_os_caps_lock_on() -> bool {
+        unsafe { (GetKeyState(VK_CAPITAL_CODE) & 1) != 0 }
+    }
 
     const SHADOW_PAD: f32 = 12.0;
     const PILL_SHADOW_PAD: f32 = 10.0;
@@ -179,7 +190,15 @@ mod win_impl {
         Ai,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PillAccent {
+        Accent,
+        Secondary,
+        CapsLock,
+    }
+
     struct CandHitRegion {
+        page_no: usize,
         index: usize,
         label: String,
         rect: D2D_RECT_F,
@@ -211,12 +230,14 @@ mod win_impl {
         cand_hover: CandHit,
         cand_tracking: bool,
 
-        // 光标旁中/英状态胶囊
+        // 光标旁中/英/大写状态胶囊
         pill_text: String,
-        pill_is_accent: bool,
+        pill_accent: PillAccent,
+        pill_card_w: f32,
         pill_shown_at: Option<Instant>,
         pill_pos: (i32, i32),
         pill_dpi: f32,
+        caps_event_at: Option<Instant>,
 
         // 悬浮状态栏交互缓存
         bar_x: i32,
@@ -402,6 +423,10 @@ mod win_impl {
 
             let has_preedit = !ev.context.preedit.is_empty();
             let has_cands = !ev.context.candidates.is_empty();
+            let is_expanded_multi = horizontal
+                && has_cands
+                && ev.context.page_no > 0
+                && !ev.context.expanded_rows.is_empty();
             let show_pager = has_cands && (ev.context.page_no > 0 || !ev.context.is_last_page);
 
             let pre_measured = if has_preedit {
@@ -411,6 +436,8 @@ mod win_impl {
             };
             let pre_row_h = if let Some((_, h, _)) = &pre_measured {
                 (*h + 12.0).max(28.0)
+            } else if is_expanded_multi {
+                28.0
             } else {
                 0.0
             };
@@ -420,55 +447,159 @@ mod win_impl {
                 label: String,
                 label_w: f32,
                 label_h: f32,
-                label_layout: windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+                label_layout: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
                 text_w: f32,
                 text_h: f32,
                 text_layout: windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
                 comment: Option<(f32, f32, windows::Win32::Graphics::DirectWrite::IDWriteTextLayout)>,
                 pill_w: f32,
                 pill_h: f32,
+                col: usize,
+                hit_idx: usize,
             }
 
-            let mut measured_cands: Vec<MeasuredCand> = Vec::with_capacity(ev.context.candidates.len());
-            for (idx, cand) in ev.context.candidates.iter().enumerate() {
-                let lbl = ev
-                    .context
-                    .select_labels
-                    .get(idx)
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("{}", idx + 1));
-                let Some((lw, lh, ll)) = measure_text(&self.d2d.dwrite_factory, &fmt_label, &lbl) else {
-                    continue;
-                };
-                let Some((tw, th, tl)) = measure_text(&self.d2d.dwrite_factory, &fmt_cand, &cand.text) else {
-                    continue;
-                };
-                let comment = if !cand.comment.is_empty() {
-                    measure_text(&self.d2d.dwrite_factory, &fmt_comment, &cand.comment)
-                } else {
-                    None
-                };
-                let cw = comment.as_ref().map(|(w, _, _)| *w + 4.0).unwrap_or(0.0);
-                let pill_w = (8.0 + lw + 4.0 + tw + cw + 8.0).max(38.0);
-                let pill_h = (th.max(lh) + 10.0).max(30.0);
-                measured_cands.push(MeasuredCand {
-                    label: lbl,
-                    label_w: lw,
-                    label_h: lh,
-                    label_layout: ll,
-                    text_w: tw,
-                    text_h: th,
-                    text_layout: tl,
-                    comment,
-                    pill_w,
-                    pill_h,
-                });
+            struct MeasuredRow {
+                page_no: usize,
+                is_active: bool,
+                items: Vec<MeasuredCand>,
+                row_w: f32,
+                row_h: f32,
+                band_rect: D2D_RECT_F,
+            }
+
+            let mut measured_cands: Vec<MeasuredCand> = Vec::new();
+            let mut measured_rows: Vec<MeasuredRow> = Vec::new();
+            let page_ind_measured = if is_expanded_multi {
+                let total_p = ev.context.total_pages.max(ev.context.page_no + 1);
+                let ind_str = format!("{}/{}", ev.context.page_no + 1, total_p);
+                measure_text(&self.d2d.dwrite_factory, &fmt_comment, &ind_str)
+            } else {
+                None
+            };
+
+            if is_expanded_multi {
+                for row in &ev.context.expanded_rows {
+                    let is_active = row.page_no == ev.context.page_no;
+                    let mut items: Vec<MeasuredCand> = Vec::with_capacity(row.candidates.len());
+                    for (col, cand) in row.candidates.iter().enumerate() {
+                        let Some((tw, th, tl)) =
+                            measure_text(&self.d2d.dwrite_factory, &fmt_cand, &cand.text)
+                        else {
+                            continue;
+                        };
+                        let comment = if !cand.comment.is_empty() {
+                            measure_text(&self.d2d.dwrite_factory, &fmt_comment, &cand.comment)
+                        } else {
+                            None
+                        };
+                        let cw = comment.as_ref().map(|(w, _, _)| *w + 4.0).unwrap_or(0.0);
+                        let (lbl, lw, lh, ll, pill_w) = if is_active {
+                            let lstr = row
+                                .select_labels
+                                .get(col)
+                                .filter(|s| !s.is_empty())
+                                .cloned()
+                                .unwrap_or_else(|| format!("{}", col + 1));
+                            if let Some((w, h, lay)) =
+                                measure_text(&self.d2d.dwrite_factory, &fmt_label, &lstr)
+                            {
+                                (lstr, w, h, Some(lay), (8.0 + w + 4.0 + tw + cw + 8.0).max(38.0))
+                            } else {
+                                (String::new(), 0.0, 0.0, None, (10.0 + tw + cw + 10.0).max(34.0))
+                            }
+                        } else {
+                            (String::new(), 0.0, 0.0, None, (10.0 + tw + cw + 10.0).max(34.0))
+                        };
+                        let pill_h = (th.max(lh) + 8.0).max(28.0);
+                        items.push(MeasuredCand {
+                            label: lbl,
+                            label_w: lw,
+                            label_h: lh,
+                            label_layout: ll,
+                            text_w: tw,
+                            text_h: th,
+                            text_layout: tl,
+                            comment,
+                            pill_w,
+                            pill_h,
+                            col,
+                            hit_idx: 0,
+                        });
+                    }
+                    let items_w: f32 = items.iter().map(|c| c.pill_w).sum::<f32>()
+                        + (items.len().saturating_sub(1) as f32) * 4.0;
+                    let max_h = items.iter().map(|c| c.pill_h).fold(28.0f32, f32::max);
+                    measured_rows.push(MeasuredRow {
+                        page_no: row.page_no,
+                        is_active,
+                        items,
+                        row_w: 22.0 + items_w + 10.0,
+                        row_h: max_h + 6.0,
+                        band_rect: D2D_RECT_F::default(),
+                    });
+                }
+            } else {
+                measured_cands.reserve(ev.context.candidates.len());
+                for (idx, cand) in ev.context.candidates.iter().enumerate() {
+                    let lbl = ev
+                        .context
+                        .select_labels
+                        .get(idx)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("{}", idx + 1));
+                    let Some((lw, lh, ll)) =
+                        measure_text(&self.d2d.dwrite_factory, &fmt_label, &lbl)
+                    else {
+                        continue;
+                    };
+                    let Some((tw, th, tl)) =
+                        measure_text(&self.d2d.dwrite_factory, &fmt_cand, &cand.text)
+                    else {
+                        continue;
+                    };
+                    let comment = if !cand.comment.is_empty() {
+                        measure_text(&self.d2d.dwrite_factory, &fmt_comment, &cand.comment)
+                    } else {
+                        None
+                    };
+                    let cw = comment.as_ref().map(|(w, _, _)| *w + 4.0).unwrap_or(0.0);
+                    let pill_w = (8.0 + lw + 4.0 + tw + cw + 8.0).max(38.0);
+                    let pill_h = (th.max(lh) + 10.0).max(30.0);
+                    measured_cands.push(MeasuredCand {
+                        label: lbl,
+                        label_w: lw,
+                        label_h: lh,
+                        label_layout: Some(ll),
+                        text_w: tw,
+                        text_h: th,
+                        text_layout: tl,
+                        comment,
+                        pill_w,
+                        pill_h,
+                        col: idx,
+                        hit_idx: idx,
+                    });
+                }
             }
 
             let pager_w = if show_pager { 52.0 } else { 0.0 };
+            let header_min_w = if is_expanded_multi {
+                let ind_w = page_ind_measured.as_ref().map(|(w, _, _)| *w + 10.0).unwrap_or(0.0);
+                pre_w + ind_w + pager_w + 12.0
+            } else {
+                pre_w
+            };
             let (cand_area_w, cand_area_h) = if !has_cands {
                 (0.0, 0.0)
+            } else if is_expanded_multi {
+                let max_row_w = measured_rows
+                    .iter()
+                    .map(|r| r.row_w)
+                    .fold(168.0f32, f32::max);
+                let rows_h: f32 = measured_rows.iter().map(|r| r.row_h).sum::<f32>()
+                    + (measured_rows.len().saturating_sub(1) as f32) * 3.0;
+                (max_row_w, rows_h + 12.0)
             } else if horizontal {
                 let items_w: f32 = measured_cands.iter().map(|c| c.pill_w).sum::<f32>()
                     + (measured_cands.len().saturating_sub(1) as f32) * 4.0;
@@ -488,7 +619,9 @@ mod win_impl {
                 (max_w + 16.0, total_h + 12.0 + footer_h)
             };
 
-            let card_w = pre_w.max(cand_area_w).clamp(112.0, 760.0);
+            let max_card_w = (((work.right - work.left) as f32 / scale) - SHADOW_PAD * 2.0 - 16.0)
+                .clamp(240.0, 920.0);
+            let card_w = header_min_w.max(cand_area_w).clamp(112.0, max_card_w);
             let card_h = (pre_row_h + cand_area_h).max(36.0);
             let dip_w = card_w + SHADOW_PAD * 2.0;
             let dip_h = card_h + SHADOW_PAD * 2.0;
@@ -514,16 +647,65 @@ mod win_impl {
             self.next_rect = None;
             let cand_top = SHADOW_PAD + pre_row_h + 6.0;
             if has_cands {
-                if horizontal {
+                if is_expanded_multi {
+                    if show_pager {
+                        let pr_right = SHADOW_PAD + card_w - 8.0;
+                        let py = SHADOW_PAD + (pre_row_h - 24.0).max(0.0) * 0.5;
+                        self.next_rect = Some(D2D_RECT_F {
+                            left: pr_right - 22.0,
+                            top: py,
+                            right: pr_right,
+                            bottom: py + 24.0,
+                        });
+                        self.prev_rect = Some(D2D_RECT_F {
+                            left: pr_right - 46.0,
+                            top: py,
+                            right: pr_right - 24.0,
+                            bottom: py + 24.0,
+                        });
+                    }
+                    let mut y = cand_top;
+                    for row in &mut measured_rows {
+                        row.band_rect = D2D_RECT_F {
+                            left: SHADOW_PAD + 6.0,
+                            top: y,
+                            right: SHADOW_PAD + card_w - 6.0,
+                            bottom: y + row.row_h,
+                        };
+                        let mut x = SHADOW_PAD + 14.0;
+                        for item in &mut row.items {
+                            let pill_top = y + (row.row_h - item.pill_h) * 0.5;
+                            let r = D2D_RECT_F {
+                                left: x,
+                                top: pill_top,
+                                right: x + item.pill_w,
+                                bottom: pill_top + item.pill_h,
+                            };
+                            let hit_idx = self.cand_hits.len();
+                            item.hit_idx = hit_idx;
+                            self.cand_hits.push(CandHitRegion {
+                                page_no: row.page_no,
+                                index: item.col,
+                                label: item.label.clone(),
+                                rect: r,
+                            });
+                            x += item.pill_w + 4.0;
+                        }
+                        y += row.row_h + 3.0;
+                    }
+                } else if horizontal {
                     let mut x = SHADOW_PAD + 8.0;
-                    for (idx, item) in measured_cands.iter().enumerate() {
+                    for (idx, item) in measured_cands.iter_mut().enumerate() {
                         let r = D2D_RECT_F {
                             left: x,
                             top: cand_top,
                             right: x + item.pill_w,
                             bottom: cand_top + item.pill_h,
                         };
+                        let hit_idx = self.cand_hits.len();
+                        item.hit_idx = hit_idx;
                         self.cand_hits.push(CandHitRegion {
+                            page_no: ev.context.page_no,
                             index: idx,
                             label: item.label.clone(),
                             rect: r,
@@ -548,14 +730,17 @@ mod win_impl {
                     }
                 } else {
                     let mut y = cand_top;
-                    for (idx, item) in measured_cands.iter().enumerate() {
+                    for (idx, item) in measured_cands.iter_mut().enumerate() {
                         let r = D2D_RECT_F {
                             left: SHADOW_PAD + 8.0,
                             top: y,
                             right: SHADOW_PAD + card_w - 8.0,
                             bottom: y + item.pill_h,
                         };
+                        let hit_idx = self.cand_hits.len();
+                        item.hit_idx = hit_idx;
                         self.cand_hits.push(CandHitRegion {
+                            page_no: ev.context.page_no,
                             index: idx,
                             label: item.label.clone(),
                             rect: r,
@@ -612,7 +797,7 @@ mod win_impl {
                 |rt, _dw| {
                     draw_card_with_shadow(rt, card_rect, theme.corner_radius_px as f32, &theme);
 
-                    // 1. 预编辑栏 + 品牌色竖光标
+                    // 1. 预编辑栏 + 品牌色竖光标（展开态同时在右上角显示页码与翻页箭头）
                     if let Some((_, pre_h, ref pre_layout)) = pre_measured {
                         let px = card_rect.left + 12.0;
                         let py = card_rect.top + (pre_row_h - pre_h) * 0.5;
@@ -641,108 +826,240 @@ mod win_impl {
                                 }
                             }
                         }
+                    }
 
-                        if has_cands {
-                            if let Some(div_b) = make_brush(rt, theme.divider_argb()) {
-                                let dy = card_rect.top + pre_row_h;
-                                unsafe {
-                                    rt.DrawLine(
-                                        Vector2 {
-                                            X: card_rect.left + 10.0,
-                                            Y: dy,
-                                        },
-                                        Vector2 {
-                                            X: card_rect.right - 10.0,
-                                            Y: dy,
-                                        },
-                                        &div_b,
-                                        1.0,
-                                        None,
-                                    );
-                                }
+                    if is_expanded_multi {
+                        if let (Some((iw, ih, ref il)), Some(pr)) = (&page_ind_measured, prev_rect) {
+                            draw_layout(
+                                rt,
+                                pr.left - iw - 8.0,
+                                card_rect.top + (pre_row_h - ih) * 0.5,
+                                il,
+                                theme.text_secondary_argb,
+                            );
+                        }
+                    }
+
+                    if (pre_measured.is_some() || is_expanded_multi) && has_cands {
+                        if let Some(div_b) = make_brush(rt, theme.divider_argb()) {
+                            let dy = card_rect.top + pre_row_h;
+                            unsafe {
+                                rt.DrawLine(
+                                    Vector2 {
+                                        X: card_rect.left + 10.0,
+                                        Y: dy,
+                                    },
+                                    Vector2 {
+                                        X: card_rect.right - 10.0,
+                                        Y: dy,
+                                    },
+                                    &div_b,
+                                    1.0,
+                                    None,
+                                );
                             }
                         }
                     }
 
-                    // 2. 候选词胶囊
-                    for (idx, item) in measured_cands.iter().enumerate() {
-                        let Some(&rect) = hit_rects.get(idx) else {
-                            continue;
+                    // 2. 候选词胶囊（多行展开态 vs 单行/竖排态）
+                    if is_expanded_multi {
+                        let active_row_bg = if theme.is_dark {
+                            (0x2E << 24) | (theme.accent_argb & 0x00FF_FFFF)
+                        } else {
+                            (0x18 << 24) | (theme.accent_argb & 0x00FF_FFFF)
                         };
-                        let is_hi = idx == hi_idx;
-                        let is_hov = hover == CandHit::Candidate(idx) && !is_hi;
-                        if is_hi {
-                            if let Some(b) = make_brush(rt, theme.accent_argb) {
-                                let rr = D2D1_ROUNDED_RECT {
-                                    rect,
-                                    radiusX: theme.item_radius_px as f32,
-                                    radiusY: theme.item_radius_px as f32,
-                                };
-                                unsafe {
-                                    rt.FillRoundedRectangle(&rr, &b);
+                        for row in &measured_rows {
+                            if row.is_active {
+                                if let Some(rb) = make_brush(rt, active_row_bg) {
+                                    let rr = D2D1_ROUNDED_RECT {
+                                        rect: row.band_rect,
+                                        radiusX: 8.0,
+                                        radiusY: 8.0,
+                                    };
+                                    unsafe {
+                                        rt.FillRoundedRectangle(&rr, &rb);
+                                    }
+                                }
+                                if let Some(ab) = make_brush(rt, theme.accent_argb) {
+                                    let bar = D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F {
+                                            left: row.band_rect.left + 1.0,
+                                            top: row.band_rect.top + 5.0,
+                                            right: row.band_rect.left + 4.0,
+                                            bottom: row.band_rect.bottom - 5.0,
+                                        },
+                                        radiusX: 1.5,
+                                        radiusY: 1.5,
+                                    };
+                                    unsafe {
+                                        rt.FillRoundedRectangle(&bar, &ab);
+                                    }
                                 }
                             }
-                        } else if is_hov {
-                            if let Some(b) = make_brush(rt, theme.hover_argb) {
-                                let rr = D2D1_ROUNDED_RECT {
-                                    rect,
-                                    radiusX: theme.item_radius_px as f32,
-                                    radiusY: theme.item_radius_px as f32,
+                            for item in &row.items {
+                                let Some(&rect) = hit_rects.get(item.hit_idx) else {
+                                    continue;
                                 };
-                                unsafe {
-                                    rt.FillRoundedRectangle(&rr, &b);
+                                let is_hi = row.is_active && item.col == hi_idx;
+                                let is_hov =
+                                    hover == CandHit::Candidate(item.hit_idx) && !is_hi;
+                                if is_hi {
+                                    if let Some(b) = make_brush(rt, theme.accent_argb) {
+                                        let rr = D2D1_ROUNDED_RECT {
+                                            rect,
+                                            radiusX: theme.item_radius_px as f32,
+                                            radiusY: theme.item_radius_px as f32,
+                                        };
+                                        unsafe {
+                                            rt.FillRoundedRectangle(&rr, &b);
+                                        }
+                                    }
+                                } else if is_hov {
+                                    if let Some(b) = make_brush(rt, theme.hover_argb) {
+                                        let rr = D2D1_ROUNDED_RECT {
+                                            rect,
+                                            radiusX: theme.item_radius_px as f32,
+                                            radiusY: theme.item_radius_px as f32,
+                                        };
+                                        unsafe {
+                                            rt.FillRoundedRectangle(&rr, &b);
+                                        }
+                                    }
+                                }
+
+                                let lbl_color = if is_hi {
+                                    theme.hi_index_label_argb()
+                                } else {
+                                    theme.index_label_argb()
+                                };
+                                let txt_color = if is_hi {
+                                    theme.accent_text_argb
+                                } else {
+                                    theme.text_primary_argb
+                                };
+                                let cmt_color = if is_hi {
+                                    theme.hi_index_label_argb()
+                                } else {
+                                    theme.comment_argb()
+                                };
+
+                                let item_h = rect.bottom - rect.top;
+                                let mut tx = if item.label_layout.is_some() {
+                                    rect.left + 8.0
+                                } else {
+                                    rect.left + 10.0
+                                };
+                                if let Some(ref ll) = item.label_layout {
+                                    draw_layout(
+                                        rt,
+                                        tx,
+                                        rect.top + (item_h - item.label_h) * 0.5,
+                                        ll,
+                                        lbl_color,
+                                    );
+                                    tx += item.label_w + 4.0;
+                                }
+                                draw_layout(
+                                    rt,
+                                    tx,
+                                    rect.top + (item_h - item.text_h) * 0.5,
+                                    &item.text_layout,
+                                    txt_color,
+                                );
+                                if let Some((_, ch, ref cl)) = item.comment {
+                                    tx += item.text_w + 4.0;
+                                    draw_layout(
+                                        rt,
+                                        tx,
+                                        rect.top + (item_h - ch) * 0.5,
+                                        cl,
+                                        cmt_color,
+                                    );
                                 }
                             }
                         }
+                    } else {
+                        for (idx, item) in measured_cands.iter().enumerate() {
+                            let Some(&rect) = hit_rects.get(item.hit_idx) else {
+                                continue;
+                            };
+                            let is_hi = idx == hi_idx;
+                            let is_hov = hover == CandHit::Candidate(item.hit_idx) && !is_hi;
+                            if is_hi {
+                                if let Some(b) = make_brush(rt, theme.accent_argb) {
+                                    let rr = D2D1_ROUNDED_RECT {
+                                        rect,
+                                        radiusX: theme.item_radius_px as f32,
+                                        radiusY: theme.item_radius_px as f32,
+                                    };
+                                    unsafe {
+                                        rt.FillRoundedRectangle(&rr, &b);
+                                    }
+                                }
+                            } else if is_hov {
+                                if let Some(b) = make_brush(rt, theme.hover_argb) {
+                                    let rr = D2D1_ROUNDED_RECT {
+                                        rect,
+                                        radiusX: theme.item_radius_px as f32,
+                                        radiusY: theme.item_radius_px as f32,
+                                    };
+                                    unsafe {
+                                        rt.FillRoundedRectangle(&rr, &b);
+                                    }
+                                }
+                            }
 
-                        let lbl_color = if is_hi {
-                            theme.hi_index_label_argb()
-                        } else {
-                            theme.index_label_argb()
-                        };
-                        let txt_color = if is_hi {
-                            theme.accent_text_argb
-                        } else {
-                            theme.text_primary_argb
-                        };
-                        let cmt_color = if is_hi {
-                            theme.hi_index_label_argb()
-                        } else {
-                            theme.comment_argb()
-                        };
+                            let lbl_color = if is_hi {
+                                theme.hi_index_label_argb()
+                            } else {
+                                theme.index_label_argb()
+                            };
+                            let txt_color = if is_hi {
+                                theme.accent_text_argb
+                            } else {
+                                theme.text_primary_argb
+                            };
+                            let cmt_color = if is_hi {
+                                theme.hi_index_label_argb()
+                            } else {
+                                theme.comment_argb()
+                            };
 
-                        let mut tx = rect.left + 8.0;
-                        let item_h = rect.bottom - rect.top;
-                        draw_layout(
-                            rt,
-                            tx,
-                            rect.top + (item_h - item.label_h) * 0.5,
-                            &item.label_layout,
-                            lbl_color,
-                        );
-                        tx += item.label_w + 4.0;
-                        draw_layout(
-                            rt,
-                            tx,
-                            rect.top + (item_h - item.text_h) * 0.5,
-                            &item.text_layout,
-                            txt_color,
-                        );
-                        if let Some((_, ch, ref cl)) = item.comment {
-                            tx += item.text_w + 4.0;
+                            let mut tx = rect.left + 8.0;
+                            let item_h = rect.bottom - rect.top;
+                            if let Some(ref ll) = item.label_layout {
+                                draw_layout(
+                                    rt,
+                                    tx,
+                                    rect.top + (item_h - item.label_h) * 0.5,
+                                    ll,
+                                    lbl_color,
+                                );
+                                tx += item.label_w + 4.0;
+                            }
                             draw_layout(
                                 rt,
                                 tx,
-                                rect.top + (item_h - ch) * 0.5,
-                                cl,
-                                cmt_color,
+                                rect.top + (item_h - item.text_h) * 0.5,
+                                &item.text_layout,
+                                txt_color,
                             );
+                            if let Some((_, ch, ref cl)) = item.comment {
+                                tx += item.text_w + 4.0;
+                                draw_layout(
+                                    rt,
+                                    tx,
+                                    rect.top + (item_h - ch) * 0.5,
+                                    cl,
+                                    cmt_color,
+                                );
+                            }
                         }
                     }
 
                     // 3. 翻页箭头 ‹ ›
                     if let (Some(pr), Some(nr)) = (prev_rect, next_rect) {
-                        if horizontal {
+                        if horizontal && !is_expanded_multi {
                             if let Some(div_b) = make_brush(rt, theme.divider_argb()) {
                                 let vx = pr.left - 4.0;
                                 unsafe {
@@ -847,7 +1164,15 @@ mod win_impl {
             };
             let (dpi, work) = monitor_dpi_and_work_area(caret.left, caret.bottom);
             let scale = (dpi / 96.0).clamp(1.0, 4.0);
-            let card_w = 38.0f32;
+            let measured_w = create_text_format(
+                &self.d2d.dwrite_factory,
+                16.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+            )
+            .and_then(|fmt| measure_text(&self.d2d.dwrite_factory, &fmt, badge))
+            .map(|(tw, _, _)| tw)
+            .unwrap_or(16.0);
+            let card_w = 38.0f32.max(measured_w + 20.0);
             let card_h = 32.0f32;
             let (wx, wy) = place_popup_near_caret(
                 caret.left + (8.0 * scale).round() as i32,
@@ -860,7 +1185,12 @@ mod win_impl {
                 (4.0 * scale).round() as i32,
             );
             self.pill_text = badge.to_string();
-            self.pill_is_accent = badge != "英";
+            self.pill_accent = match badge {
+                "大写" => PillAccent::CapsLock,
+                "英" => PillAccent::Secondary,
+                _ => PillAccent::Accent,
+            };
+            self.pill_card_w = card_w;
             self.pill_shown_at = Some(Instant::now());
             self.pill_pos = (wx, wy);
             self.pill_dpi = dpi;
@@ -882,7 +1212,7 @@ mod win_impl {
 
         fn render_mode_pill(&mut self, alpha: u8) {
             let theme = self.current_theme();
-            let card_w = 38.0f32;
+            let card_w = self.pill_card_w.max(38.0);
             let card_h = 32.0f32;
             let dip_w = card_w + PILL_SHADOW_PAD * 2.0;
             let dip_h = card_h + PILL_SHADOW_PAD * 2.0;
@@ -894,10 +1224,16 @@ mod win_impl {
                 return;
             };
             let measured = measure_text(&self.d2d.dwrite_factory, &fmt, &self.pill_text);
-            let text_color = if self.pill_is_accent {
-                theme.accent_argb
-            } else {
-                theme.text_secondary_argb
+            let text_color = match self.pill_accent {
+                PillAccent::CapsLock => {
+                    if theme.is_dark {
+                        0xFFFBBF24
+                    } else {
+                        0xFFD97706
+                    }
+                }
+                PillAccent::Accent => theme.accent_argb,
+                PillAccent::Secondary => theme.text_secondary_argb,
             };
             let card_rect = D2D_RECT_F {
                 left: PILL_SHADOW_PAD,
@@ -966,9 +1302,10 @@ mod win_impl {
             }
         }
 
-        fn bar_tooltip_text(hit: BarHit) -> Option<&'static str> {
+        fn bar_tooltip_text(hit: BarHit, caps_lock: bool) -> Option<&'static str> {
             match hit {
                 BarHit::Logo => Some("EchoIME 菜单（拖拽可移动）"),
+                BarHit::Ascii if caps_lock => Some("大写锁定已开启（点击或按 CapsLock 关闭）"),
                 BarHit::Ascii => Some("切换中 / 英输入 (Shift)"),
                 BarHit::Simp => Some("切换简 / 繁体"),
                 BarHit::Voice => Some("语音输入 (Alt+V)"),
@@ -978,7 +1315,7 @@ mod win_impl {
         }
 
         fn show_bar_tooltip(&mut self, hit: BarHit) {
-            let Some(text) = Self::bar_tooltip_text(hit) else {
+            let Some(text) = Self::bar_tooltip_text(hit, self.last_status.is_caps_lock) else {
                 self.hide_bar_tooltip();
                 return;
             };
@@ -1084,7 +1421,10 @@ mod win_impl {
             ) else {
                 return;
             };
-            let ascii_lbl = if self.last_status.is_ascii_mode {
+            let is_caps = self.last_status.is_caps_lock;
+            let ascii_lbl = if is_caps {
+                "大"
+            } else if self.last_status.is_ascii_mode {
                 "英"
             } else {
                 "中"
@@ -1121,10 +1461,18 @@ mod win_impl {
                 |rt, _dw| {
                     draw_card_with_shadow(rt, card_rect, FLOAT_BAR_H * 0.5, &theme);
 
-                    // 悬停背景
+                    // 悬停 / 状态高亮背景
                     for (hit, r) in rects {
                         let fill_color = if hit == BarHit::Voice && voice_rec {
                             Some(theme.recording_argb())
+                        } else if hit == BarHit::Ascii && is_caps {
+                            Some(if hover == hit {
+                                if theme.is_dark { 0x55F59E0B } else { 0x3CD97706 }
+                            } else if theme.is_dark {
+                                0x38F59E0B
+                            } else {
+                                0x26D97706
+                            })
                         } else if hover == hit {
                             Some(theme.hover_argb)
                         } else {
@@ -1151,10 +1499,16 @@ mod win_impl {
                     let lcy = (logo_r.top + logo_r.bottom) * 0.5;
                     draw_echo_logo(rt, &d2d_factory, lcx, lcy, 11.5);
 
-                    // 2. 中 / 英
+                    // 2. 大（大写锁定）/ 中 / 英
                     if let Some((tw, th, ref tl)) = ascii_m {
                         let r = rects[1].1;
-                        let color = if is_ascii {
+                        let color = if is_caps {
+                            if theme.is_dark {
+                                0xFFFBBF24
+                            } else {
+                                0xFFB45309
+                            }
+                        } else if is_ascii {
                             theme.text_secondary_argb
                         } else {
                             theme.accent_argb
@@ -1300,11 +1654,6 @@ mod win_impl {
     fn hit_test_cand(st: &UiThreadState, px: i32, py: i32) -> CandHit {
         let dx = px as f32 / st.cand_scale;
         let dy = py as f32 / st.cand_scale;
-        for h in &st.cand_hits {
-            if point_in_rect(dx, dy, h.rect) {
-                return CandHit::Candidate(h.index);
-            }
-        }
         if let Some(r) = st.prev_rect {
             if point_in_rect(dx, dy, r) {
                 return CandHit::PrevPage;
@@ -1313,6 +1662,11 @@ mod win_impl {
         if let Some(r) = st.next_rect {
             if point_in_rect(dx, dy, r) {
                 return CandHit::NextPage;
+            }
+        }
+        for (hit_idx, h) in st.cand_hits.iter().enumerate() {
+            if point_in_rect(dx, dy, h.rect) {
+                return CandHit::Candidate(hit_idx);
             }
         }
         CandHit::None
@@ -1357,7 +1711,47 @@ mod win_impl {
                         if st.pending_hide_bar && !st.bar_dragging {
                             st.pending_hide_bar = false;
                             st.ime_active = false;
+                            let _ = KillTimer(Some(hwnd), TIMER_CAPS_POLL);
                             st.render_floating_bar();
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_CAPS_POLL => {
+                UI_STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        if !st.ime_active {
+                            let _ = KillTimer(Some(hwnd), TIMER_CAPS_POLL);
+                            return;
+                        }
+                        if st
+                            .caps_event_at
+                            .is_some_and(|t| t.elapsed().as_millis() < CAPS_TSF_DEBOUNCE_MS)
+                        {
+                            return;
+                        }
+                        let os_caps = is_os_caps_lock_on();
+                        if os_caps != st.last_status.is_caps_lock {
+                            st.last_status.is_caps_lock = os_caps;
+                            st.render_floating_bar();
+                            if st.bar_tooltip_hit == BarHit::Ascii {
+                                st.show_bar_tooltip(BarHit::Ascii);
+                            }
+                            let cand_visible =
+                                st.last_event.as_ref().is_some_and(|ev| ev.visible);
+                            if !cand_visible {
+                                let caret =
+                                    st.last_event.as_ref().map(|ev| ev.caret).unwrap_or_default();
+                                let badge = if os_caps {
+                                    "大写"
+                                } else if st.last_status.is_ascii_mode {
+                                    "英"
+                                } else {
+                                    "中"
+                                };
+                                st.show_mode_pill(badge, caret);
+                            }
                         }
                     }
                 });
@@ -1368,17 +1762,33 @@ mod win_impl {
                 if let Some(ev) = ev {
                     UI_STATE.with(|cell| {
                         if let Some(ref mut st) = *cell.borrow_mut() {
-                            let mut status_changed = false;
-                            if ev.ime_active {
-                                status_changed = st.last_status.is_ascii_mode
-                                    != ev.status.is_ascii_mode
-                                    || st.last_status.is_simplified != ev.status.is_simplified;
-                                st.last_status = ev.status.clone();
-                            }
                             let badge = ev.mode_badge.clone();
                             let caret = ev.caret;
                             let visible = ev.visible;
                             let active = ev.ime_active;
+                            let became_active = active && !st.ime_active;
+                            let mut status_changed = false;
+                            let mut caps_changed = false;
+                            if active {
+                                let mut incoming_status = ev.status.clone();
+                                // 以系统真实 CapsLock 开关位为准，避免非按键事件（FocusIn/SetOption 等）用过期回退值覆盖悬浮条
+                                incoming_status.is_caps_lock = if badge.as_deref() == Some("大写") {
+                                    true
+                                } else {
+                                    is_os_caps_lock_on()
+                                };
+                                caps_changed =
+                                    st.last_status.is_caps_lock != incoming_status.is_caps_lock;
+                                if caps_changed || badge.as_deref() == Some("大写") {
+                                    st.caps_event_at = Some(Instant::now());
+                                }
+                                status_changed = st.last_status.is_ascii_mode
+                                    != incoming_status.is_ascii_mode
+                                    || st.last_status.is_simplified != incoming_status.is_simplified
+                                    || caps_changed;
+                                st.last_status = incoming_status;
+                            }
+                            st.cand_hover = CandHit::None;
                             st.last_event = Some(ev);
                             st.render_candidate();
                             if active {
@@ -1386,10 +1796,20 @@ mod win_impl {
                                     let _ = KillTimer(Some(hwnd), TIMER_BAR_AUTOHIDE);
                                     st.pending_hide_bar = false;
                                 }
-                                let became_active = !st.ime_active;
                                 st.ime_active = true;
+                                if became_active {
+                                    let _ = SetTimer(
+                                        Some(hwnd),
+                                        TIMER_CAPS_POLL,
+                                        CAPS_POLL_MS,
+                                        None,
+                                    );
+                                }
                                 if status_changed || became_active {
                                     st.render_floating_bar();
+                                }
+                                if caps_changed && st.bar_tooltip_hit == BarHit::Ascii {
+                                    st.show_bar_tooltip(BarHit::Ascii);
                                 }
                             } else if st.ime_active && !st.pending_hide_bar {
                                 st.pending_hide_bar = true;
@@ -1509,18 +1929,15 @@ mod win_impl {
                             return;
                         };
                         match hit_test_cand(st, px, py) {
-                            CandHit::Candidate(idx) => {
-                                let label = st
-                                    .cand_hits
-                                    .iter()
-                                    .find(|h| h.index == idx)
-                                    .map(|h| h.label.clone())
-                                    .unwrap_or_else(|| format!("{}", idx + 1));
-                                send_cmd(ImeUiCommand::SelectCandidate {
-                                    session_id: ev.session_id,
-                                    index: idx,
-                                    label,
-                                });
+                            CandHit::Candidate(hit_idx) => {
+                                if let Some(h) = st.cand_hits.get(hit_idx) {
+                                    send_cmd(ImeUiCommand::SelectCandidate {
+                                        session_id: ev.session_id,
+                                        page_no: Some(h.page_no),
+                                        index: h.index,
+                                        label: h.label.clone(),
+                                    });
+                                }
                             }
                             CandHit::PrevPage if ev.context.page_no > 0 => {
                                 send_cmd(ImeUiCommand::ChangePage {
@@ -1548,11 +1965,14 @@ mod win_impl {
                         let Some(ref ev) = st.last_event else {
                             return;
                         };
-                        if let CandHit::Candidate(idx) = hit_test_cand(st, px, py) {
-                            send_cmd(ImeUiCommand::DeleteCandidate {
-                                session_id: ev.session_id,
-                                index: idx,
-                            });
+                        if let CandHit::Candidate(hit_idx) = hit_test_cand(st, px, py) {
+                            if let Some(h) = st.cand_hits.get(hit_idx) {
+                                send_cmd(ImeUiCommand::DeleteCandidate {
+                                    session_id: ev.session_id,
+                                    page_no: Some(h.page_no),
+                                    index: h.index,
+                                });
+                            }
                         }
                     }
                 });
@@ -1779,6 +2199,7 @@ mod win_impl {
                                 st.bar_drag_moved = false;
                                 let pos = (st.bar_x, st.bar_y);
                                 let hit = st.bar_down_hit;
+                                let caps_lock = st.last_status.is_caps_lock;
                                 let bar_rect = st.bar_card_screen_rect();
                                 st.hide_bar_tooltip();
                                 if st.pending_hide_bar {
@@ -1789,14 +2210,14 @@ mod win_impl {
                                         None,
                                     );
                                 }
-                                return Some((moved, pos, hit, bar_rect));
+                                return Some((moved, pos, hit, caps_lock, bar_rect));
                             }
                         }
                     }
                     None
                 });
                 // 先释放 RefCell 再调 ReleaseCapture，彻底避免 WM_CAPTURECHANGED 重入导致 RefCell panic
-                if let Some((moved, pos, hit, bar_rect)) = action {
+                if let Some((moved, pos, hit, caps_lock, bar_rect)) = action {
                     let _ = ReleaseCapture();
                     if moved {
                         send_cmd(ImeUiCommand::SaveFloatingBarPos { x: pos.0, y: pos.1 });
@@ -1809,6 +2230,7 @@ mod win_impl {
                                     anchor_rect: Some(bar_rect),
                                 });
                             }
+                            BarHit::Ascii if caps_lock => send_cmd(ImeUiCommand::ToggleCapsLock),
                             BarHit::Ascii => send_cmd(ImeUiCommand::ToggleAsciiMode),
                             BarHit::Simp => send_cmd(ImeUiCommand::ToggleSimplification),
                             BarHit::Voice => send_cmd(ImeUiCommand::ToggleVoiceInput),
@@ -2015,6 +2437,7 @@ mod win_impl {
                 last_event: None,
                 last_status: ImeStatus {
                     is_simplified: true,
+                    is_caps_lock: is_os_caps_lock_on(),
                     ..Default::default()
                 },
                 cand_scale: 1.0,
@@ -2024,10 +2447,12 @@ mod win_impl {
                 cand_hover: CandHit::None,
                 cand_tracking: false,
                 pill_text: String::new(),
-                pill_is_accent: true,
+                pill_accent: PillAccent::Accent,
+                pill_card_w: 38.0,
                 pill_shown_at: None,
                 pill_pos: (0, 0),
                 pill_dpi: 96.0,
+                caps_event_at: None,
                 bar_x: 0,
                 bar_y: 0,
                 bar_dpi: 96.0,

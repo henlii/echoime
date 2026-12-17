@@ -2150,6 +2150,10 @@ impl Engine {
         });
         result.truncate(self.config.max_candidates.max(1));
 
+        protect_exact_input(&mut result);
+        completions_after_exact_words(&mut result);
+        typos_after_typed(&mut result);
+        fuzzy_after_exact_word(&mut result);
         promote_picked(&mut result);
         self.apply_backspace_demotions(&normalized, at_ms, &mut result);
         self.promote_custom(&mut result);
@@ -2225,7 +2229,8 @@ impl Engine {
                 if result.iter().any(|r| r.text == shown) {
                     continue;
                 }
-                let consumed = if word.end >= full_graph.len() {
+                let is_full = word.end >= full_graph.len();
+                let consumed = if is_full {
                     raw.len()
                 } else {
                     leading + crate::t9::t9_chars_to_bytes(display, word.end)
@@ -2234,7 +2239,14 @@ impl Engine {
                     text: shown,
                     pinyin: word.pinyin.clone(),
                     score: -cost,
-                    features: Feature::default(),
+                    features: Feature {
+                        coverage_score: if is_full { 1.0 } else { 0.0 },
+                        typo_count: word.typos as f32,
+                        typo: if word.typos > 0 { 1.0 } else { 0.0 },
+                        prefix_completion: (word.completion as f32).min(3.0),
+                        full_jianpin: if word.jianpin || word.abbrev > 0 { 1.0 } else { 0.0 },
+                        ..Feature::default()
+                    },
                     consumed,
                     words: vec![CandidateWord {
                         text: word.text,
@@ -2305,6 +2317,7 @@ impl Engine {
             }
         }
         sort_candidates_by_length_desc(&mut result, raw.len(), self.config.max_candidates.max(1));
+        settle_corrections(&mut result, raw.len());
         if let Ok(mut last) = self.last_words.write() {
             last.clear();
             for c in &result {
@@ -2749,22 +2762,28 @@ impl Engine {
             .find(|c| !is_raw_candidate(c))
             .map(|c| c.features.typo_count == 0.0)
             .unwrap_or(false);
-        let to_candidate = |word: BeamWord, cost: f64| Candidate {
-            text: word.text.clone(),
-            pinyin: word.pinyin.clone(),
-            score: -cost,
-            features: Feature {
-                typo_count: word.typos as f32,
-                typo: if word.typos > 0 { 1.0 } else { 0.0 },
-                ..Feature::default()
-            },
-            consumed: word.end,
-            words: vec![CandidateWord {
-                text: word.text,
-                pinyin: word.pinyin,
-                freq: word.freq,
-                known: true,
-            }],
+        let to_candidate = |word: BeamWord, cost: f64| {
+            let is_full = word.end >= total;
+            Candidate {
+                text: word.text.clone(),
+                pinyin: word.pinyin.clone(),
+                score: -cost,
+                features: Feature {
+                    coverage_score: if is_full { 1.0 } else { 0.0 },
+                    typo_count: word.typos as f32,
+                    typo: if word.typos > 0 { 1.0 } else { 0.0 },
+                    prefix_completion: (word.completion as f32).min(3.0),
+                    full_jianpin: if word.jianpin || word.abbrev > 0 { 1.0 } else { 0.0 },
+                    ..Feature::default()
+                },
+                consumed: word.end,
+                words: vec![CandidateWord {
+                    text: word.text,
+                    pinyin: word.pinyin,
+                    freq: word.freq,
+                    known: true,
+                }],
+            }
         };
         let mut whole = Vec::new();
         let mut homophones = Vec::new();
@@ -4340,12 +4359,13 @@ impl Engine {
             .unwrap_or((0.0, 0.0));
 
         let total_swaps: usize = path.words.iter().map(|w| w.swaps).sum();
+        let has_abbrev = path.words.iter().any(|w| w.abbrev > 0);
         Feature {
             kind: if path.words.len() <= 1 { 0.0 } else { 1.0 },
             prob: (path.score - best_score).exp().clamp(0.0, 1.0) as f32,
             coverage_score: path.coverage,
             lm_score_with_previous_txt: path.lm_score as f32,
-            full_jianpin: if path.jianpin { 1.0 } else { 0.0 },
+            full_jianpin: if path.jianpin || has_abbrev { 1.0 } else { 0.0 },
             ltr_valid: if self.ranker.has_ltr() { 1.0 } else { 0.0 },
             history_count,
             // 这个候选本身（整个文本）被选过的热度，不含末词命中
@@ -5494,8 +5514,44 @@ fn sentence_heads(result: &[Candidate], normalized: &str) -> Vec<Candidate> {
     out
 }
 
+/// 判断候选是否为「完全精确匹配」（每个音节都精确对应输入字母，无补全、无简拼、无模糊音、无纠错）。
+fn is_complete_exact(c: &Candidate) -> bool {
+    c.features.typo_count == 0.0
+        && c.features.prefix_completion == 0.0
+        && c.features.other_completion == 0.0
+        && c.features.full_jianpin == 0.0
+        && !c.features.fuzzy
+        && !c.words.is_empty()
+        && c.words.iter().all(|w| w.known)
+}
+
+/// 全长候选的精确度分层：当首选已是完全精确匹配时，将同音节数（或高置信）完全精确匹配
+/// 严格排在尾音补全/简拼/模糊音与纠错之前，生僻字置后。
+fn full_match_tier(c: &Candidate, top_syllables: usize) -> u8 {
+    let exact = is_complete_exact(c);
+    let rare = is_rare_char(c);
+    let alt_low_freq_split = exact
+        && top_syllables > 0
+        && c.pinyin.split_whitespace().count() > top_syllables
+        && c.words.iter().any(|w| w.freq < EXACT_PROTECT_MIN_FREQ);
+    if exact && !rare && !alt_low_freq_split {
+        0
+    } else if c.features.typo_count == 0.0 && !rare && !alt_low_freq_split {
+        1
+    } else if c.features.typo_count > 0.0 && !rare {
+        2
+    } else if exact && !rare {
+        3
+    } else if exact {
+        4
+    } else {
+        5
+    }
+}
+
 /// 严格按匹配长度（`consumed`）从长到短稳定排序，同时保留英文/原始串候选的原始位置：
-/// - 完整匹配（`consumed >= full_len`）保持既有排序（整句/整词/同音词/纠错）；
+/// - 当首选已是完全精确匹配时，全长候选（`consumed >= full_len`）按「完全精确匹配 → 补全/简拼/模糊音 → 纠错 → 生僻字」稳定分层；
+/// - 首选本身是合理补全/纠错/模糊兜底时（如 `zhonggu -> 中国`、`yingai -> 应该`、`mieyou -> 没有`），保留首选并保持全长顺序；
 /// - 前缀匹配按 `consumed` 严格递减（N-1 音节 → … → 1 音节 → 子音节 → 单字母），同长度内常见词/非纠错在前。
 fn sort_candidates_by_length_desc(result: &mut Vec<Candidate>, full_len: usize, max: usize) {
     if result.len() <= 1 {
@@ -5510,7 +5566,13 @@ fn sort_candidates_by_length_desc(result: &mut Vec<Candidate>, full_len: usize, 
             non_raw.push(c);
         }
     }
-    // 按 text 去重：优先保留 consumed 更长的；同 consumed 时优先保留非纠错
+    let top_full = non_raw.iter().find(|c| c.consumed >= full_len);
+    let top_is_exact = top_full.is_some_and(is_complete_exact);
+    let top_syllables = top_full
+        .map(|c| c.pinyin.split_whitespace().count())
+        .unwrap_or(0);
+
+    // 按 text 去重：优先保留 consumed 更长的；同 consumed 时优先保留精确度更高的（完全匹配 > 补全 > 纠错）
     let mut dedup: Vec<Candidate> = Vec::with_capacity(non_raw.len());
     let mut pos_by_text: HashMap<String, usize> = HashMap::with_capacity(non_raw.len());
     for c in non_raw {
@@ -5518,8 +5580,8 @@ fn sort_candidates_by_length_desc(result: &mut Vec<Candidate>, full_len: usize, 
             let existing = &dedup[existing_idx];
             let better = c.consumed > existing.consumed
                 || (c.consumed == existing.consumed
-                    && c.features.typo_count == 0.0
-                    && existing.features.typo_count > 0.0);
+                    && full_match_tier(&c, top_syllables)
+                        < full_match_tier(existing, top_syllables));
             if better {
                 dedup[existing_idx] = c;
             }
@@ -5528,13 +5590,23 @@ fn sort_candidates_by_length_desc(result: &mut Vec<Candidate>, full_len: usize, 
             dedup.push(c);
         }
     }
-    // 稳定排序：consumed 降序；同 consumed 内全长保持既有顺序，前缀按 (纠错, 生僻字) 升序
+    // 稳定排序：consumed 降序；全长在首选为精确匹配时按精确度分层；前缀内按 (纠错, 补全/简拼, 生僻字) 升序
     dedup.sort_by(|a, b| {
         b.consumed.cmp(&a.consumed).then_with(|| {
             if a.consumed >= full_len {
-                std::cmp::Ordering::Equal
+                if top_is_exact {
+                    full_match_tier(a, top_syllables).cmp(&full_match_tier(b, top_syllables))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
             } else {
-                let rank = |c: &Candidate| (c.features.typo_count > 0.0, is_rare_char(c));
+                let rank = |c: &Candidate| {
+                    (
+                        c.features.typo_count > 0.0,
+                        c.features.prefix_completion > 0.0 || c.features.full_jianpin > 0.0,
+                        is_rare_char(c),
+                    )
+                };
                 rank(a).cmp(&rank(b))
             }
         })
@@ -9243,5 +9315,49 @@ mod peer_learning {
         assert!(t9.iter().any(|c| c.text == "你好" && c.consumed == 5));
         assert!(t9.iter().any(|c| c.text == "你" && c.consumed == 2));
         assert!(t9.iter().any(|c| c.text == "们" && c.consumed == 1));
+    }
+
+    #[test]
+    fn exact_homophones_and_chars_always_precede_incomplete_completions() {
+        let lex = lexicon::MemoryLexicon::from_tsv_str(concat!(
+            "shi shi\t事实\t500000\n",
+            "shi shi\t实时\t300000\n",
+            "shi shi\t史诗\t600\n",
+            "shi shi\t石狮\t200\n",
+            "shi shang\t时尚\t900000\n",
+            "shi shuo\t实说\t800000\n",
+            "shi\t是\t9000000\n",
+            "shi\t事\t5000000\n",
+            "shi\t诗\t800\n",
+            "shi\t狮\t300\n",
+            "shuo\t说\t8000000\n",
+            "shang\t上\t9000000\n",
+        ))
+        .unwrap();
+        let mut e = Engine::new(Arc::new(lex), Arc::new(lm::BigramLm::new()));
+        e.set_max_candidates(80);
+
+        // 两音节：所有精确同音词（含低频史诗/石狮）必须排在尾音补全（时尚/实说）之前
+        let list = e.input("shishi");
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        let pos = |w: &str| texts.iter().position(|&t| t == w);
+        let p_ss = pos("史诗").expect("missing 史诗");
+        let p_lion = pos("石狮").expect("missing 石狮");
+        if let Some(p_comp) = pos("时尚") {
+            assert!(p_ss < p_comp && p_lion < p_comp, "精确词被补全挤到后面: {texts:?}");
+        }
+        if let Some(p_comp) = pos("实说") {
+            assert!(p_ss < p_comp && p_lion < p_comp, "精确词被补全挤到后面: {texts:?}");
+        }
+
+        // 单音节：所有本音节精确常用单字（含低频诗/狮）必须排在补全单字之前
+        let single = e.input("shi");
+        let stexts: Vec<&str> = single.iter().map(|c| c.text.as_str()).collect();
+        let spos = |w: &str| stexts.iter().position(|&t| t == w);
+        let p_shi = spos("诗").expect("missing 诗");
+        let p_lion_c = spos("狮").expect("missing 狮");
+        if let Some(p_comp) = spos("上") {
+            assert!(p_shi < p_comp && p_lion_c < p_comp, "精确单字被补全挤到后面: {stexts:?}");
+        }
     }
 }

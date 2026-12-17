@@ -39,6 +39,17 @@ pub struct ImeCandidate {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExpandedCandidateRow {
+    pub page_no: usize,
+    pub start_index: usize,
+    #[serde(default)]
+    pub candidates: Vec<ImeCandidate>,
+    #[serde(default)]
+    pub select_labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImeContext {
     #[serde(default)]
     pub preedit: String,
@@ -60,6 +71,12 @@ pub struct ImeContext {
     pub is_last_page: bool,
     #[serde(default)]
     pub select_labels: Vec<String>,
+    /// 横排非首行展开时的多行窗口（最多 5 行，当前行尽量居中；首行自动收起为空）。
+    #[serde(default)]
+    pub expanded_rows: Vec<ExpandedCandidateRow>,
+    /// 当前全部候选按 `page_size` 划分的总行数（总页数）。
+    #[serde(default)]
+    pub total_pages: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +98,8 @@ pub struct ImeStatus {
     pub is_simplified: bool,
     #[serde(default)]
     pub is_ascii_punct: bool,
+    #[serde(default)]
+    pub is_caps_lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

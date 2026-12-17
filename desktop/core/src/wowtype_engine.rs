@@ -4,7 +4,7 @@
  *
  * 基于纯 Rust 引擎 wowtype-core（MIT OR Apache-2.0）的 EchoIME 桌面端输入法后端。
  */
-use crate::ipc_protocol::{ImeCandidate, ImeContext, ImeStatus};
+use crate::ipc_protocol::{ExpandedCandidateRow, ImeCandidate, ImeContext, ImeStatus};
 use crate::rime_engine::{ImeBackend, KeyProcessOutput};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -29,6 +29,22 @@ const SHIFT_TAP_MAX_MS: u64 = 500;
 const MAX_CONTEXT_CHARS: usize = 160;
 const SAVE_EVERY_COMMITS: u32 = 5;
 const SAVE_MIN_INTERVAL: Duration = Duration::from_secs(5);
+/// Windows 横排翻页展开时最多显示的候选行数。
+pub const EXPANDED_MAX_ROWS: usize = 5;
+
+/// 计算横排非首行展开时应显示的页码区间 `[start_page, end_page)`：
+/// - 第 1 行（`page_no == 0`）或总行数不超过 1 时返回空区间（自动收起为单行）；
+/// - 非首行时最多展示 5 行，并尽量把当前行保持在正中（如共 8 行、当前选中第 4 行 `page_no = 3` → 显示第 2~6 行 `1..6`）。
+pub fn compute_expanded_page_range(page_no: usize, total_pages: usize) -> std::ops::Range<usize> {
+    if page_no == 0 || total_pages <= 1 {
+        return 0..0;
+    }
+    let visible = total_pages.min(EXPANDED_MAX_ROWS);
+    let half = visible / 2;
+    let max_start = total_pages.saturating_sub(visible);
+    let start = page_no.saturating_sub(half).min(max_start);
+    start..(start + visible)
+}
 
 /// 默认独立 WowType 用户数据目录（存放 `user.tsv`、`history.tsv`、`custom.tsv`）。
 pub fn default_echoime_wowtype_dir() -> PathBuf {
@@ -629,12 +645,14 @@ impl WowTypeEngine {
             is_full_shape: false,
             is_simplified: !self.is_traditional,
             is_ascii_punct: self.is_ascii_punct,
+            is_caps_lock: false,
         }
     }
 
     fn build_context(&self, st: &mut SessionState, frame: &Frame) -> ImeContext {
         let page_size = self.session_cfg.page_size.max(1);
         let all = st.session.display_candidates();
+        let total_pages = all.len().div_ceil(page_size);
         let start = frame.cand_start.min(all.len());
         let end = frame.cand_start.saturating_add(frame.cand_count).min(all.len());
         let candidates: Vec<ImeCandidate> = all[start..end]
@@ -647,7 +665,34 @@ impl WowTypeEngine {
         st.last_cand_start = start;
         let highlighted = frame.cand_cursor.unwrap_or(0).min(candidates.len().saturating_sub(1));
         st.last_cand_cursor = highlighted;
+        let page_no = start / page_size;
         let select_labels = (1..=page_size).map(|i| i.to_string()).collect();
+
+        let expanded_rows = if self.settings.horizontal {
+            let range = compute_expanded_page_range(page_no, total_pages);
+            range
+                .map(|p| {
+                    let r_start = (p * page_size).min(all.len());
+                    let r_end = (r_start + page_size).min(all.len());
+                    let row_cands: Vec<ImeCandidate> = all[r_start..r_end]
+                        .iter()
+                        .map(|c| ImeCandidate {
+                            text: c.text.clone(),
+                            comment: c.comment.clone(),
+                        })
+                        .collect();
+                    let row_labels = (1..=row_cands.len()).map(|i| i.to_string()).collect();
+                    ExpandedCandidateRow {
+                        page_no: p,
+                        start_index: r_start,
+                        candidates: row_cands,
+                        select_labels: row_labels,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         ImeContext {
             preedit: frame.preedit.clone(),
@@ -656,11 +701,64 @@ impl WowTypeEngine {
             sel_end: 0,
             candidates,
             highlighted_index: highlighted,
-            page_no: start / page_size,
+            page_no,
             page_size,
             is_last_page: !frame.has_next,
             select_labels,
+            expanded_rows,
+            total_pages,
         }
+    }
+
+    /// 供鼠标跨行点选使用：将指定会话跳转到目标页并校验目标列未越界，便于随后用数字键触发 TSF 提交。
+    pub fn jump_to_page(&mut self, session_id: u64, target_page: usize, col_index: usize) -> bool {
+        let Some(st) = self.sessions.get_mut(&session_id) else {
+            return false;
+        };
+        if !st.session.composing() {
+            return false;
+        }
+        let page_size = self.session_cfg.page_size.max(1);
+        let total = st.session.display_candidates().len();
+        let total_pages = total.div_ceil(page_size);
+        if total_pages == 0 || target_page >= total_pages {
+            return false;
+        }
+        let row_start = target_page * page_size;
+        let row_len = total.saturating_sub(row_start).min(page_size);
+        if col_index >= row_len {
+            return false;
+        }
+        let cur_page = st.session.view().page;
+        if target_page > cur_page {
+            for _ in 0..(target_page - cur_page) {
+                let _ = st.session.key(&Key::action(KeyAction::NextPage));
+            }
+        } else if target_page < cur_page {
+            for _ in 0..(cur_page - target_page) {
+                let _ = st.session.key(&Key::action(KeyAction::PrevPage));
+            }
+        }
+        let new_page = st.session.view().page;
+        st.last_cand_start = new_page * page_size;
+        st.last_cand_cursor = 0;
+        new_page == target_page
+    }
+
+    /// 删除指定页第 `index` 项的用户自造词/调频记录，并刷新候选列表。
+    pub fn delete_candidate_at_page(
+        &mut self,
+        session_id: u64,
+        page_no: usize,
+        index: usize,
+    ) -> KeyProcessOutput {
+        let Some(st) = self.sessions.get_mut(&session_id) else {
+            return KeyProcessOutput::default();
+        };
+        let page_size = self.session_cfg.page_size.max(1);
+        let global = page_no.saturating_mul(page_size).saturating_add(index);
+        let frame = st.session.forget(global);
+        self.finish_frame(session_id, frame, Some(true))
     }
 
     fn record_commit_context(st: &mut SessionState, eng: &Engine, commit: Option<&str>) {
@@ -963,7 +1061,36 @@ impl ImeBackend for WowTypeEngine {
             }
         }
 
-        // 5. 交给 wowtype-core Session 处理
+        // 5. 横排模式下方向下/上与 PageUp/PageDown 统一走整页切换并吃掉边界键，
+        //    避免触发 session.rs 内置 5x5 网格，也避免第 1 行多按一下 ↑ 把编辑器光标移走
+        if self.settings.horizontal
+            && !release
+            && (mods & (modifier::CTRL | modifier::ALT | modifier::SUPER)) == 0
+            && matches!(
+                sym,
+                keysym::DOWN | keysym::UP | keysym::PAGE_DOWN | keysym::PAGE_UP
+            )
+        {
+            let composing = self
+                .sessions
+                .get(&session_id)
+                .is_some_and(|st| st.session.composing());
+            if composing {
+                let action = match sym {
+                    keysym::DOWN | keysym::PAGE_DOWN => KeyAction::NextPage,
+                    _ => KeyAction::PrevPage,
+                };
+                let frame = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .unwrap()
+                    .session
+                    .key(&Key::action(action));
+                return self.finish_frame(session_id, frame, Some(true));
+            }
+        }
+
+        // 6. 交给 wowtype-core Session 处理
         let key = Key {
             keysym: sym,
             modifiers: mods,
@@ -1040,6 +1167,15 @@ impl ImeBackend for WowTypeEngine {
         let global = st.last_cand_start.saturating_add(index);
         let frame = st.session.forget(global);
         self.finish_frame(session_id, frame, Some(true))
+    }
+
+    fn delete_candidate_on_page(
+        &mut self,
+        session_id: u64,
+        page_no: usize,
+        index: usize,
+    ) -> KeyProcessOutput {
+        self.delete_candidate_at_page(session_id, page_no, index)
     }
 
     fn highlight_candidate(&mut self, session_id: u64, index: usize) -> KeyProcessOutput {
@@ -1484,6 +1620,99 @@ mod tests {
         router.backend_mut().sync_user_data_silent().unwrap();
         assert!(sync_dir.join("pc-test/echoime_wowtype.user.tsv").is_file());
 
+        // 11. 5 行展开窗口滑动居中与自动收起（前一步单按 Shift 切了英文，先切回中文）
+        router.handle(IpcRequest::SetOption {
+            session_id: sid,
+            option: "ascii_mode".to_string(),
+            value: false,
+        });
+        let ctx_p0 = type_ascii(&mut router, sid, "shi");
+        assert_eq!(ctx_p0.page_no, 0);
+        assert!(ctx_p0.expanded_rows.is_empty(), "第 1 行不应展开");
+        assert!(ctx_p0.total_pages >= 8, "shi 应有多页候选，实际 {}", ctx_p0.total_pages);
+
+        // 按下方向下键（↓）进入第 2 行 -> 展开 5 行（第 1~5 行）
+        let (_, ev_p1) = router.handle(IpcRequest::ProcessKey {
+            session_id: sid,
+            keycode: keysym::DOWN as i32,
+            mask: 0,
+            has_surrounding: false,
+            left_context: String::new(),
+            right_context: String::new(),
+        });
+        let ctx_p1 = ev_p1.unwrap().context;
+        assert_eq!(ctx_p1.page_no, 1);
+        let pages_p1: Vec<usize> = ctx_p1.expanded_rows.iter().map(|r| r.page_no).collect();
+        assert_eq!(pages_p1, vec![0, 1, 2, 3, 4]);
+
+        // 再翻两次到第 4 行（page_no = 3）-> 居中显示第 2~6 行（page_no = 1..=5）
+        for _ in 0..2 {
+            let _ = router.handle(IpcRequest::ChangePage {
+                session_id: sid,
+                backward: false,
+            });
+        }
+        let (st_resp, _) = router.handle(IpcRequest::GetStatus { session_id: sid });
+        let ctx_p3 = match st_resp {
+            IpcResponse::State { context, .. } => context,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(ctx_p3.page_no, 3);
+        let pages_p3: Vec<usize> = ctx_p3.expanded_rows.iter().map(|r| r.page_no).collect();
+        assert_eq!(pages_p3, vec![1, 2, 3, 4, 5]);
+
+        // 跨行跳转到第 2 行（page_no = 1）后直接选第 2 个词上屏
+        let expected_pick = ctx_p3.expanded_rows[0].candidates[1].text.clone();
+        assert!(router.backend_mut().jump_to_page(sid, 1, 1));
+        assert!(!router.backend_mut().jump_to_page(sid, 1, 99));
+        let (pick_resp, _) = router.handle(IpcRequest::ProcessKey {
+            session_id: sid,
+            keycode: b'2' as i32,
+            mask: 0,
+            has_surrounding: false,
+            left_context: String::new(),
+            right_context: String::new(),
+        });
+        match pick_resp {
+            IpcResponse::KeyResult { commit, .. } => {
+                assert_eq!(commit.as_deref(), Some(expected_pick.as_str()));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 切回第 1 行自动收起
+        let _ = type_ascii(&mut router, sid, "shi");
+        let _ = router.handle(IpcRequest::ChangePage {
+            session_id: sid,
+            backward: false,
+        });
+        let (_, ev_back) = router.handle(IpcRequest::ChangePage {
+            session_id: sid,
+            backward: true,
+        });
+        let ctx_back = ev_back.unwrap().context;
+        assert_eq!(ctx_back.page_no, 0);
+        assert!(ctx_back.expanded_rows.is_empty(), "切回第 1 行必须自动收起");
+
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn expanded_page_window_keeps_active_row_centered() {
+        // 共 8 行：
+        assert_eq!(compute_expanded_page_range(0, 8), 0..0); // 第 1 行收起
+        assert_eq!(compute_expanded_page_range(1, 8), 0..5); // 第 2 行 -> 12345
+        assert_eq!(compute_expanded_page_range(2, 8), 0..5); // 第 3 行 -> 12345
+        assert_eq!(compute_expanded_page_range(3, 8), 1..6); // 第 4 行 -> 23456
+        assert_eq!(compute_expanded_page_range(4, 8), 2..7); // 第 5 行 -> 34567
+        assert_eq!(compute_expanded_page_range(5, 8), 3..8); // 第 6 行 -> 45678
+        assert_eq!(compute_expanded_page_range(6, 8), 3..8); // 第 7 行 -> 45678
+        assert_eq!(compute_expanded_page_range(7, 8), 3..8); // 第 8 行 -> 45678
+
+        // 不足 5 行时展示全部行：
+        assert_eq!(compute_expanded_page_range(0, 3), 0..0);
+        assert_eq!(compute_expanded_page_range(1, 3), 0..3);
+        assert_eq!(compute_expanded_page_range(2, 3), 0..3);
+        assert_eq!(compute_expanded_page_range(0, 1), 0..0);
     }
 }

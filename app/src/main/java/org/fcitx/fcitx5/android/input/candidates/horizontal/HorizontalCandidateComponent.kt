@@ -9,9 +9,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.CandidateWord
@@ -48,18 +45,21 @@ class HorizontalCandidateComponent :
     private var hasMoreCandidates: Boolean = false
     private var isLocalPredictionMode: Boolean = false
     private var onLocalPredictionClick: ((String) -> Unit)? = null
+    var lastVisibleCount: Int = 1
+        private set
 
-    // Since expanded candidate window is created once the expand button was clicked,
-    // we need to replay the last offset
-    private val _expandedCandidateOffset = MutableSharedFlow<Int>(
-        replay = 1,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST
-    )
-
-    val expandedCandidateOffset = _expandedCandidateOffset.asSharedFlow()
+    fun isExpandedEmpty(): Boolean {
+        return if (adapter.itemCount == 0) {
+            true
+        } else {
+            adapter.total >= 0 && adapter.total <= lastVisibleCount
+        }
+    }
 
     private fun refreshExpanded(visibleCount: Int) {
-        _expandedCandidateOffset.tryEmit(visibleCount)
+        if (visibleCount > 0) {
+            lastVisibleCount = visibleCount
+        }
         val isEmpty = if (adapter.itemCount == 0) {
             true
         } else {

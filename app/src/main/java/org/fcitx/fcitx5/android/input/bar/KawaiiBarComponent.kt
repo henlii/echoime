@@ -467,14 +467,17 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     val expandButtonStateMachine = ExpandButtonStateMachine.new {
         when (it) {
             ClickToAttachWindow -> {
+                candidateUi.setExpandedMode(false)
                 setExpandButtonToAttach()
                 setExpandButtonEnabled(true)
             }
             ClickToDetachWindow -> {
+                candidateUi.setExpandedMode(true)
                 setExpandButtonToDetach()
                 setExpandButtonEnabled(true)
             }
             Hidden -> {
+                candidateUi.setExpandedMode(false)
                 setExpandButtonEnabled(false)
             }
         }

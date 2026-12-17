@@ -26,6 +26,7 @@ mod transfer;
 mod transfer_chat;
 mod transfer_hub;
 mod updater;
+mod voice_bilingual;
 mod weasel_config;
 mod webdav;
 mod webview_window;
@@ -726,7 +727,7 @@ pub(crate) fn handle_voice_hotkey(state: Arc<AppState>) {
         };
         match raw_text {
             Ok(text) => {
-                let final_text = if cfg.llm_post_process_enabled {
+                let polished_or_raw = if cfg.llm_post_process_enabled {
                     *state.voice_status.write().unwrap() = "正在 AI 润色…".to_string();
                     overlay_popups::update_voice_overlay(VoiceWavePhase::Polishing);
                     match ai_client::polish_voice_transcript(&cfg, &text) {
@@ -739,6 +740,12 @@ pub(crate) fn handle_voice_hotkey(state: Arc<AppState>) {
                 } else {
                     text
                 };
+                let user_english = voice_bilingual::load_default_user_english_words(40);
+                let final_text = voice_bilingual::post_process_voice_text(
+                    &polished_or_raw,
+                    &user_english,
+                    cfg.ime_auto_space_cn_en,
+                );
                 let ok = platform::paste_text_to_window(&state, target_hwnd, &final_text);
                 let preview: String = final_text.chars().take(28).collect();
                 if ok {

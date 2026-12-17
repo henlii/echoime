@@ -187,7 +187,7 @@ object EchoOfflineAsrClient {
                     sendCancelSafe(remote)
                     return
                 }
-                val startBundle = buildModelBundle(modelSpec, files).apply {
+                val startBundle = buildModelBundle(appCtx, modelSpec, files).apply {
                     putString(EchoOfflineAsrService.KEY_SESSION_ID, sessionId)
                 }
                 remote.send(Message.obtain(null, EchoOfflineAsrService.MSG_STREAM_START).apply {
@@ -277,7 +277,7 @@ object EchoOfflineAsrClient {
             try {
                 val remote = ensureConnected(appCtx)
                 val msg = Message.obtain(null, EchoOfflineAsrService.MSG_WARMUP).apply {
-                    data = buildModelBundle(modelSpec, files)
+                    data = buildModelBundle(appCtx, modelSpec, files)
                 }
                 try {
                     remote.send(msg)
@@ -324,7 +324,7 @@ object EchoOfflineAsrClient {
             val deferred = CompletableDeferred<Result<OfflineTranscribeResult>>()
             pending[reqId] = deferred
 
-            val bundle = buildModelBundle(modelSpec, files).apply {
+            val bundle = buildModelBundle(appCtx, modelSpec, files).apply {
                 putString(EchoOfflineAsrService.KEY_REQUEST_ID, reqId)
                 putBoolean(EchoOfflineAsrService.KEY_IS_PREVIEW, isPreview)
                 if (pcmBytes.size <= INLINE_PCM_LIMIT_BYTES) {
@@ -372,17 +372,38 @@ object EchoOfflineAsrClient {
     }
 
     private fun buildModelBundle(
+        appCtx: Context,
         modelSpec: EchoOfflineModelSpec,
         files: EchoOfflineAsrModelLocator.ResolvedAsrModelFiles
-    ): Bundle = Bundle().apply {
-        putString(EchoOfflineAsrService.KEY_MODEL_ID, modelSpec.id)
-        putString(EchoOfflineAsrService.KEY_ARCH, files.arch.name)
-        putString(EchoOfflineAsrService.KEY_TOKENS_PATH, files.tokensPath)
-        putString(EchoOfflineAsrService.KEY_ENCODER_PATH, files.encoderPath)
-        putString(EchoOfflineAsrService.KEY_DECODER_PATH, files.decoderPath)
-        putString(EchoOfflineAsrService.KEY_JOINER_PATH, files.joinerPath)
-        putString(EchoOfflineAsrService.KEY_MERGED_DECODER_PATH, files.mergedDecoderPath)
-        putString(EchoOfflineAsrService.KEY_SINGLE_MODEL_PATH, files.singleModelPath)
+    ): Bundle {
+        val hotwordsPath = files.hotwordsPath.ifBlank {
+            if (files.arch == org.fcitx.fcitx5.android.echoime.ai.EchoAsrModelArch.ONLINE_TRANSDUCER) {
+                val userEnglish = org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper
+                    .loadUserEnglishWords(limit = 35)
+                org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper
+                    .prepareTransducerHotwordsFile(
+                        modelId = modelSpec.id,
+                        tokensPath = files.tokensPath,
+                        bpeVocabPath = files.bpeVocabPath,
+                        userEnglish = userEnglish,
+                        cacheDir = appCtx.cacheDir
+                    )
+            } else {
+                ""
+            }
+        }
+        return Bundle().apply {
+            putString(EchoOfflineAsrService.KEY_MODEL_ID, modelSpec.id)
+            putString(EchoOfflineAsrService.KEY_ARCH, files.arch.name)
+            putString(EchoOfflineAsrService.KEY_TOKENS_PATH, files.tokensPath)
+            putString(EchoOfflineAsrService.KEY_ENCODER_PATH, files.encoderPath)
+            putString(EchoOfflineAsrService.KEY_DECODER_PATH, files.decoderPath)
+            putString(EchoOfflineAsrService.KEY_JOINER_PATH, files.joinerPath)
+            putString(EchoOfflineAsrService.KEY_MERGED_DECODER_PATH, files.mergedDecoderPath)
+            putString(EchoOfflineAsrService.KEY_SINGLE_MODEL_PATH, files.singleModelPath)
+            putString(EchoOfflineAsrService.KEY_BPE_VOCAB_PATH, files.bpeVocabPath)
+            putString(EchoOfflineAsrService.KEY_HOTWORDS_PATH, hotwordsPath)
+        }
     }
 
     private fun unbindSafely() {

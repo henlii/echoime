@@ -431,11 +431,55 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         currentInputConnection.setSelection(target, target)
     }
 
-    fun commitText(text: String, cursor: Int = -1) {
+    private fun shouldApplyAutoSpaceCnEn(): Boolean {
+        if (!AppPrefs.getInstance().echoVoice.autoSpaceCnEn.getValue()) return false
+        val info = currentInputEditorInfo ?: return true
+        val type = info.inputType
+        val cls = type and android.text.InputType.TYPE_MASK_CLASS
+        if (cls != android.text.InputType.TYPE_CLASS_TEXT) return false
+        val variation = type and android.text.InputType.TYPE_MASK_VARIATION
+        return when (variation) {
+            android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            android.text.InputType.TYPE_TEXT_VARIATION_URI,
+            android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            android.text.InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS -> false
+            else -> true
+        }
+    }
+
+    fun isAutoSpaceCnEnAllowedForCurrentEditor(): Boolean = shouldApplyAutoSpaceCnEn()
+
+    fun commitText(text: String, cursor: Int = -1, applyAutoSpace: Boolean = true) {
         val ic = currentInputConnection ?: return
+        val effectiveText = if (applyAutoSpace && cursor == -1 && text.isNotEmpty() && shouldApplyAutoSpaceCnEn()) {
+            val spaced = org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper.formatCnEnSpacing(text)
+            val beforeChar = runCatching {
+                if (composing.isEmpty()) {
+                    ic.getTextBeforeCursor(1, 0)?.lastOrNull()
+                } else {
+                    val offsetInComposing = (selection.latest.start - composing.start)
+                        .coerceIn(0, composingText.length)
+                    val need = offsetInComposing + 1
+                    val rawBefore = ic.getTextBeforeCursor(need, 0)
+                    if (rawBefore != null && rawBefore.length >= need) rawBefore[rawBefore.length - need] else null
+                }
+            }.getOrNull()
+            if (beforeChar != null &&
+                spaced.isNotEmpty() &&
+                org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper.needsCnEnSpace(beforeChar, spaced.first())
+            ) {
+                " $spaced"
+            } else {
+                spaced
+            }
+        } else {
+            text
+        }
         // when composing text equals commit content, finish composing text as-is
-        if (composing.isNotEmpty() && composingText.toString() == text) {
-            val c = if (cursor == -1) text.length else cursor
+        if (composing.isNotEmpty() && composingText.toString() == effectiveText) {
+            val c = if (cursor == -1) effectiveText.length else cursor
             val target = composing.start + c
             resetComposingState()
             ic.withBatchEdit {
@@ -452,13 +496,13 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         val start = if (composing.isEmpty()) selection.latest.start else composing.start
         resetComposingState()
         if (cursor == -1) {
-            selection.predict(start + text.length)
-            ic.commitText(text, 1)
+            selection.predict(start + effectiveText.length)
+            ic.commitText(effectiveText, 1)
         } else {
             val target = start + cursor
             selection.predict(target)
             ic.withBatchEdit {
-                commitText(text, 1)
+                commitText(effectiveText, 1)
                 setSelection(target, target)
             }
         }

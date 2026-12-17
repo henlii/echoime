@@ -77,8 +77,9 @@ class EchoAsrClient(
                     .addFormDataPart("model", effectiveModel)
                     .addFormDataPart("response_format", "json")
                     .apply {
-                        if (language.isNotBlank()) {
-                            addFormDataPart("language", language.trim())
+                        val lang = language.trim()
+                        if (lang.isNotEmpty() && !lang.equals("auto", ignoreCase = true)) {
+                            addFormDataPart("language", lang)
                         }
                         if (prompt.isNotBlank()) {
                             addFormDataPart("prompt", prompt.trim())

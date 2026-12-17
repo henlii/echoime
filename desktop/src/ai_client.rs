@@ -118,7 +118,7 @@ fn default_provider_true() -> bool {
 }
 
 fn default_provider_lang() -> String {
-    "zh".to_string()
+    String::new()
 }
 
 pub fn mask_api_key(key: &str) -> String {
@@ -153,7 +153,7 @@ pub fn builtin_model_providers() -> Vec<ModelProviderConfig> {
             asr_models: asr_models.iter().map(|s| (*s).into()).collect(),
             supports_llm: true,
             supports_asr,
-            language: "zh".into(),
+            language: String::new(),
             timeout_sec: 20,
             built_in: true,
             note: note.into(),
@@ -341,7 +341,7 @@ pub fn merged_model_providers(cfg: &AppConfig) -> Vec<ModelProviderConfig> {
                     },
                     supports_llm: true,
                     supports_asr: is_asr,
-                    language: "zh".into(),
+                    language: String::new(),
                     timeout_sec: 20,
                     built_in: false,
                     note: "从已有端点配置自动迁移".into(),
@@ -526,11 +526,7 @@ pub fn migrate_configured_models(cfg: &mut AppConfig) -> bool {
             backup_url: backup_url.trim().to_string(),
             api_key: api_key.trim().to_string(),
             model: mdl.to_string(),
-            language: if language.trim().is_empty() {
-                "zh".to_string()
-            } else {
-                language.trim().to_string()
-            },
+            language: language.trim().to_string(),
             timeout_sec: timeout_sec.clamp(5, 120),
         });
         Some(id)
@@ -629,7 +625,7 @@ pub fn migrate_configured_models(cfg: &mut AppConfig) -> bool {
             &cfg.llm_backup_url,
             &cfg.llm_api_key,
             &cfg.llm_model,
-            "zh",
+            "",
             cfg.llm_timeout_sec,
         ) {
             if cfg.selected_llm_model_id.is_empty() {
@@ -692,11 +688,7 @@ pub fn sync_flat_fields_from_selection(cfg: &mut AppConfig) {
             cfg.asr_backup_url = m.backup_url;
             cfg.asr_api_key = m.api_key;
             cfg.asr_model = m.model;
-            cfg.asr_language = if m.language.trim().is_empty() {
-                "zh".to_string()
-            } else {
-                m.language
-            };
+            cfg.asr_language = m.language.trim().to_string();
             cfg.asr_timeout_sec = m.timeout_sec.clamp(5, 120);
         }
     }
@@ -784,7 +776,7 @@ pub fn builtin_asr_presets() -> Vec<OnlineEndpointPreset> {
             backup_url: String::new(),
             api_key: String::new(),
             model: "whisper-large-v3-turbo".into(),
-            language: "zh".into(),
+            language: String::new(),
             prompt: String::new(),
             timeout_sec: 20,
             built_in: true,
@@ -798,7 +790,7 @@ pub fn builtin_asr_presets() -> Vec<OnlineEndpointPreset> {
             backup_url: String::new(),
             api_key: String::new(),
             model: "FunAudioLLM/SenseVoiceSmall".into(),
-            language: "zh".into(),
+            language: String::new(),
             prompt: String::new(),
             timeout_sec: 25,
             built_in: true,
@@ -812,7 +804,7 @@ pub fn builtin_asr_presets() -> Vec<OnlineEndpointPreset> {
             backup_url: String::new(),
             api_key: String::new(),
             model: "gpt-4o-mini-transcribe".into(),
-            language: "zh".into(),
+            language: String::new(),
             prompt: String::new(),
             timeout_sec: 25,
             built_in: true,
@@ -826,7 +818,7 @@ pub fn builtin_asr_presets() -> Vec<OnlineEndpointPreset> {
             backup_url: String::new(),
             api_key: String::new(),
             model: "whisper-1".into(),
-            language: "zh".into(),
+            language: String::new(),
             prompt: String::new(),
             timeout_sec: 20,
             built_in: true,
@@ -1044,8 +1036,9 @@ pub fn build_asr_multipart_body(
     if !model.trim().is_empty() {
         push_field(&mut body, "model", model.trim());
     }
-    if !language.trim().is_empty() {
-        push_field(&mut body, "language", language.trim());
+    let lang = language.trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+        push_field(&mut body, "language", lang);
     }
     if !prompt.trim().is_empty() {
         push_field(&mut body, "prompt", prompt.trim());
@@ -1074,13 +1067,16 @@ pub fn transcribe_wav_online(cfg: &AppConfig, wav_bytes: &[u8]) -> Result<String
         .build()
         .map_err(|e| format!("初始化 ASR 客户端失败：{e}"))?;
 
+    let user_english = crate::voice_bilingual::load_default_user_english_words(35);
+    let effective_prompt =
+        crate::voice_bilingual::build_online_asr_prompt(&cfg.asr_prompt, &user_english);
     let boundary = format!("----EchoIMEBoundary{}", now_ms());
     let body = build_asr_multipart_body(
         &boundary,
         wav_bytes,
         &cfg.asr_model,
         &cfg.asr_language,
-        &cfg.asr_prompt,
+        &effective_prompt,
     );
     let content_type = format!("multipart/form-data; boundary={boundary}");
 
@@ -1285,44 +1281,80 @@ pub fn transcribe_wav_offline(cfg: &AppConfig, wav_bytes: &[u8]) -> Result<Strin
     let tmp_wav = cache_dir.join(format!("voice_tmp_{}.wav", now_ms()));
     fs::write(&tmp_wav, wav_bytes).map_err(|e| format!("写入临时 WAV 失败：{e}"))?;
 
-    let mut cmd = Command::new(&cli_path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.arg(format!("--tokens={}", files.tokens_path.display()));
-    match arch {
-        AsrModelArch::OnlineTransducer => {
-            if let Some(ref enc) = files.encoder_path {
-                cmd.arg(format!("--encoder={}", enc.display()));
+    let build_base_cmd = |use_hotwords: Option<&PathBuf>| -> Command {
+        let mut cmd = Command::new(&cli_path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.arg(format!("--tokens={}", files.tokens_path.display()));
+        match arch {
+            AsrModelArch::OnlineTransducer => {
+                if let Some(ref enc) = files.encoder_path {
+                    cmd.arg(format!("--encoder={}", enc.display()));
+                }
+                if let Some(ref dec) = files.decoder_path {
+                    cmd.arg(format!("--decoder={}", dec.display()));
+                }
+                if let Some(ref join) = files.joiner_path {
+                    cmd.arg(format!("--joiner={}", join.display()));
+                }
+                if let Some(hw_path) = use_hotwords {
+                    cmd.arg("--decoding-method=modified_beam_search");
+                    cmd.arg("--max-active-paths=4");
+                    cmd.arg(format!("--hotwords-file={}", hw_path.display()));
+                    cmd.arg("--hotwords-score=1.5");
+                    if let Some(ref vocab) = files.bpe_vocab_path {
+                        cmd.arg("--modeling-unit=cjkchar+bpe");
+                        cmd.arg(format!("--bpe-vocab={}", vocab.display()));
+                    }
+                }
             }
-            if let Some(ref dec) = files.decoder_path {
-                cmd.arg(format!("--decoder={}", dec.display()));
+            AsrModelArch::OfflineSenseVoice => {
+                if let Some(ref m) = files.single_model_path {
+                    cmd.arg(format!("--sense-voice-model={}", m.display()));
+                    cmd.arg("--sense-voice-language=auto");
+                    cmd.arg("--sense-voice-use-itn=1");
+                }
             }
-            if let Some(ref join) = files.joiner_path {
-                cmd.arg(format!("--joiner={}", join.display()));
+            AsrModelArch::OfflineMoonshineV2 => {
+                if let Some(ref enc) = files.encoder_path {
+                    cmd.arg(format!("--moonshine-encoder={}", enc.display()));
+                }
+                if let Some(ref dec) = files.merged_decoder_path {
+                    cmd.arg(format!("--moonshine-merged-decoder={}", dec.display()));
+                }
             }
         }
-        AsrModelArch::OfflineSenseVoice => {
-            if let Some(ref m) = files.single_model_path {
-                cmd.arg(format!("--sense-voice-model={}", m.display()));
-                cmd.arg("--sense-voice-use-itn=1");
-            }
-        }
-        AsrModelArch::OfflineMoonshineV2 => {
-            if let Some(ref enc) = files.encoder_path {
-                cmd.arg(format!("--moonshine-encoder={}", enc.display()));
-            }
-            if let Some(ref dec) = files.merged_decoder_path {
-                cmd.arg(format!("--moonshine-merged-decoder={}", dec.display()));
-            }
-        }
-    }
-    cmd.arg(&tmp_wav);
+        cmd.arg(&tmp_wav);
+        cmd
+    };
 
-    let output = cmd.output();
+    let hotwords_path = if matches!(arch, AsrModelArch::OnlineTransducer) {
+        let user_english = crate::voice_bilingual::load_default_user_english_words(35);
+        crate::voice_bilingual::prepare_transducer_hotwords_file(
+            spec.id,
+            &files.tokens_path,
+            files.bpe_vocab_path.as_deref(),
+            &user_english,
+            &cache_dir,
+        )
+    } else {
+        None
+    };
+
+    let mut output = build_base_cmd(hotwords_path.as_ref()).output();
+    if hotwords_path.is_some()
+        && output
+            .as_ref()
+            .map(|o| !o.status.success())
+            .unwrap_or(false)
+    {
+        // 旧版或不支持热词参数的 sherpa-onnx CLI 自动回退贪心解码，保证识别不中断
+        output = build_base_cmd(None).output();
+    }
     let _ = fs::remove_file(&tmp_wav);
 
     let output = output.map_err(|e| format!("执行离线识别 CLI 失败：{e}"))?;
@@ -1499,10 +1531,15 @@ pub fn polish_voice_transcript(cfg: &AppConfig, raw_text: &str) -> Result<String
     if !eff.llm_post_process_enabled || eff.llm_primary_url.trim().is_empty() {
         return Ok(raw_text.to_string());
     }
+    let user_english = crate::voice_bilingual::load_default_user_english_words(25);
+    let system_prompt = crate::voice_bilingual::build_voice_polish_system_prompt(
+        &eff.llm_system_prompt,
+        &user_english,
+    );
     let cancel = AtomicBool::new(false);
     let polished = stream_chat_completion(
         &eff,
-        &eff.llm_system_prompt,
+        &system_prompt,
         raw_text,
         &cancel,
         |_| {},

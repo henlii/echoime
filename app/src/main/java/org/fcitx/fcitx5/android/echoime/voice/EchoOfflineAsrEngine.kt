@@ -207,31 +207,69 @@ class EchoOfflineAsrEngine {
         modelId: String,
         files: EchoOfflineAsrModelLocator.ResolvedAsrModelFiles
     ): Long {
-        if (loadedModelId == modelId && (onlineRecognizer != null || offlineRecognizer != null)) {
+        val hwFile = files.hotwordsPath.takeIf { it.isNotBlank() }?.let { java.io.File(it) }?.takeIf { it.isFile && it.length() > 0L }
+        val effectiveKey = if (hwFile != null) {
+            "$modelId|hw:${hwFile.absolutePath}:${hwFile.lastModified()}:${hwFile.length()}"
+        } else {
+            modelId
+        }
+        if (loadedModelId == effectiveKey && (onlineRecognizer != null || offlineRecognizer != null)) {
             return 0L
         }
         unload()
         val loadStart = SystemClock.elapsedRealtime()
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        var hotwordsApplied = false
         when (files.arch) {
             EchoAsrModelArch.ONLINE_TRANSDUCER -> {
-                val config = OnlineRecognizerConfig(
-                    featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
-                    modelConfig = OnlineModelConfig(
-                        transducer = OnlineTransducerModelConfig(
-                            encoder = files.encoderPath,
-                            decoder = files.decoderPath,
-                            joiner = files.joinerPath
-                        ),
-                        tokens = files.tokensPath,
-                        numThreads = threads,
-                        provider = "cpu",
-                        modelType = ""
+                val hasBpeVocab = files.bpeVocabPath.isNotBlank() && java.io.File(files.bpeVocabPath).isFile
+                val baseModelConfig = OnlineModelConfig(
+                    transducer = OnlineTransducerModelConfig(
+                        encoder = files.encoderPath,
+                        decoder = files.decoderPath,
+                        joiner = files.joinerPath
                     ),
-                    enableEndpoint = false,
-                    decodingMethod = "greedy_search"
+                    tokens = files.tokensPath,
+                    numThreads = threads,
+                    provider = "cpu",
+                    modelType = ""
                 )
-                onlineRecognizer = OnlineRecognizer(assetManager = null, config = config)
+                val recognizer = if (hwFile != null) {
+                    runCatching {
+                        val hwModelConfig = if (hasBpeVocab) {
+                            baseModelConfig.copy(
+                                modelingUnit = "cjkchar+bpe",
+                                bpeVocab = files.bpeVocabPath
+                            )
+                        } else {
+                            baseModelConfig
+                        }
+                        val hwConfig = OnlineRecognizerConfig(
+                            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                            modelConfig = hwModelConfig,
+                            enableEndpoint = false,
+                            decodingMethod = "modified_beam_search",
+                            maxActivePaths = 4,
+                            hotwordsFile = hwFile.absolutePath,
+                            hotwordsScore = 1.5f
+                        )
+                        OnlineRecognizer(assetManager = null, config = hwConfig)
+                    }.onFailure { err ->
+                        Timber.w(err, "EchoOfflineAsrEngine hotwords init failed, falling back to greedy_search")
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                hotwordsApplied = recognizer != null
+                onlineRecognizer = recognizer ?: OnlineRecognizer(
+                    assetManager = null,
+                    config = OnlineRecognizerConfig(
+                        featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                        modelConfig = baseModelConfig,
+                        enableEndpoint = false,
+                        decodingMethod = "greedy_search"
+                    )
+                )
             }
             EchoAsrModelArch.OFFLINE_SENSE_VOICE -> {
                 val config = OfflineRecognizerConfig(
@@ -267,9 +305,16 @@ class EchoOfflineAsrEngine {
                 offlineRecognizer = OfflineRecognizer(assetManager = null, config = config)
             }
         }
-        loadedModelId = modelId
+        loadedModelId = effectiveKey
         val loadMs = (SystemClock.elapsedRealtime() - loadStart).coerceAtLeast(0L)
-        Timber.i("EchoOfflineAsrEngine loaded model=%s arch=%s threads=%d in %dms", modelId, files.arch, threads, loadMs)
+        Timber.i(
+            "EchoOfflineAsrEngine loaded model=%s arch=%s hotwords=%s threads=%d in %dms",
+            modelId,
+            files.arch,
+            hotwordsApplied,
+            threads,
+            loadMs
+        )
         return loadMs
     }
 

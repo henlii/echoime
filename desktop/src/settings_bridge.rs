@@ -987,8 +987,7 @@ pub fn handle_command(
             let supports_asr = bool_field(&payload, "supportsAsr").unwrap_or(false);
             let language = str_field(&payload, "language")
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "zh".to_string());
+                .unwrap_or_default();
             let timeout_sec = u64_field(&payload, "timeoutSec").unwrap_or(20).clamp(5, 120);
             let llm_models: Vec<String> = payload
                 .get("llmModels")
@@ -1248,8 +1247,7 @@ pub fn handle_command(
             let model = str_field(&payload, "model").unwrap_or_default().trim().to_string();
             let language = str_field(&payload, "language")
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "zh".to_string());
+                .unwrap_or_default();
             let timeout_sec = u64_field(&payload, "timeoutSec").unwrap_or(20).clamp(5, 120);
             if base_url.is_empty() {
                 return Err("请填写 API 接口地址".to_string());

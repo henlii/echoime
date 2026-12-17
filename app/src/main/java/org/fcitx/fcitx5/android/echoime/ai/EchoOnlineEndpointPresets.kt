@@ -49,7 +49,7 @@ object EchoOnlineEndpointCatalog {
             name = "Groq Whisper（极速）",
             primaryUrl = "https://api.groq.com/openai/v1",
             model = "whisper-large-v3-turbo",
-            language = "zh",
+            language = "",
             timeoutSec = 20,
             builtIn = true,
             note = "OpenAI 兼容，延迟低"
@@ -60,7 +60,7 @@ object EchoOnlineEndpointCatalog {
             name = "硅基流动 SenseVoice",
             primaryUrl = "https://api.siliconflow.cn/v1",
             model = "FunAudioLLM/SenseVoiceSmall",
-            language = "zh",
+            language = "",
             timeoutSec = 25,
             builtIn = true,
             note = "国内直连，中文准确度高"
@@ -71,7 +71,7 @@ object EchoOnlineEndpointCatalog {
             name = "OpenAI Transcribe",
             primaryUrl = "https://api.openai.com/v1",
             model = "gpt-4o-mini-transcribe",
-            language = "zh",
+            language = "",
             timeoutSec = 25,
             builtIn = true,
             note = "OpenAI 官方语音接口"
@@ -82,7 +82,7 @@ object EchoOnlineEndpointCatalog {
             name = "自建 Whisper / FunASR 网关示例",
             primaryUrl = "http://192.168.1.10:8000/v1",
             model = "whisper-1",
-            language = "zh",
+            language = "",
             timeoutSec = 20,
             builtIn = true,
             note = "请改为你的局域网或自建服务地址"

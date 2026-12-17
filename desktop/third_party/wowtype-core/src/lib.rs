@@ -152,15 +152,27 @@ const BACKSPACE_DEMOTE_TTL_MS: u64 = 90_000;
 /// 会话级短期话题词缓存上限（仅内存，不落盘）。
 const SESSION_TOPIC_CAP: usize = 28;
 
-/// 高频科技与日常英文缩写标准写法（兼作中英混排锚点与大小写还原）。
+/// 高频科技与日常英文缩写标准写法（兼作中英混排锚点、语音热词与大小写还原）。
 const TECH_ENGLISH_WORDS: &[(&str, &str)] = &[
     ("ai", "AI"), ("ios", "iOS"), ("api", "API"), ("app", "App"), ("wifi", "WiFi"),
     ("pdf", "PDF"), ("ppt", "PPT"), ("doc", "Doc"), ("xls", "XLS"), ("zip", "ZIP"),
-    ("github", "GitHub"), ("iphone", "iPhone"), ("ipad", "iPad"), ("macos", "macOS"),
+    ("github", "GitHub"), ("gitlab", "GitLab"), ("gitee", "Gitee"),
+    ("iphone", "iPhone"), ("ipad", "iPad"), ("macos", "macOS"), ("macbook", "MacBook"), ("airpods", "AirPods"),
     ("vscode", "VSCode"), ("wechat", "WeChat"), ("docker", "Docker"), ("python", "Python"),
     ("linux", "Linux"), ("android", "Android"), ("windows", "Windows"), ("rust", "Rust"),
     ("swift", "Swift"), ("kotlin", "Kotlin"), ("java", "Java"), ("golang", "Golang"), ("go", "Go"),
-    ("llm", "LLM"), ("gpt", "GPT"), ("sdk", "SDK"), ("cli", "CLI"), ("gui", "GUI"),
+    ("llm", "LLM"), ("gpt", "GPT"), ("chatgpt", "ChatGPT"), ("claude", "Claude"), ("gemini", "Gemini"),
+    ("openai", "OpenAI"), ("deepseek", "DeepSeek"), ("cursor", "Cursor"), ("copilot", "Copilot"), ("codex", "Codex"),
+    ("ollama", "Ollama"), ("vllm", "vLLM"), ("comfyui", "ComfyUI"), ("lora", "LoRA"), ("cuda", "CUDA"), ("onnx", "ONNX"),
+    ("echoime", "EchoIME"), ("rime", "Rime"), ("webdav", "WebDAV"), ("huggingface", "HuggingFace"),
+    ("nginx", "Nginx"), ("redis", "Redis"), ("mysql", "MySQL"), ("postgres", "Postgres"), ("sqlite", "SQLite"),
+    ("nodejs", "NodeJS"), ("react", "React"), ("nextjs", "NextJS"), ("typescript", "TypeScript"), ("javascript", "JavaScript"),
+    ("markdown", "Markdown"), ("oauth", "OAuth"), ("jwt", "JWT"), ("grpc", "gRPC"), ("graphql", "GraphQL"),
+    ("prometheus", "Prometheus"), ("grafana", "Grafana"), ("tailscale", "Tailscale"), ("cloudflare", "Cloudflare"),
+    ("vercel", "Vercel"), ("supabase", "Supabase"), ("notion", "Notion"), ("figma", "Figma"),
+    ("slack", "Slack"), ("discord", "Discord"), ("telegram", "Telegram"), ("youtube", "YouTube"),
+    ("twitter", "Twitter"), ("tiktok", "TikTok"), ("bilibili", "Bilibili"), ("steam", "Steam"), ("xbox", "Xbox"),
+    ("sdk", "SDK"), ("cli", "CLI"), ("gui", "GUI"),
     ("ui", "UI"), ("ux", "UX"), ("ip", "IP"), ("id", "ID"), ("os", "OS"), ("io", "IO"),
     ("url", "URL"), ("ssh", "SSH"), ("tcp", "TCP"), ("udp", "UDP"), ("dns", "DNS"),
     ("vpn", "VPN"), ("tls", "TLS"), ("ssl", "SSL"), ("http", "HTTP"), ("https", "HTTPS"),
@@ -172,6 +184,10 @@ const TECH_ENGLISH_WORDS: &[(&str, &str)] = &[
     ("pip", "pip"), ("vip", "VIP"), ("bug", "bug"), ("diy", "DIY"),
     ("pr", "PR"), ("mr", "MR"), ("ci", "CI"), ("cd", "CD"), ("db", "DB"),
     ("js", "JS"), ("ts", "TS"), ("py", "py"), ("rs", "rs"), ("vr", "VR"), ("ar", "AR"),
+    ("k8s", "K8s"), ("gpt4", "GPT4"), ("gpt4o", "GPT4o"), ("mp4", "MP4"), ("mp3", "MP3"),
+    ("h264", "H264"), ("h265", "H265"), ("ipv4", "IPv4"), ("ipv6", "IPv6"),
+    ("http2", "HTTP2"), ("http3", "HTTP3"), ("vue3", "Vue3"), ("es6", "ES6"),
+    ("5g", "5G"), ("4g", "4G"), ("3d", "3D"), ("2d", "2D"), ("win11", "Win11"), ("win10", "Win10"), ("ps5", "PS5"),
 ];
 
 fn lookup_tech_english(lower: &str) -> Option<&'static str> {
@@ -179,6 +195,16 @@ fn lookup_tech_english(lower: &str) -> Option<&'static str> {
         .iter()
         .find(|&&(k, _)| k == lower)
         .map(|&(_, v)| v)
+}
+
+/// 供上层语音后处理与热词模块复用的科技英文标准写法查询。
+pub fn lookup_tech_english_word(lower: &str) -> Option<&'static str> {
+    lookup_tech_english(lower)
+}
+
+/// 返回内置科技英文词表 `(小写键, 标准写法)`。
+pub fn tech_english_words() -> &'static [(&'static str, &'static str)] {
+    TECH_ENGLISH_WORDS
 }
 
 /// 能拿来联想的词：都是字母、数字、汉字（没有标点、符号、`</s>` 这类记号），不是单个英文字母。
@@ -2534,11 +2560,20 @@ impl Engine {
     ) -> Result<Vec<Candidate>> {
         let display = raw.trim();
         let normalized = display.to_ascii_lowercase();
+        let has_alnum_digits = shuangpin_graph.is_none()
+            && !normalized.is_empty()
+            && normalized.bytes().all(|b| b.is_ascii_alphanumeric())
+            && normalized.bytes().any(|b| b.is_ascii_digit())
+            && normalized.bytes().any(|b| b.is_ascii_alphabetic());
         let mut result = match found {
             Some(found) => found,
             None => match shuangpin_graph {
                 Some(graph) => self.query_shuangpin(graph, at_ms)?,
-                None => self.query_plain(&normalized, raw_display.is_none(), at_ms)?,
+                None => match self.query_plain(&normalized, raw_display.is_none(), at_ms) {
+                    Ok(v) => v,
+                    Err(_) if has_alnum_digits => Vec::new(),
+                    Err(e) => return Err(e),
+                },
             },
         };
 
@@ -2555,7 +2590,12 @@ impl Engine {
         if shuangpin_graph.is_none() && !self.config.shuangpin {
             self.append_english_completions(raw_display.unwrap_or(display), &mut result);
             if !english_only {
-                self.append_mixed_cn_en_candidates(raw, display, &normalized, &mut result);
+                self.append_mixed_cn_en_candidates(
+                    raw,
+                    raw_display.unwrap_or(display),
+                    &normalized,
+                    &mut result,
+                );
             }
         }
         if self.config.traditional {
@@ -2568,7 +2608,7 @@ impl Engine {
             // 打的是英文词（iphone、hello）：硬解出来的中文都去掉了，也不补句首词
             return Ok(result);
         }
-        if self.config.prefix_candidates > 0 {
+        if self.config.prefix_candidates > 0 && !has_alnum_digits {
             let leading = raw.len() - raw.trim_start().len();
             let mut prefix = self.prefix_candidates(&normalized, shuangpin_graph)?;
             if shuangpin_graph.is_none() {
@@ -3433,9 +3473,9 @@ impl Engine {
         }
     }
 
-    /// 严格无纠错、无未登录兜底、无 NNLM 的轻量中文子串快解（供中英混排的中文前后段使用）。
+    /// 严格无纠错、无未登录兜底、无 NNLM 的轻量中文子串快解（供中英混排的中文段使用）。
     fn decode_clean_chinese_top1(&self, zh: &str) -> Option<Candidate> {
-        if zh.is_empty() {
+        if zh.is_empty() || !zh.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;
         }
         let parsed = parse(zh).ok()?;
@@ -3490,47 +3530,133 @@ impl Engine {
         })
     }
 
-    /// 查找某个小写英文子串是否适合作为中英混排的英文锚点，返回 `(标准写法, 是否强锚点)`。
-    /// 先走 O(1) 词表/表查询，命中后才调用 `is_plain_pinyin`，避免循环内重复建音节图。
+    /// 宽松中文子串快解（允许简拼与轻度单处纠错，仅在严格全拼无解且存在强英文锚点时回退）。
+    fn decode_relaxed_chinese_top1(&self, zh: &str) -> Option<Candidate> {
+        if zh.is_empty() || zh.len() > 28 || !zh.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        if let Some(clean) = self.decode_clean_chinese_top1(zh) {
+            return Some(clean);
+        }
+        let parsed = parse(zh).ok()?;
+        if parsed.is_empty() {
+            return None;
+        }
+        let graph = SyllableGraph::build(
+            &parsed,
+            GraphOptions {
+                mode: GraphMode::Jianpin,
+                allow_erhua: true,
+                typo: self.config.typo_correction && zh.len() >= 3,
+                completion: false,
+            },
+        );
+        let mut cfg = self.config.beam.clone();
+        cfg.beam_size = cfg.beam_size.min(8);
+        cfg.histories_per_word = 1;
+        let paths = beam_search(&graph, self.lexicon.as_ref(), self.lm.as_ref(), &cfg);
+        let best = paths
+            .into_iter()
+            .filter(|p| {
+                p.coverage >= 1.0
+                    && p.typos <= 1
+                    && !p.words.is_empty()
+                    && p.words.iter().all(|w| w.known)
+            })
+            .max_by(|a, b| a.score.total_cmp(&b.score).then_with(|| b.text.cmp(&a.text)))?;
+        Some(Candidate {
+            text: best.text,
+            pinyin: best.pinyin,
+            score: best.score - 2.0,
+            features: Feature {
+                coverage_score: 1.0,
+                typo_count: best.typos as f32,
+                ..Feature::default()
+            },
+            words: best
+                .words
+                .into_iter()
+                .map(|w| CandidateWord {
+                    text: w.text,
+                    pinyin: w.pinyin,
+                    freq: w.freq,
+                    known: w.known,
+                })
+                .collect(),
+            consumed: zh.len(),
+        })
+    }
+
+    /// 返回用户已学英文词列表（按热度降序，供语音提示词与热词使用）。
+    pub fn top_user_english_words(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let now = now_ms();
+        let Ok(guard) = self.user_english.read() else {
+            return Vec::new();
+        };
+        let mut items: Vec<(String, f64)> = guard
+            .values()
+            .filter(|w| w.learned && !w.text.is_empty())
+            .map(|w| (w.text.clone(), learn::decayed(w.entry, now)))
+            .collect();
+        items.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items.into_iter().take(limit).map(|(w, _)| w).collect()
+    }
+
+    /// 查找某个子串是否适合作为中英混排的英文锚点，返回 `(标准写法, 是否强锚点, 是否启发式大写锚点)`。
+    /// 支持用户已学英文词、科技词表（含 `k8s`/`gpt4`/`mp4`/`5g` 等含数字词）、显式大写边界词与内置 `english.txt`。
     fn resolve_mixed_english_anchor(
         &self,
         display_slice: &str,
         lower_slice: &str,
+        start: usize,
+        full_display: &str,
         user_en: Option<&HashMap<String, learn::EnglishWord>>,
         en_dict: Option<&HashMap<String, String>>,
-    ) -> Option<(String, bool)> {
+    ) -> Option<(String, bool, bool)> {
         let len = lower_slice.len();
-        if !(2..=20).contains(&len) {
+        if !(2..=24).contains(&len) {
+            return None;
+        }
+        if !lower_slice.bytes().any(|b| b.is_ascii_alphabetic()) {
             return None;
         }
         let has_upper = display_slice.bytes().any(|b| b.is_ascii_uppercase());
+        let has_digit = lower_slice.bytes().any(|b| b.is_ascii_digit());
         // 1. 用户已学英文词
-        if let Some(w) = user_en.and_then(|m| m.get(lower_slice)).filter(|w| w.learned) {
-            if has_upper || len >= 4 || !self.is_plain_pinyin(lower_slice) {
-                let text = if has_upper {
-                    display_slice.to_string()
-                } else {
-                    w.text.clone()
-                };
-                return Some((text, true));
+        if !has_digit {
+            if let Some(w) = user_en.and_then(|m| m.get(lower_slice)).filter(|w| w.learned) {
+                if has_upper || len >= 4 || !self.is_plain_pinyin(lower_slice) {
+                    let text = if has_upper {
+                        display_slice.to_string()
+                    } else {
+                        w.text.clone()
+                    };
+                    return Some((text, true, false));
+                }
             }
         }
-        // 2. 高频科技缩写/词表（优先采用标准大小写，如 AI / iOS / API / GitHub / iPhone）
+        // 2. 高频科技缩写/词表（含 k8s / gpt4 / mp4 / 5g 等含数字缩写，优先采用标准大小写）
         if let Some(tech) = lookup_tech_english(lower_slice) {
             // ci / gui 为极高频汉字音节（这次/规定/很贵），全小写时不自动当混排锚点，需显式大写
             if !has_upper && matches!(lower_slice, "ci" | "gui") {
                 return None;
             }
-            let strong = has_upper || lower_slice == "api" || !self.is_plain_pinyin(lower_slice);
+            let strong = has_upper
+                || has_digit
+                || lower_slice == "api"
+                || !self.is_plain_pinyin(lower_slice);
             let text = if has_upper {
                 display_slice.to_string()
             } else {
                 tech.to_string()
             };
-            return Some((text, strong));
+            return Some((text, strong, false));
         }
         // 3. 内置 english.txt（仅限长度 >= 3 且非合法拼音，或用户显式输入了大写，防止误切纯中文句）
-        if len >= 3 || has_upper {
+        if !has_digit && (len >= 3 || has_upper) {
             if let Some(word) = en_dict.and_then(|m| m.get(lower_slice)) {
                 let non_pinyin = !self.is_plain_pinyin(lower_slice);
                 if non_pinyin || has_upper {
@@ -3539,15 +3665,116 @@ impl Engine {
                     } else {
                         word.clone()
                     };
-                    return Some((text, non_pinyin || has_upper));
+                    return Some((text, non_pinyin || has_upper, false));
+                }
+            }
+        }
+        // 4. 显式大写锚点（如 `woyongMyAppceshi` 中的 `MyApp`、`kanPRma` 中的 `PR`、`yongDockerbushu` 中的 `Docker`）：
+        // 句首仅首字母大写（如误按 Shift 打出的 `Women`/`Zhege`）不走启发式截断，只接受：
+        // - 全大写缩写（`PR`/`GPT`/`K8S`）；
+        // - 驼峰命名（`MyApp`/`EchoIME`）；
+        // - 句中（`start > 0`）显式大写开头的非拼音英文段（如 `yongDockerbushu`）。
+        let bytes = display_slice.as_bytes();
+        if bytes[0].is_ascii_uppercase() {
+            let prev_is_upper = start > 0
+                && full_display
+                    .as_bytes()
+                    .get(start - 1)
+                    .is_some_and(|b| b.is_ascii_uppercase());
+            // 不把连续大写中间硬截断（例如 `PR` 不拆出 `R`）
+            if !prev_is_upper {
+                let all_upper_or_digit = bytes
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+                let is_camel = bytes[1..].iter().any(|b| b.is_ascii_uppercase());
+                let non_pinyin = has_digit || !self.is_plain_pinyin(lower_slice);
+                let next_is_upper = full_display
+                    .as_bytes()
+                    .get(start + len)
+                    .is_some_and(|b| b.is_ascii_uppercase());
+                // 全大写缩写至少 2 字母且紧邻后方不是大写（避免把 `HTTP` 截成 `HT`）
+                if all_upper_or_digit && !next_is_upper && len <= 12 {
+                    return Some((display_slice.to_string(), true, true));
+                }
+                // 驼峰命名（MyApp / EchoIME）或句中显式大写的非拼音词（yongDockerbushu）
+                if !next_is_upper && (is_camel || (start > 0 && len >= 3 && non_pinyin)) {
+                    return Some((display_slice.to_string(), true, true));
                 }
             }
         }
         None
     }
 
-    /// 中英混排候选生成：支持 `EN+ZH`（如 `iphoneshouji` -> `iPhone手机`、`iosban` -> `iOS版`）、
-    /// `ZH+EN`（如 `woyongpython` -> `我用Python`）和 `ZH+EN+ZH`（如 `zhegeapijiekou` -> `这个API接口`）。
+    /// 末尾英文前缀补全锚点（仅在输入末尾触发，如 `wozaiyonggith` -> `gith` 补全为 `GitHub`）。
+    fn resolve_mixed_trailing_prefix(
+        &self,
+        display_slice: &str,
+        lower_slice: &str,
+        user_en: Option<&HashMap<String, learn::EnglishWord>>,
+        en_sorted: Option<&[(String, String)]>,
+    ) -> Option<String> {
+        let len = lower_slice.len();
+        if !(3..=16).contains(&len) || !lower_slice.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        let has_upper = display_slice.bytes().any(|b| b.is_ascii_uppercase());
+        if !has_upper && self.is_plain_pinyin(lower_slice) {
+            return None;
+        }
+        // 1. 用户已学英文词优先
+        if let Some(u) = user_en {
+            let mut best: Option<(String, f64)> = None;
+            for (k, w) in u {
+                if w.learned && k.len() > len && k.starts_with(lower_slice) {
+                    let score = w.entry.count;
+                    if best
+                        .as_ref()
+                        .is_none_or(|(bw, bs)| score > *bs || (score == *bs && w.text.len() < bw.len()))
+                    {
+                        best = Some((w.text.clone(), score));
+                    }
+                }
+            }
+            if let Some((w, _)) = best {
+                return Some(w);
+            }
+        }
+        // 2. 科技词表前缀匹配（选最短常见词，如 gith -> GitHub、pyth -> Python）
+        let mut best_tech: Option<&'static str> = None;
+        for &(k, v) in TECH_ENGLISH_WORDS {
+            if k.len() > len && k.starts_with(lower_slice) {
+                if best_tech.is_none_or(|cur| v.len() < cur.len()) {
+                    best_tech = Some(v);
+                }
+            }
+        }
+        if let Some(w) = best_tech {
+            return Some(w.to_string());
+        }
+        // 3. 内置 english.txt 前缀匹配（二分查找，选最短词）
+        if let Some(sorted) = en_sorted {
+            let idx = sorted.partition_point(|(k, _)| k.as_str() < lower_slice);
+            let mut best_dict: Option<&str> = None;
+            for (k, v) in sorted.iter().skip(idx).take(24) {
+                if !k.starts_with(lower_slice) {
+                    break;
+                }
+                if k.len() > len && best_dict.is_none_or(|cur| v.len() < cur.len()) {
+                    best_dict = Some(v.as_str());
+                }
+            }
+            if let Some(w) = best_dict {
+                return Some(w.to_string());
+            }
+        }
+        None
+    }
+
+    /// 中英混排候选生成：支持单段与多段中英混排（如 `iphoneshouji` -> `iPhone手机`、
+    /// `woyongpython` -> `我用Python`、`zhegeapijiekou` -> `这个API接口`、
+    /// `yongdockerbushupython` -> `用Docker部署Python`、`woyongMyAppceshi` -> `我用MyApp测试`、
+    /// `yongk8sbushu` -> `用K8s部署`、`woyonggith` -> `我用GitHub`），并在严格全拼无解时
+    /// 自动回退至宽松中文段（简拼/轻度纠错）。
     fn append_mixed_cn_en_candidates(
         &self,
         raw: &str,
@@ -3555,51 +3782,17 @@ impl Engine {
         normalized: &str,
         result: &mut Vec<Candidate>,
     ) {
-        if !self.config.english_candidate || display.len() < 4 || display.len() > 32 {
+        if !self.config.english_candidate || display.len() < 3 || display.len() > 64 {
             return;
         }
-        if !display.bytes().all(|b| b.is_ascii_alphabetic()) {
+        if !display.bytes().all(|b| b.is_ascii_alphanumeric())
+            || display.bytes().filter(|b| b.is_ascii_alphabetic()).count() < 2
+        {
             return;
         }
-        let Ok(parsed) = parse(normalized) else {
-            return;
-        };
         let n = normalized.len();
-        if parsed.len() != n {
+        if display.len() != n {
             return;
-        }
-
-        // 只建一次精确音节图，O(E) 预计算所有合法中文前缀/后缀切分点
-        let graph = SyllableGraph::build(
-            &parsed,
-            GraphOptions {
-                mode: GraphMode::Full,
-                allow_erhua: true,
-                typo: false,
-                completion: false,
-            },
-        );
-        let mut prefix_ok = vec![false; n + 1];
-        prefix_ok[0] = true;
-        for u in 0..n {
-            if !prefix_ok[u] {
-                continue;
-            }
-            for e in graph.edges_from(u) {
-                if !e.typo && e.completion == 0 && e.end <= n {
-                    prefix_ok[e.end] = true;
-                }
-            }
-        }
-        let mut suffix_ok = vec![false; n + 1];
-        suffix_ok[n] = true;
-        for u in (0..n).rev() {
-            for e in graph.edges_from(u) {
-                if !e.typo && e.completion == 0 && e.end <= n && suffix_ok[e.end] {
-                    suffix_ok[u] = true;
-                    break;
-                }
-            }
         }
 
         // 判断原纯中文首候选是否干净无纠错，以及它是否是单个词典整词（防止拆散 爱情/可爱/这次/规定 等单整词）
@@ -3614,105 +3807,380 @@ impl Engine {
         let single_known_chinese_word = clean_chinese_top
             && top_chinese.is_some_and(|c| c.words.len() == 1 && c.words[0].known);
 
-        // 先收集所有满足「英文锚点 + 其余段均为合法完整拼音」的切分方案（读锁提到循环外）
-        let mut splits: Vec<(usize, usize, String, bool)> = Vec::new();
+        // 收集所有合法英文锚点边 `(start, end, text, strong, is_prefix, is_heuristic)`
+        #[derive(Clone)]
+        struct EnEdge {
+            start: usize,
+            end: usize,
+            text: String,
+            strong: bool,
+            is_prefix: bool,
+            is_heuristic: bool,
+        }
+        let mut anchors: Vec<EnEdge> = Vec::new();
         {
             let user_en_guard = self.user_english.read().ok();
             let en_dict_guard = self.english.read().ok();
+            let en_sorted_guard = self.english_sorted.read().ok();
             let user_en = user_en_guard.as_deref();
             let en_dict = en_dict_guard.as_deref().map(|v| &**v);
+            let en_sorted = en_sorted_guard.as_deref().map(|v| v.as_slice());
+
+            // 整串本身是已知完整英文词（如 `Filename`/`Username`/`Python`）时不拆成中英混排（防 `File那么`）
+            let whole_is_known_en = lookup_tech_english(normalized).is_some()
+                || user_en.is_some_and(|m| m.get(normalized).is_some_and(|w| w.learned))
+                || en_dict.is_some_and(|m| m.contains_key(normalized));
+            if whole_is_known_en {
+                return;
+            }
+
             for start in 0..n {
-                if !prefix_ok[start] {
-                    continue;
-                }
-                if start == 1 && !matches!(&normalized[..1], "a" | "e" | "o") {
-                    continue;
-                }
-                let max_end = (start + 20).min(n);
+                let max_end = (start + 24).min(n);
                 for end in (start + 2)..=max_end {
-                    if (start == 0 && end == n) || !suffix_ok[end] {
-                        continue;
-                    }
-                    if n - end == 1 && !matches!(&normalized[end..], "a" | "e" | "o") {
+                    if start == 0 && end == n {
                         continue;
                     }
                     let en_lower = &normalized[start..end];
                     let en_disp = &display[start..end];
-                    let Some((en_text, strong_anchor)) =
-                        self.resolve_mixed_english_anchor(en_disp, en_lower, user_en, en_dict)
-                    else {
-                        continue;
-                    };
-                    if !strong_anchor && single_known_chinese_word {
-                        continue;
+                    if let Some((en_text, strong, is_heuristic)) = self
+                        .resolve_mixed_english_anchor(
+                            en_disp, en_lower, start, display, user_en, en_dict,
+                        )
+                    {
+                        if (!strong || is_heuristic) && single_known_chinese_word {
+                            continue;
+                        }
+                        anchors.push(EnEdge {
+                            start,
+                            end,
+                            text: en_text,
+                            strong,
+                            is_prefix: false,
+                            is_heuristic,
+                        });
                     }
-                    splits.push((start, end, en_text, strong_anchor));
+                }
+                // 末尾英文前缀补全（仅针对非句首的末尾片段，句首纯英文已由 append_english_completions 处理）
+                if start >= 2 && n - start >= 3 && n - start <= 16 {
+                    let tail_lower = &normalized[start..n];
+                    let tail_disp = &display[start..n];
+                    let already_exact = anchors
+                        .iter()
+                        .any(|e| e.start == start && e.end == n && !e.is_prefix && !e.is_heuristic);
+                    if !already_exact {
+                        if let Some(completed) = self.resolve_mixed_trailing_prefix(
+                            tail_disp, tail_lower, user_en, en_sorted,
+                        ) {
+                            anchors.push(EnEdge {
+                                start,
+                                end: n,
+                                text: completed,
+                                strong: true,
+                                is_prefix: true,
+                                is_heuristic: false,
+                            });
+                        }
+                    }
                 }
             }
         }
-        if splits.is_empty() {
+        if anchors.is_empty() {
             return;
         }
-        // 优先尝试强锚点（非拼音英文词）与更长的英文词，最多精解前 4 种切分保证低延迟
-        splits.sort_by(|a, b| {
-            b.3.cmp(&a.3)
-                .then_with(|| (b.1 - b.0).cmp(&(a.1 - a.0)))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        splits.truncate(4);
 
-        let mut built: Vec<(Candidate, bool, usize)> = Vec::new();
+        // 预计算各纯字母区间的严格全拼连通性（仅针对出现为起点/终点的边界）
+        let mut anchors_by_start: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (idx, a) in anchors.iter().enumerate() {
+            anchors_by_start[a.start].push(idx);
+        }
+        // 每个位置上只保留最有价值的若干锚点：词典锚点优先取更长，启发式大写锚点优先取更短（避免吞掉后续中文拼音）
+        for bucket in &mut anchors_by_start {
+            bucket.sort_by(|&i, &j| {
+                let a = &anchors[i];
+                let b = &anchors[j];
+                a.is_heuristic
+                    .cmp(&b.is_heuristic)
+                    .then_with(|| b.strong.cmp(&a.strong))
+                    .then_with(|| a.is_prefix.cmp(&b.is_prefix))
+                    .then_with(|| {
+                        if a.is_heuristic {
+                            (a.end - a.start).cmp(&(b.end - b.start))
+                        } else {
+                            (b.end - b.start).cmp(&(a.end - a.start))
+                        }
+                    })
+            });
+            bucket.truncate(6);
+        }
+
+        // 计算精确全拼区间可达性：对每个可能作为中文段起点的位置，建一次子段音节图判断能到哪些终点
+        let mut zh_starts: Vec<bool> = vec![false; n + 1];
+        zh_starts[0] = true;
+        for a in &anchors {
+            zh_starts[a.end] = true;
+        }
+        let mut zh_ends: Vec<bool> = vec![false; n + 1];
+        zh_ends[n] = true;
+        for a in &anchors {
+            zh_ends[a.start] = true;
+        }
+
+        // strict_zh_reach[u] 保存从 u 出发严格全拼可达的终点列表
+        let mut strict_zh_reach: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for u in 0..n {
+            if !zh_starts[u] {
+                continue;
+            }
+            // 找到从 u 开始的最长纯字母段，避免含数字时 parse 失败
+            let alpha_end = normalized[u..]
+                .bytes()
+                .position(|b| !b.is_ascii_alphabetic())
+                .map(|off| u + off)
+                .unwrap_or(n);
+            if alpha_end <= u {
+                continue;
+            }
+            let Ok(parsed) = parse(&normalized[u..alpha_end]) else {
+                continue;
+            };
+            if parsed.len() != alpha_end - u {
+                continue;
+            }
+            let graph = SyllableGraph::build(
+                &parsed,
+                GraphOptions {
+                    mode: GraphMode::Full,
+                    allow_erhua: true,
+                    typo: false,
+                    completion: false,
+                },
+            );
+            let seg_len = alpha_end - u;
+            let mut reach = vec![false; seg_len + 1];
+            reach[0] = true;
+            for p in 0..seg_len {
+                if !reach[p] {
+                    continue;
+                }
+                for e in graph.edges_from(p) {
+                    if !e.typo && e.completion == 0 && e.end <= seg_len {
+                        reach[e.end] = true;
+                    }
+                }
+            }
+            for v in (u + 1)..=alpha_end {
+                if !zh_ends[v] || !reach[v - u] {
+                    continue;
+                }
+                if v - u == 1 && !matches!(&normalized[u..v], "a" | "e" | "o") {
+                    continue;
+                }
+                strict_zh_reach[u].push(v);
+            }
+        }
+
+        #[derive(Clone)]
+        enum MixedSeg {
+            Zh(usize, usize, bool), // (start, end, is_strict)
+            En(usize),              // index into anchors
+        }
+
+        #[derive(Clone)]
+        struct MixedPath {
+            segs: Vec<MixedSeg>,
+            en_count: usize,
+            strong_count: usize,
+            known_en_chars: usize,
+            heuristic_en_chars: usize,
+            prefix_count: usize,
+            relaxed_zh_count: usize,
+            last_is_en: bool,
+        }
+
+        impl MixedPath {
+            fn rank_key(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
+                // 越大越好：优先严格中文 -> 强锚点多 -> 非前缀补全 -> 启发式未知英文越短越好（不吞中文）-> 词典英文越长越好
+                (
+                    usize::MAX - self.relaxed_zh_count,
+                    self.strong_count,
+                    usize::MAX - self.prefix_count,
+                    usize::MAX - self.heuristic_en_chars,
+                    self.known_en_chars,
+                    usize::MAX - self.en_count,
+                    usize::MAX - self.segs.len(),
+                )
+            }
+        }
+
+        let run_dp = |allow_relaxed_zh: bool| -> Vec<MixedPath> {
+            let mut dp: Vec<Vec<MixedPath>> = vec![Vec::new(); n + 1];
+            dp[0].push(MixedPath {
+                segs: Vec::new(),
+                en_count: 0,
+                strong_count: 0,
+                known_en_chars: 0,
+                heuristic_en_chars: 0,
+                prefix_count: 0,
+                relaxed_zh_count: 0,
+                last_is_en: false,
+            });
+            for u in 0..n {
+                if dp[u].is_empty() {
+                    continue;
+                }
+                let states = dp[u].clone();
+                // 1) 走英文锚点边（不连续走两个英文锚点；最多 4 段英文）
+                for &a_idx in &anchors_by_start[u] {
+                    let a = &anchors[a_idx];
+                    if allow_relaxed_zh && !a.strong {
+                        continue;
+                    }
+                    for st in &states {
+                        if st.last_is_en || st.en_count >= 4 {
+                            continue;
+                        }
+                        if a.start == 0 && a.end == n {
+                            continue;
+                        }
+                        let mut next = st.clone();
+                        next.segs.push(MixedSeg::En(a_idx));
+                        next.en_count += 1;
+                        if a.strong {
+                            next.strong_count += 1;
+                        }
+                        let seg_len = a.end - a.start;
+                        if a.is_heuristic {
+                            next.heuristic_en_chars += seg_len;
+                        } else {
+                            next.known_en_chars += seg_len;
+                        }
+                        if a.is_prefix {
+                            next.prefix_count += 1;
+                        }
+                        next.last_is_en = true;
+                        dp[a.end].push(next);
+                    }
+                }
+                // 2) 走严格中文段
+                for &v in &strict_zh_reach[u] {
+                    for st in &states {
+                        if !st.segs.is_empty() && !st.last_is_en {
+                            continue;
+                        }
+                        let mut next = st.clone();
+                        next.segs.push(MixedSeg::Zh(u, v, true));
+                        next.last_is_en = false;
+                        dp[v].push(next);
+                    }
+                }
+                // 3) 若开启宽松回退，允许在纯字母区间走宽松中文段（长度 2..=16 且未在严格列表中）
+                if allow_relaxed_zh {
+                    let alpha_end = normalized[u..]
+                        .bytes()
+                        .position(|b| !b.is_ascii_alphabetic())
+                        .map(|off| u + off)
+                        .unwrap_or(n);
+                    for v in (u + 2)..=alpha_end.min(u + 16) {
+                        if !zh_ends[v] || strict_zh_reach[u].contains(&v) {
+                            continue;
+                        }
+                        for st in &states {
+                            if !st.segs.is_empty() && !st.last_is_en {
+                                continue;
+                            }
+                            if st.relaxed_zh_count >= 1 {
+                                continue;
+                            }
+                            let mut next = st.clone();
+                            next.segs.push(MixedSeg::Zh(u, v, false));
+                            next.relaxed_zh_count += 1;
+                            next.last_is_en = false;
+                            dp[v].push(next);
+                        }
+                    }
+                }
+                // 每个后继节点按 `last_is_en` 分桶各保留 Top 3，避免 En 结尾路径挤掉可继续接 En 的 Zh 结尾路径
+                for v in (u + 1)..=n {
+                    if dp[v].len() > 6 {
+                        let (mut en_tail, mut zh_tail): (Vec<MixedPath>, Vec<MixedPath>) =
+                            dp[v].drain(..).partition(|p| p.last_is_en);
+                        en_tail.sort_by(|a, b| b.rank_key().cmp(&a.rank_key()));
+                        en_tail.truncate(3);
+                        zh_tail.sort_by(|a, b| b.rank_key().cmp(&a.rank_key()));
+                        zh_tail.truncate(3);
+                        dp[v].extend(en_tail);
+                        dp[v].extend(zh_tail);
+                    }
+                }
+            }
+            let mut finished: Vec<MixedPath> = dp[n]
+                .drain(..)
+                .filter(|p| p.en_count >= 1 && p.segs.len() >= 2)
+                .collect();
+            finished.sort_by(|a, b| b.rank_key().cmp(&a.rank_key()));
+            finished.truncate(4);
+            finished
+        };
+
+        let mut paths = run_dp(false);
+        if paths.is_empty() && !clean_chinese_top {
+            paths = run_dp(true);
+        }
+        if paths.is_empty() {
+            return;
+        }
+
+        let mut zh_cache: HashMap<(usize, usize, bool), Option<Candidate>> = HashMap::new();
+        let mut built: Vec<(Candidate, bool, usize, usize, usize)> = Vec::new();
         let mut seen_texts: std::collections::HashSet<String> =
             result.iter().map(|c| c.text.clone()).collect();
-        for (start, end, en_text, strong_anchor) in splits {
-            let left_cand = if start > 0 {
-                match self.decode_clean_chinese_top1(&normalized[..start]) {
-                    Some(c) => Some(c),
-                    None => continue,
-                }
-            } else {
-                None
-            };
-            let right_cand = if end < n {
-                match self.decode_clean_chinese_top1(&normalized[end..]) {
-                    Some(c) => Some(c),
-                    None => continue,
-                }
-            } else {
-                None
-            };
+
+        for path in paths {
             let mut text = String::new();
             let mut pinyin_parts: Vec<String> = Vec::new();
             let mut words: Vec<CandidateWord> = Vec::new();
             let mut zh_score = 0.0f64;
-            if let Some(lc) = left_cand {
-                text.push_str(&lc.text);
-                if !lc.pinyin.is_empty() {
-                    pinyin_parts.push(lc.pinyin);
+            let mut ok = true;
+
+            for seg in &path.segs {
+                match *seg {
+                    MixedSeg::Zh(s, e, is_strict) => {
+                        let cached = zh_cache.entry((s, e, is_strict)).or_insert_with(|| {
+                            if is_strict {
+                                self.decode_clean_chinese_top1(&normalized[s..e])
+                            } else {
+                                self.decode_relaxed_chinese_top1(&normalized[s..e])
+                            }
+                        });
+                        let Some(c) = cached.as_ref() else {
+                            ok = false;
+                            break;
+                        };
+                        text.push_str(&c.text);
+                        if !c.pinyin.is_empty() {
+                            pinyin_parts.push(c.pinyin.clone());
+                        }
+                        zh_score += c.score;
+                        words.extend(c.words.clone());
+                    }
+                    MixedSeg::En(a_idx) => {
+                        let en_text = &anchors[a_idx].text;
+                        text.push_str(en_text);
+                        let en_py = en_text.to_ascii_lowercase();
+                        pinyin_parts.push(en_py.clone());
+                        words.push(CandidateWord {
+                            text: en_text.clone(),
+                            pinyin: en_py,
+                            freq: 100_000.0,
+                            known: true,
+                        });
+                    }
                 }
-                zh_score += lc.score;
-                words.extend(lc.words);
             }
-            text.push_str(&en_text);
-            let en_py = en_text.to_ascii_lowercase();
-            pinyin_parts.push(en_py.clone());
-            words.push(CandidateWord {
-                text: en_text.clone(),
-                pinyin: en_py,
-                freq: 100_000.0,
-                known: true,
-            });
-            if let Some(rc) = right_cand {
-                text.push_str(&rc.text);
-                if !rc.pinyin.is_empty() {
-                    pinyin_parts.push(rc.pinyin);
-                }
-                zh_score += rc.score;
-                words.extend(rc.words);
-            }
-            if !seen_texts.insert(text.clone()) {
+            if !ok || !seen_texts.insert(text.clone()) {
                 continue;
             }
+            let all_strong = path.strong_count == path.en_count && path.relaxed_zh_count == 0;
             let cand = Candidate {
                 text,
                 pinyin: pinyin_parts.join(" "),
@@ -3724,14 +4192,22 @@ impl Engine {
                 words,
                 consumed: raw.len(),
             };
-            built.push((cand, strong_anchor, end - start));
+            built.push((
+                cand,
+                all_strong,
+                path.heuristic_en_chars,
+                path.known_en_chars,
+                path.prefix_count,
+            ));
         }
         if built.is_empty() {
             return;
         }
         built.sort_by(|a, b| {
             b.1.cmp(&a.1)
-                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.4.cmp(&b.4))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| b.3.cmp(&a.3))
                 .then_with(|| b.0.score.total_cmp(&a.0.score))
         });
         built.truncate(2);
@@ -3745,7 +4221,7 @@ impl Engine {
         } else {
             2.min(result.len())
         };
-        for (mut cand, _, _) in built {
+        for (mut cand, _, _, _, _) in built {
             if insert_at >= max || insert_at > result.len() {
                 break;
             }
@@ -7774,6 +8250,91 @@ mod tests {
         // 5. 纯中文整句不被误切为中英混排
         let zh: Vec<String> = e.input("nihaozhongguo").into_iter().map(|c| c.text).collect();
         assert_eq!(zh[0], "你好中国", "{zh:?}");
+    }
+
+    #[test]
+    fn multi_segment_uppercase_alnum_prefix_and_relaxed_mixed_cn_en() {
+        let mut e = engine(concat!(
+            "yong\t用\t500000\n",
+            "bu shu\t部署\t500000\n",
+            "wo yong\t我用\t500000\n",
+            "wo zai yong\t我在用\t500000\n",
+            "ce shi\t测试\t500000\n",
+            "kan\t看\t500000\n",
+            "ma\t吗\t500000\n",
+            "zhe ge\t这个\t500000\n",
+            "you hua\t优化\t500000\n",
+            "ni hao\t你好\t500000\n",
+        ));
+        e.set_max_candidates(30);
+        e.load_english_str("GitHub\tgithub\nPython\tpython\nDocker\tdocker\n");
+
+        // 1. 多段中英混排：用Docker部署Python
+        let multi: Vec<String> = e
+            .input("yongdockerbushupython")
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(multi.first().map(String::as_str), Some("用Docker部署Python"), "{multi:?}");
+
+        // 2. 显式大写锚点（词典外驼峰名与全大写缩写）
+        let camel: Vec<String> = e
+            .input("woyongMyAppceshi")
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(camel.first().map(String::as_str), Some("我用MyApp测试"), "{camel:?}");
+        let abbr: Vec<String> = e.input("kanPRma").into_iter().map(|c| c.text).collect();
+        assert_eq!(abbr.first().map(String::as_str), Some("看PR吗"), "{abbr:?}");
+
+        // 3. 句首误按 Shift 打纯拼音（Nihao）不误拆，仍优先出「你好」
+        let shift_zh: Vec<String> = e.input("Nihao").into_iter().map(|c| c.text).collect();
+        assert_eq!(shift_zh.first().map(String::as_str), Some("你好"), "{shift_zh:?}");
+
+        // 4. 含数字科技缩写混排（K8s）
+        let k8s: Vec<String> = e.input("yongk8sbushu").into_iter().map(|c| c.text).collect();
+        assert_eq!(k8s.first().map(String::as_str), Some("用K8s部署"), "{k8s:?}");
+
+        // 5. 末尾英文前缀补全混排（wozaiyonggith -> 我在用GitHub）
+        let prefix_mix: Vec<String> = e
+            .input("wozaiyonggith")
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(prefix_mix.first().map(String::as_str), Some("我在用GitHub"), "{prefix_mix:?}");
+
+        // 6. 宽松中文段回退（简拼：zhegeapiyh -> 这个API优化）
+        let relaxed: Vec<String> = e
+            .input("zhegeapiyh")
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(relaxed.first().map(String::as_str), Some("这个API优化"), "{relaxed:?}");
+    }
+
+    #[test]
+    fn mixed_cn_en_does_not_misplit_initial_shift_chinese_or_known_english() {
+        let mut e = engine(concat!(
+            "wo men\t我们\t500000\n",
+            "zhe ge\t这个\t500000\n",
+            "en\t嗯\t500000\n",
+            "e\t额\t500000\n",
+            "na me\t那么\t500000\n",
+        ));
+        e.set_max_candidates(30);
+        e.load_english_str("filename\tfilename\nfile\tfile\n");
+
+        let women: Vec<String> = e.input("Women").into_iter().map(|c| c.text).collect();
+        assert_eq!(women.first().map(String::as_str), Some("我们"), "{women:?}");
+        assert!(!women.iter().any(|t| t.contains("Wom嗯")), "{women:?}");
+
+        let zhege: Vec<String> = e.input("Zhege").into_iter().map(|c| c.text).collect();
+        assert_eq!(zhege.first().map(String::as_str), Some("这个"), "{zhege:?}");
+        assert!(!zhege.iter().any(|t| t.contains("Zheg额")), "{zhege:?}");
+
+        let fname: Vec<String> = e.input("Filename").into_iter().map(|c| c.text).collect();
+        assert_eq!(fname.first().map(String::as_str), Some("Filename"), "{fname:?}");
+        assert!(!fname.iter().any(|t| t.contains("那么")), "{fname:?}");
     }
 
     #[test]

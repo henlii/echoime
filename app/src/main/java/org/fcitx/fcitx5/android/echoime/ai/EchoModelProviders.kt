@@ -20,7 +20,7 @@ data class EchoModelProvider(
     val asrModels: List<String> = emptyList(),
     val supportsLlm: Boolean = true,
     val supportsAsr: Boolean = false,
-    val language: String = "zh",
+    val language: String = "",
     val timeoutSec: Int = 20,
     val builtIn: Boolean = false,
     val note: String = ""
@@ -252,7 +252,7 @@ object EchoModelProviderStore {
             baseUrl = provider.baseUrl.trim(),
             backupUrl = provider.backupUrl.trim(),
             apiKey = provider.apiKey.trim(),
-            language = provider.language.trim().ifEmpty { "zh" },
+            language = provider.language.trim(),
             timeoutSec = provider.timeoutSec.coerceIn(5, 120),
             builtIn = isBuiltIn
         )
@@ -323,7 +323,7 @@ object EchoModelProviderStore {
             provider.copy(
                 supportsAsr = true,
                 asrModels = nextModels,
-                language = language.trim().ifEmpty { "zh" }
+                language = language.trim()
             )
         )
         prefs.asrEngineMode.setValue("online")
@@ -385,7 +385,7 @@ data class EchoConfiguredModel(
     val backupUrl: String = "",
     val apiKey: String = "",
     val model: String,
-    val language: String = "zh",
+    val language: String = "",
     val timeoutSec: Int = 20
 )
 
@@ -455,7 +455,7 @@ object EchoConfiguredModelStore {
                     backupUrl = backupUrl.trim(),
                     apiKey = apiKey.trim(),
                     model = m,
-                    language = language.trim().ifEmpty { "zh" },
+                    language = language.trim(),
                     timeoutSec = timeoutSec.coerceIn(5, 120)
                 )
             )
@@ -506,7 +506,7 @@ object EchoConfiguredModelStore {
                 prefs.llmBackupUrl.getValue(),
                 prefs.llmApiKey.getValue(),
                 llmModel,
-                "zh",
+                "",
                 prefs.llmTimeoutSec.getValue()
             )?.let {
                 if (prefs.selectedLlmModelId.getValue().isBlank()) prefs.selectedLlmModelId.setValue(it)
@@ -554,7 +554,7 @@ object EchoConfiguredModelStore {
             backupUrl = item.backupUrl.trim(),
             apiKey = item.apiKey.trim(),
             model = mdl,
-            language = item.language.trim().ifEmpty { "zh" },
+            language = item.language.trim(),
             timeoutSec = item.timeoutSec.coerceIn(5, 120)
         )
         val idx = list.indexOfFirst { it.id == id }
@@ -679,7 +679,7 @@ object EchoConfiguredModelStore {
             prefs.asrBackupUrl.setValue(m.backupUrl)
             prefs.asrApiKey.setValue(m.apiKey)
             prefs.asrModel.setValue(m.model)
-            prefs.asrLanguage.setValue(m.language.ifBlank { "zh" })
+            prefs.asrLanguage.setValue(m.language.trim())
             prefs.asrTimeoutSec.setValue(m.timeoutSec.coerceIn(5, 120))
         }
     }

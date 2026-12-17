@@ -48,6 +48,7 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
     private val voicePrefs get() = AppPrefs.getInstance().echoVoice
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+        org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper.migrateDefaultsIfNeeded(voicePrefs)
         preferenceScreen = preferenceManager.createPreferenceScreen(requireContext())
         rebuildScreen()
     }
@@ -306,12 +307,13 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
         }
 
         val langLabel = TextView(ctx).apply {
-            text = "语音识别语言（如 zh / en / auto）"
+            text = "语音识别语言（留空自动识别中英，可填 zh / en）"
             textSize = 12.5f
             setPadding(0, ctx.dp(8), 0, ctx.dp(2))
         }
         val langInput = EditText(ctx).apply {
-            setText(existing?.language ?: "zh")
+            hint = "留空自动检测（推荐，支持中英混说）"
+            setText(existing?.language ?: "")
         }
         root.addView(langLabel)
         root.addView(langInput)
@@ -537,7 +539,7 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
                     backupUrl = backupUrlInput.text.toString().trim(),
                     apiKey = resolveCurrentKey(),
                     model = mdl,
-                    language = langInput.text.toString().trim().ifEmpty { "zh" },
+                    language = langInput.text.toString().trim(),
                     timeoutSec = timeoutInput.text.toString().toIntOrNull()?.coerceIn(5, 120) ?: 20
                 )
                 EchoConfiguredModelStore.upsert(voicePrefs, item)

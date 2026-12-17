@@ -172,6 +172,19 @@ class EchoInputDictFragment : PaddingPreferenceFragment() {
                         true
                     }
                 }.also { addPreference(it) }
+
+                MySwitchPreference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "中英文自动留白"
+                    summary = "打字和语音上屏时自动在汉字与英文/数字之间补空格"
+                    isChecked = voicePrefs.autoSpaceCnEn.getValue()
+                    setOnPreferenceChangeListener { _, newValue ->
+                        val enabled = newValue as? Boolean ?: return@setOnPreferenceChangeListener false
+                        voicePrefs.autoSpaceCnEn.setValue(enabled)
+                        true
+                    }
+                }.also { addPreference(it) }
             }
 
             addCategory("词库管理") {

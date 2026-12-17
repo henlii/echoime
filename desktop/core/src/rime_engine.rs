@@ -95,18 +95,22 @@ fn is_cjk_char(c: char) -> bool {
 }
 
 pub fn maybe_insert_cn_en_space(prev: Option<char>, commit: &str) -> String {
+    if commit.is_empty() {
+        return String::new();
+    }
+    let formatted = wowtype_core::autospace::format_cn_en_spacing(commit);
     let Some(p) = prev else {
-        return commit.to_string();
+        return formatted;
     };
-    let Some(first) = commit.chars().next() else {
+    let Some(first) = formatted.chars().next() else {
         return String::new();
     };
     let need_space = (is_cjk_char(p) && first.is_ascii_alphanumeric())
         || (p.is_ascii_alphanumeric() && is_cjk_char(first));
     if need_space {
-        format!(" {commit}")
+        format!(" {formatted}")
     } else {
-        commit.to_string()
+        formatted
     }
 }
 

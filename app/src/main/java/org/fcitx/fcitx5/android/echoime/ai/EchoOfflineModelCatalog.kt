@@ -133,7 +133,9 @@ object EchoOfflineAsrModelLocator {
         val decoderPath: String = "",
         val joinerPath: String = "",
         val mergedDecoderPath: String = "",
-        val singleModelPath: String = ""
+        val singleModelPath: String = "",
+        val bpeVocabPath: String = "",
+        val hotwordsPath: String = ""
     )
 
     fun locate(modelDir: File, arch: EchoAsrModelArch): ResolvedAsrModelFiles? {
@@ -149,12 +151,17 @@ object EchoOfflineAsrModelLocator {
                 val encoder = pickPreferred(files, "encoder", ".onnx") ?: return null
                 val decoder = pickPreferred(files, "decoder", ".onnx") ?: return null
                 val joiner = pickPreferred(files, "joiner", ".onnx") ?: return null
+                val bpeVocab = files.firstOrNull { it.name.equals("bpe.vocab", ignoreCase = true) }
+                    ?: files.firstOrNull {
+                        it.name.contains("bpe", ignoreCase = true) && it.name.endsWith(".vocab", ignoreCase = true)
+                    }
                 ResolvedAsrModelFiles(
                     arch = arch,
                     tokensPath = tokens.absolutePath,
                     encoderPath = encoder.absolutePath,
                     decoderPath = decoder.absolutePath,
-                    joinerPath = joiner.absolutePath
+                    joinerPath = joiner.absolutePath,
+                    bpeVocabPath = bpeVocab?.absolutePath.orEmpty()
                 )
             }
             EchoAsrModelArch.OFFLINE_SENSE_VOICE -> {

@@ -172,6 +172,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub wowtype_correction_migrated_v1: bool,
     #[serde(default)]
+    pub asr_bilingual_migrated_v1: bool,
+    #[serde(default)]
     pub custom_phrases: Vec<crate::custom_phrases::CustomPhrase>,
 
     // 自动更新设置（每 10 分钟固定检查，开关仅控制是否自动更新）
@@ -236,7 +238,7 @@ fn default_asr_mode() -> String {
     "online".to_string()
 }
 fn default_asr_language() -> String {
-    "zh".to_string()
+    String::new()
 }
 fn default_ai_timeout_sec() -> u64 {
     25
@@ -250,8 +252,11 @@ fn default_ime_font_size() -> u32 {
 fn default_neg_one() -> i32 {
     -1
 }
+const LEGACY_LLM_SYSTEM_PROMPT: &str =
+    "你是中文语音输入润色助手。修正同音错字、去除口语停顿与重复词、补全恰当标点，严格保持原意不变，只输出最终文本，不要解释。";
+
 pub fn default_llm_system_prompt() -> String {
-    "你是中文语音输入润色助手。修正同音错字、去除口语停顿与重复词、补全恰当标点，严格保持原意不变，只输出最终文本，不要解释。".to_string()
+    "你是中英混说语音输入润色助手。修正同音错字、去除口语停顿与重复词、补全恰当标点，严格保持原意不变；保留中英混说原貌，不要把英文翻译成中文，将明显被误听成中文谐音的常见英文术语还原为标准英文大小写（如多克→Docker、艾皮艾→API），只输出最终文本，不要解释。".to_string()
 }
 
 impl Default for AppConfig {
@@ -331,6 +336,7 @@ impl Default for AppConfig {
             offline_privacy_mode: false,
             correction_default_migrated_v2: false,
             wowtype_correction_migrated_v1: false,
+            asr_bilingual_migrated_v1: true,
             custom_phrases: Vec::new(),
             auto_update: true,
             update_manifest_url: String::new(),
@@ -490,6 +496,25 @@ impl AppConfig {
         };
         if self.llm_system_prompt.trim().is_empty() {
             self.llm_system_prompt = default_llm_system_prompt();
+        }
+        if !self.asr_bilingual_migrated_v1 {
+            if self.asr_language.trim().eq_ignore_ascii_case("zh") {
+                self.asr_language.clear();
+            }
+            if self.llm_system_prompt.trim() == LEGACY_LLM_SYSTEM_PROMPT {
+                self.llm_system_prompt = default_llm_system_prompt();
+            }
+            for m in &mut self.configured_models {
+                if m.language.trim().eq_ignore_ascii_case("zh") {
+                    m.language.clear();
+                }
+            }
+            for p in &mut self.model_providers {
+                if p.language.trim().eq_ignore_ascii_case("zh") {
+                    p.language.clear();
+                }
+            }
+            self.asr_bilingual_migrated_v1 = true;
         }
         self.ime_font_size = self.ime_font_size.clamp(13, 24);
         let theme = self.ime_theme_id.trim().to_ascii_lowercase();

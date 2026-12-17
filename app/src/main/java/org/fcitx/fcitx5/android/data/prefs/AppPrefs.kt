@@ -509,7 +509,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val asrBackupUrl = string("echo_asr_backup_url", "")
         val asrApiKey = string("echo_asr_api_key", "")
         val asrModel = string("echo_asr_model", "whisper-1")
-        val asrLanguage = string("echo_asr_language", "zh")
+        val asrLanguage = string("echo_asr_language", "")
         val asrPrompt = string("echo_asr_prompt", "")
         val asrTimeoutSec = int("echo_asr_timeout_sec", 25)
         val asrLastStatus = string("echo_asr_last_status", "")
@@ -521,7 +521,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val llmModel = string("echo_llm_model", "")
         val llmSystemPrompt = string(
             "echo_llm_system_prompt",
-            "你是语音输入润色助手。将用户的口语语音转写整理为通顺书面语：去除嗯、啊、那个等口癖与重复卡顿，补全恰当标点，严格保持原意，只输出最终文本，不要解释。"
+            "你是中英混说语音输入润色助手。修正同音错字、去除嗯、啊、那个等口癖与重复卡顿，补全恰当标点，严格保持原意不变；保留中英混说原貌，不要把英文翻译成中文，将明显被误听成中文谐音的常见英文术语还原为标准英文大小写（如多克→Docker、艾皮艾→API），只输出最终文本，不要解释。"
         )
         val llmTimeoutSec = int("echo_llm_timeout_sec", 20)
         val llmLastStatus = string("echo_llm_last_status", "")
@@ -529,6 +529,8 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val spellingCorrectionMigratedV2 = bool("echo_spelling_correction_migrated_v2", false)
         val wowtypeCorrectionMigratedV1 = bool("echo_wowtype_correction_migrated_v1", false)
         val wowtypeImeMigratedV1 = bool("echo_wowtype_ime_migrated_v1", false)
+        val asrBilingualMigratedV1 = bool("echo_asr_bilingual_migrated_v1", false)
+        val autoSpaceCnEn = bool("echo_auto_space_cn_en", false)
     }
 
     inner class EchoPrediction : ManagedPreferenceInternal(sharedPreferences) {

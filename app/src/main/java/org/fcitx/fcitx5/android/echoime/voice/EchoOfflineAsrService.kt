@@ -81,7 +81,9 @@ class EchoOfflineAsrService : Service() {
             decoderPath = data.getString(KEY_DECODER_PATH).orEmpty(),
             joinerPath = data.getString(KEY_JOINER_PATH).orEmpty(),
             mergedDecoderPath = data.getString(KEY_MERGED_DECODER_PATH).orEmpty(),
-            singleModelPath = data.getString(KEY_SINGLE_MODEL_PATH).orEmpty()
+            singleModelPath = data.getString(KEY_SINGLE_MODEL_PATH).orEmpty(),
+            bpeVocabPath = data.getString(KEY_BPE_VOCAB_PATH).orEmpty(),
+            hotwordsPath = data.getString(KEY_HOTWORDS_PATH).orEmpty()
         )
     }
 
@@ -310,6 +312,8 @@ class EchoOfflineAsrService : Service() {
         const val KEY_JOINER_PATH = "joiner_path"
         const val KEY_MERGED_DECODER_PATH = "merged_decoder_path"
         const val KEY_SINGLE_MODEL_PATH = "single_model_path"
+        const val KEY_BPE_VOCAB_PATH = "bpe_vocab_path"
+        const val KEY_HOTWORDS_PATH = "hotwords_path"
         const val KEY_PCM_PATH = "pcm_path"
         const val KEY_PCM_BYTES = "pcm_bytes"
         const val KEY_WANT_PARTIAL = "want_partial"

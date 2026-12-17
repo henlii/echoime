@@ -226,6 +226,12 @@ class EchoVoiceController :
                     ).getOrNull()?.text?.trim().orEmpty()
                 } else {
                     val previewTimeout = minOf(voicePrefs.asrTimeoutSec.getValue(), 8)
+                    org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper.migrateDefaultsIfNeeded(voicePrefs)
+                    val userEnglishPreview = withContext(Dispatchers.IO) {
+                        org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper.loadUserEnglishWords(limit = 35)
+                    }
+                    val effectivePreviewPrompt = org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper
+                        .buildOnlineAsrPrompt(voicePrefs.asrPrompt.getValue(), userEnglishPreview)
                     withContext(Dispatchers.IO) {
                         EchoAsrClient(
                             primaryUrl = voicePrefs.asrPrimaryUrl.getValue().trim(),
@@ -236,7 +242,7 @@ class EchoVoiceController :
                             wavBytes = snap.wavBytes,
                             model = voicePrefs.asrModel.getValue(),
                             language = voicePrefs.asrLanguage.getValue(),
-                            prompt = voicePrefs.asrPrompt.getValue()
+                            prompt = effectivePreviewPrompt
                         )
                     }.getOrNull()?.text?.trim().orEmpty()
                 }
@@ -338,6 +344,10 @@ class EchoVoiceController :
         releaseAtMs: Long,
         stopMs: Long
     ) {
+        org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper.migrateDefaultsIfNeeded(voicePrefs)
+        val userEnglish = withContext(Dispatchers.IO) {
+            org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper.loadUserEnglishWords(limit = 40)
+        }
         val rawText: String
         if (isOfflineMode) {
             val active = cachedOffline ?: EchoOfflineModelManager.resolveActiveAsrModel(service)
@@ -404,7 +414,8 @@ class EchoVoiceController :
             val apiKey = voicePrefs.asrApiKey.getValue()
             val model = voicePrefs.asrModel.getValue()
             val language = voicePrefs.asrLanguage.getValue()
-            val prompt = voicePrefs.asrPrompt.getValue()
+            val prompt = org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper
+                .buildOnlineAsrPrompt(voicePrefs.asrPrompt.getValue(), userEnglish)
             val timeoutSec = voicePrefs.asrTimeoutSec.getValue()
 
             val asrStartMs = SystemClock.elapsedRealtime()
@@ -457,6 +468,8 @@ class EchoVoiceController :
                 updateComposingPreview(rawText)
                 overlayUi.showProcessing(service.getString(R.string.echo_voice_polishing))
                 val polishStartMs = SystemClock.elapsedRealtime()
+                val effectivePolishPrompt = org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper
+                    .buildVoicePolishSystemPrompt(voicePrefs.llmSystemPrompt.getValue(), userEnglish)
                 val polished = withContext(Dispatchers.IO) {
                     EchoLlmClient(
                         primaryUrl = llmUrl,
@@ -466,7 +479,7 @@ class EchoVoiceController :
                     ).polishVoiceText(
                         rawText = rawText,
                         model = llmModel,
-                        systemPrompt = voicePrefs.llmSystemPrompt.getValue()
+                        systemPrompt = effectivePolishPrompt
                     )
                 }
                 val polishMs = (SystemClock.elapsedRealtime() - polishStartMs).coerceAtLeast(0L)
@@ -482,6 +495,11 @@ class EchoVoiceController :
             }
         }
 
+        finalText = org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper.postProcessVoiceText(
+            text = finalText,
+            userEnglish = userEnglish,
+            autoSpaceCnEn = service.isAutoSpaceCnEnAllowedForCurrentEditor()
+        )
         overlayUi.hide()
         hasVoiceComposing = false
         service.postFcitxJob {

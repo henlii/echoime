@@ -24,6 +24,50 @@ pub fn needs_space(prev: char, next: char, flags: u32) -> bool {
     (is_han(prev) && is_ascii_kind(next, flags)) || (is_ascii_kind(prev, flags) && is_han(next))
 }
 
+fn is_fixed_single_letter_cjk(ascii: char, han: char) -> bool {
+    matches!(
+        (ascii.to_ascii_uppercase(), han),
+        ('T', '恤')
+            | ('U', '盘')
+            | ('B', '超')
+            | ('A', '股')
+            | ('K', '歌')
+            | ('X', '光')
+            | ('P', '图')
+            | ('Q', '弹')
+            | ('V', '领')
+            | ('C', '位')
+            | ('N', '久')
+    )
+}
+
+/// 在整段文本的中英文/数字交界处补单个空格（如 `用Docker部署Python` → `用 Docker 部署 Python`）。
+/// 保留常见单字母汉语固定搭配（如 `T恤`、`U盘`、`B超`）以及已有空白，不改动纯英文/URL 内部。
+pub fn format_cn_en_spacing(text: &str) -> String {
+    if text.is_empty() || text.is_ascii() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 8);
+    let flags = LETTERS | DIGITS;
+    for (i, &c) in chars.iter().enumerate() {
+        if i > 0 {
+            let prev = chars[i - 1];
+            if needs_space(prev, c, flags) {
+                let skip_fixed = prev.is_ascii_alphabetic()
+                    && is_han(c)
+                    && (i == 1 || !chars[i - 2].is_ascii_alphanumeric())
+                    && is_fixed_single_letter_cjk(prev, c);
+                if !skip_fixed {
+                    out.push(' ');
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,6 +81,15 @@ mod tests {
         assert!(needs_space('第', '5', BOTH));
         assert!(needs_space('5', '章', BOTH));
         assert!(needs_space('𠀀', 'a', BOTH), "扩展 B 也是汉字");
+    }
+
+    #[test]
+    fn format_internal_cn_en_spacing() {
+        assert_eq!(format_cn_en_spacing("用Docker部署Python"), "用 Docker 部署 Python");
+        assert_eq!(format_cn_en_spacing("这个API接口v2"), "这个 API 接口 v2");
+        assert_eq!(format_cn_en_spacing("买个U盘和T恤"), "买个 U盘和 T恤");
+        assert_eq!(format_cn_en_spacing("用 Docker 部署"), "用 Docker 部署");
+        assert_eq!(format_cn_en_spacing("访问https://github.com/a/b"), "访问 https://github.com/a/b");
     }
 
     #[test]

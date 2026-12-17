@@ -10,3 +10,5 @@ pub mod rime_engine;
 pub mod rime_ffi;
 pub mod theme_tokens;
 pub mod wowtype_engine;
+
+pub use wowtype_core::{autospace, lookup_tech_english_word, tech_english_words};

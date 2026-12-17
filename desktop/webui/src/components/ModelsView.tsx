@@ -65,7 +65,7 @@ export function ModelsView({
   const [clearApiKey, setClearApiKey] = useState<boolean>(false);
   const [copyKeyFromId, setCopyKeyFromId] = useState<string>("");
   const [modelInput, setModelInput] = useState<string>("");
-  const [language, setLanguage] = useState<string>("zh");
+  const [language, setLanguage] = useState<string>("");
   const [timeoutSec, setTimeoutSec] = useState<number>(20);
 
   const [fetchedByKey, setFetchedByKey] = useState<Record<string, string[]>>({});
@@ -144,7 +144,7 @@ export function ModelsView({
     setClearApiKey(false);
     setCopyKeyFromId("");
     setModelInput(selected.model);
-    setLanguage(selected.language || "zh");
+    setLanguage(selected.language || "");
     setTimeoutSec(selected.timeoutSec || 20);
   }, [selectedId, creatingNew, models.length]);
 
@@ -160,7 +160,7 @@ export function ModelsView({
     setClearApiKey(false);
     setCopyKeyFromId("");
     setModelInput("");
-    setLanguage("zh");
+    setLanguage("");
     setTimeoutSec(20);
     setModelSearch("");
   };
@@ -189,7 +189,7 @@ export function ModelsView({
       clearApiKey,
       copyKeyFromId,
       model: modelInput.trim(),
-      language: language.trim() || "zh",
+      language: language.trim(),
       timeoutSec,
     });
     setApiKeyInput("");

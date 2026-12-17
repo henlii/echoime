@@ -427,6 +427,7 @@ pub struct ResolvedAsrModelFiles {
     pub joiner_path: Option<PathBuf>,
     pub merged_decoder_path: Option<PathBuf>,
     pub single_model_path: Option<PathBuf>,
+    pub bpe_vocab_path: Option<PathBuf>,
 }
 
 fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -487,6 +488,16 @@ pub fn locate_offline_asr_model_files(
             let encoder = pick_preferred(&files, "encoder", ".onnx")?;
             let decoder = pick_preferred(&files, "decoder", ".onnx")?;
             let joiner = pick_preferred(&files, "joiner", ".onnx")?;
+            let bpe_vocab = files
+                .iter()
+                .find(|p| file_name_lower(p) == "bpe.vocab")
+                .or_else(|| {
+                    files.iter().find(|p| {
+                        let n = file_name_lower(p);
+                        n.contains("bpe") && n.ends_with(".vocab")
+                    })
+                })
+                .cloned();
             Some(ResolvedAsrModelFiles {
                 arch,
                 tokens_path: tokens,
@@ -495,6 +506,7 @@ pub fn locate_offline_asr_model_files(
                 joiner_path: Some(joiner),
                 merged_decoder_path: None,
                 single_model_path: None,
+                bpe_vocab_path: bpe_vocab,
             })
         }
         AsrModelArch::OfflineSenseVoice => {
@@ -513,6 +525,7 @@ pub fn locate_offline_asr_model_files(
                 joiner_path: None,
                 merged_decoder_path: None,
                 single_model_path: Some(model),
+                bpe_vocab_path: None,
             })
         }
         AsrModelArch::OfflineMoonshineV2 => {
@@ -547,6 +560,7 @@ pub fn locate_offline_asr_model_files(
                 joiner_path: None,
                 merged_decoder_path: Some(merged),
                 single_model_path: None,
+                bpe_vocab_path: None,
             })
         }
     }

@@ -273,7 +273,7 @@ WowTypeEngine::WowTypeEngine(Instance *instance)
     tradAction_.connect<SimpleAction::Activated>([this](InputContext *ic) {
         bool nextTrad = !traditional_.load(std::memory_order_acquire);
         traditional_.store(nextTrad, std::memory_order_release);
-        std::lock_guard<std::mutex> lk(engineMu_);
+        std::unique_lock<std::shared_mutex> lk(engineMu_);
         if (engine_) {
             wowtype_engine_set_traditional(engine_, nextTrad ? 1 : 0);
         }
@@ -282,9 +282,19 @@ WowTypeEngine::WowTypeEngine(Instance *instance)
     instance_->userInterfaceManager().registerAction("wowtype-trad", &tradAction_);
 
     loaderThread_ = std::thread([this]() { loadEngineBackground(); });
+    assocThread_ = std::thread([this]() { associateWorkerLoop(); });
 }
 
 WowTypeEngine::~WowTypeEngine() {
+    {
+        std::lock_guard<std::mutex> alk(assocMu_);
+        assocStop_ = true;
+        assocHasPending_ = false;
+    }
+    assocCv_.notify_all();
+    if (assocThread_.joinable()) {
+        assocThread_.join();
+    }
     if (loaderThread_.joinable()) {
         loaderThread_.join();
     }
@@ -299,7 +309,7 @@ WowTypeEngine::~WowTypeEngine() {
         return true;
     });
 
-    std::lock_guard<std::mutex> lk(engineMu_);
+    std::unique_lock<std::shared_mutex> lk(engineMu_);
     if (engine_) {
         wowtype_engine_save_user_dict(engine_, (userDir_ + "/user.tsv").c_str());
         wowtype_engine_save_history(engine_, (userDir_ + "/history.tsv").c_str());
@@ -349,13 +359,16 @@ void WowTypeEngine::loadEngineBackground() {
     WowtypeEngineHandle *eng = wowtype_engine_new(lexPath.c_str(), lmArg);
     if (!eng) {
         FCITX_ERROR() << "WowType: failed to load engine: " << wowtype_last_error();
-        std::lock_guard<std::mutex> lk(engineMu_);
+        std::unique_lock<std::shared_mutex> lk(engineMu_);
         loadFinished_ = true;
         engineCv_.notify_all();
         return;
     }
 
-    wowtype_engine_set_max_candidates(eng, 1000);
+    // 移动端轻量化调参：最多 120 候选 + 每键 NNLM 重排前 3 条 + 联想束深 2 步
+    wowtype_engine_set_max_candidates(eng, 120);
+    wowtype_engine_set_nnlm_rerank(eng, 3);
+    wowtype_engine_set_associate_beam_depth(eng, 2);
 
     std::string enPath = dataDir_ + "/english.txt";
     if (stdfs::is_regular_file(enPath)) {
@@ -387,7 +400,7 @@ void WowTypeEngine::loadEngineBackground() {
     loadExtraDictsLocked(eng);
 
     {
-        std::lock_guard<std::mutex> lk(engineMu_);
+        std::unique_lock<std::shared_mutex> lk(engineMu_);
         engine_ = eng;
         loadFinished_ = true;
         engineCv_.notify_all();
@@ -395,8 +408,53 @@ void WowTypeEngine::loadEngineBackground() {
     FCITX_INFO() << "WowType: engine ready (v" << wowtype_version() << ")";
 }
 
+void WowTypeEngine::associateWorkerLoop() {
+    while (true) {
+        AssocRequest req;
+        {
+            std::unique_lock<std::mutex> alk(assocMu_);
+            assocCv_.wait(alk, [this]() { return assocStop_ || assocHasPending_; });
+            if (assocStop_) {
+                return;
+            }
+            req = std::move(assocPending_);
+            assocHasPending_ = false;
+            assocRunningToken_ = req.token;
+        }
+
+        std::string joined;
+        {
+            std::shared_lock<std::shared_mutex> lk(engineMu_);
+            if (engine_) {
+                WowtypeCandidates *cands = wowtype_engine_associate(
+                        engine_, req.left.c_str(), "", req.right.c_str(), req.limit);
+                if (cands) {
+                    size_t len = wowtype_candidates_len(cands);
+                    for (size_t i = 0; i < len; ++i) {
+                        const char *t = wowtype_candidates_text(cands, i);
+                        if (t && t[0]) {
+                            if (!joined.empty()) joined.push_back('\n');
+                            joined.append(t);
+                        }
+                    }
+                    wowtype_candidates_free(cands);
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> alk(assocMu_);
+            if (assocRunningToken_ == req.token) {
+                assocRunningToken_.clear();
+                assocReadyToken_ = req.token;
+                assocReadyItems_ = std::move(joined);
+            }
+        }
+    }
+}
+
 WowtypeEngineHandle *WowTypeEngine::waitEngineReady(int timeoutMs) {
-    std::unique_lock<std::mutex> lk(engineMu_);
+    std::shared_lock<std::shared_mutex> lk(engineMu_);
     if (!loadFinished_ && timeoutMs > 0) {
         engineCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs),
                            [this]() { return loadFinished_; });
@@ -603,7 +661,7 @@ void WowTypeEngine::updateTradAction(InputContext *ic) {
 }
 
 void WowTypeEngine::maybePersistLearning(bool forgot, bool learned) {
-    std::lock_guard<std::mutex> lk(engineMu_);
+    std::shared_lock<std::shared_mutex> lk(engineMu_);
     if (!engine_) return;
     if (forgot) {
         wowtype_engine_save_user_dict_async(engine_, (userDir_ + "/user.tsv").c_str());
@@ -687,7 +745,7 @@ void WowTypeEngine::reset(const InputMethodEntry &entry, InputContextEvent &even
 }
 
 void WowTypeEngine::save() {
-    std::lock_guard<std::mutex> lk(engineMu_);
+    std::unique_lock<std::shared_mutex> lk(engineMu_);
     if (!engine_) return;
     wowtype_engine_save_user_dict(engine_, (userDir_ + "/user.tsv").c_str());
     wowtype_engine_save_history(engine_, (userDir_ + "/history.tsv").c_str());
@@ -736,6 +794,32 @@ void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &confi
         pendingSpatialAlts_ = altsVal ? *altsVal : "";
         return;
     }
+    if (path == "associate_start") {
+        const auto *tokVal = config.valueByPath("Token");
+        const auto *leftVal = config.valueByPath("Left");
+        const auto *rightVal = config.valueByPath("Right");
+        const auto *limVal = config.valueByPath("Limit");
+        size_t limit = 16;
+        if (limVal && !limVal->empty()) {
+            long n = std::strtol(limVal->c_str(), nullptr, 10);
+            if (n >= 1 && n <= 32) limit = static_cast<size_t>(n);
+        }
+        {
+            std::lock_guard<std::mutex> alk(assocMu_);
+            assocPending_.token = tokVal ? *tokVal : "";
+            assocPending_.left = leftVal ? *leftVal : "";
+            assocPending_.right = rightVal ? *rightVal : "";
+            assocPending_.limit = limit;
+            assocHasPending_ = !assocPending_.token.empty();
+            if (assocHasPending_) {
+                assocRunningToken_.clear();
+                assocReadyToken_.clear();
+                assocReadyItems_.clear();
+            }
+        }
+        assocCv_.notify_one();
+        return;
+    }
     if (path == "t9_mode") {
         const auto *enVal = config.valueByPath("Enabled");
         bool on = enVal && (*enVal == "1" || *enVal == "true");
@@ -768,7 +852,7 @@ void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &confi
     }
     WowtypeEngineHandle *eng = waitEngineReady(5000);
     if (!eng) return;
-    std::lock_guard<std::mutex> lk(engineMu_);
+    std::unique_lock<std::shared_mutex> lk(engineMu_);
     if (path == "sync") {
         syncUserDataLocked(eng);
     } else if (path == "learn") {
@@ -802,6 +886,31 @@ const Configuration *WowTypeEngine::getSubConfig(const std::string &path) const 
         lastT9SyllablesResult_.items.setValue(items);
         return &lastT9SyllablesResult_;
     }
+    if (path.rfind("associate_poll?", 0) == 0) {
+        std::string token;
+        std::string query = path.substr(15);
+        size_t eq = query.find("token=");
+        if (eq != std::string::npos) {
+            size_t end = query.find('&', eq + 6);
+            std::string rawTok = (end == std::string::npos)
+                    ? query.substr(eq + 6)
+                    : query.substr(eq + 6, end - eq - 6);
+            token = urlDecodeParam(rawTok);
+        }
+        std::string status = "STALE";
+        {
+            std::lock_guard<std::mutex> alk(assocMu_);
+            if (!token.empty() && assocReadyToken_ == token) {
+                status = "READY\n" + assocReadyItems_;
+            } else if (!token.empty() &&
+                       ((assocHasPending_ && assocPending_.token == token) ||
+                        assocRunningToken_ == token)) {
+                status = "PENDING";
+            }
+        }
+        lastAssociateResult_.items.setValue(status);
+        return &lastAssociateResult_;
+    }
     if (path.rfind("associate?", 0) != 0) {
         return nullptr;
     }
@@ -833,7 +942,7 @@ const Configuration *WowTypeEngine::getSubConfig(const std::string &path) const 
 
     std::string joined;
     {
-        std::lock_guard<std::mutex> lk(engineMu_);
+        std::shared_lock<std::shared_mutex> lk(engineMu_);
         if (engine_) {
             WowtypeCandidates *cands =
                     wowtype_engine_associate(engine_, left.c_str(), "", right.c_str(), limit);
@@ -928,6 +1037,14 @@ void WowTypeEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         }
     }
 
+    if (!event.isRelease()) {
+        // 用户已开始敲下一个键，丢弃尚未开始的旧联想请求并使运行中/就绪旧结果失效
+        std::lock_guard<std::mutex> alk(assocMu_);
+        assocHasPending_ = false;
+        assocRunningToken_.clear();
+        assocReadyToken_.clear();
+        assocReadyItems_.clear();
+    }
     if (!event.isRelease() && !pendingSpatialAlts_.empty()) {
         wowtype_session_set_next_spatial(state->session_, pendingSpatialAlts_.c_str());
         pendingSpatialAlts_.clear();

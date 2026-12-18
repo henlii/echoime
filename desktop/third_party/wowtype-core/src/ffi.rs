@@ -613,6 +613,38 @@ pub unsafe extern "C" fn wowtype_engine_set_max_candidates(
     0
 }
 
+/// 设置每次按键用 NNLM 重排前几条整句候选（0 表示关闭，桌面默认 10，移动端建议 3）。返回 0 成功，-1 失败。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_set_nnlm_rerank(
+    engine: *mut WowtypeEngineHandle,
+    limit: u32,
+) -> c_int {
+    if engine.is_null() {
+        set_last_error("engine is null");
+        return -1;
+    }
+    unsafe { &mut *engine }
+        .engine
+        .set_nnlm_rerank(limit as usize);
+    0
+}
+
+/// 设置联想预测的 NNLM 多字束搜索最大步数（1..=4，桌面默认 4，移动端建议 2）。返回 0 成功，-1 失败。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_set_associate_beam_depth(
+    engine: *mut WowtypeEngineHandle,
+    depth: u32,
+) -> c_int {
+    if engine.is_null() {
+        set_last_error("engine is null");
+        return -1;
+    }
+    unsafe { &mut *engine }
+        .engine
+        .set_associate_beam_depth(depth as usize);
+    0
+}
+
 /// 开关按错键纠错（相邻键、两键按反、多按/漏按）。返回 0 成功，-1 失败。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_engine_set_typo_correction(

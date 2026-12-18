@@ -60,12 +60,18 @@ class EchoPredictionController :
 
     private var predictJob: Job? = null
     private var cloudJob: Job? = null
+    @Volatile
     private var requestToken: Long = 0L
 
+    @Volatile
     private var preeditEmpty: Boolean = true
+    @Volatile
     private var rimeCandidatesEmpty: Boolean = true
+    @Volatile
     private var isPasswordOrSensitive: Boolean = false
+    @Volatile
     private var isPrivateMode: Boolean = false
+    @Volatile
     private var isChineseIme: Boolean = true
     private var isShowingPredictions: Boolean = false
 
@@ -109,6 +115,7 @@ class EchoPredictionController :
     private var lastObservedBefore: String = ""
     private var lastSyncedLeft: String? = null
     private var lastSyncedRight: String? = null
+    private var contextSyncJob: Job? = null
 
     private fun pushSurroundingContext(left: String, right: String) {
         if (left == lastSyncedLeft && right == lastSyncedRight) return
@@ -127,18 +134,33 @@ class EchoPredictionController :
         }
     }
 
-    private fun syncSurroundingContextFromEditor(forceClear: Boolean = false) {
+    private fun syncSurroundingContextFromEditor(
+        forceClear: Boolean = false,
+        debounceMs: Long = 0L
+    ) {
+        contextSyncJob?.cancel()
+        contextSyncJob = null
         if (forceClear || isPasswordOrSensitive || isPrivateMode) {
             pushSurroundingContext("", "")
             return
         }
         if (!preeditEmpty) return
-        val ic = service.currentInputConnection ?: return
-        val left = runCatching { ic.getTextBeforeCursor(CONTEXT_FETCH_CHARS, 0)?.toString().orEmpty() }
-            .getOrDefault("")
-        val right = runCatching { ic.getTextAfterCursor(AFTER_FETCH_CHARS, 0)?.toString().orEmpty() }
-            .getOrDefault("")
-        pushSurroundingContext(left, right)
+        contextSyncJob = service.lifecycleScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            if (!preeditEmpty || isPasswordOrSensitive || isPrivateMode) return@launch
+            val ic = service.currentInputConnection ?: return@launch
+            val (left, right) = withContext(Dispatchers.IO) {
+                val l = runCatching { ic.getTextBeforeCursor(CONTEXT_FETCH_CHARS, 0)?.toString().orEmpty() }
+                    .getOrDefault("")
+                val r = runCatching { ic.getTextAfterCursor(AFTER_FETCH_CHARS, 0)?.toString().orEmpty() }
+                    .getOrDefault("")
+                l to r
+            }
+            if (!preeditEmpty || isPasswordOrSensitive || isPrivateMode || service.currentInputConnection !== ic) {
+                return@launch
+            }
+            pushSurroundingContext(left, right)
+        }
     }
 
     override fun onImeUpdate(ime: InputMethodEntry) {
@@ -160,9 +182,11 @@ class EchoPredictionController :
         val wasComposing = !preeditEmpty
         preeditEmpty = empty
         if (!empty) {
+            contextSyncJob?.cancel()
+            contextSyncJob = null
             clearPredictions()
         } else {
-            syncSurroundingContextFromEditor()
+            syncSurroundingContextFromEditor(debounceMs = 0L)
             if (wasComposing && canPredict()) {
                 schedulePredict(POST_COMMIT_DELAY_MS)
             }
@@ -196,10 +220,10 @@ class EchoPredictionController :
     override fun onSelectionUpdate(start: Int, end: Int) {
         if (start != end) {
             clearPredictions()
-            syncSurroundingContextFromEditor()
+            syncSurroundingContextFromEditor(debounceMs = CONTEXT_SYNC_DEBOUNCE_MS)
             return
         }
-        syncSurroundingContextFromEditor()
+        syncSurroundingContextFromEditor(debounceMs = CONTEXT_SYNC_DEBOUNCE_MS)
         if (!canPredict()) {
             clearPredictions()
             return
@@ -238,8 +262,15 @@ class EchoPredictionController :
                 clearPredictions()
                 return@launch
             }
-            val before = runCatching { ic.getTextBeforeCursor(CONTEXT_FETCH_CHARS, 0) }.getOrNull()
-            val after = runCatching { ic.getTextAfterCursor(AFTER_FETCH_CHARS, 0) }.getOrNull()
+            val (before, after) = withContext(Dispatchers.IO) {
+                val b = runCatching { ic.getTextBeforeCursor(CONTEXT_FETCH_CHARS, 0) }.getOrNull()
+                val a = runCatching { ic.getTextAfterCursor(AFTER_FETCH_CHARS, 0) }.getOrNull()
+                b to a
+            }
+            if (token != requestToken || !canPredict()) {
+                if (!canPredict()) clearPredictions()
+                return@launch
+            }
 
             val beforeStr = before?.toString().orEmpty()
             val afterStr = after?.toString().orEmpty()
@@ -297,21 +328,15 @@ class EchoPredictionController :
                     emptyList()
                 }
                 val colloquial = EchoColloquialPhraseBank.predict(ctx, maxResults = 2)
-                val wowtypeCands = runCatching {
-                    val encLeft = URLEncoder.encode(beforeStr, "UTF-8")
-                    val encRight = URLEncoder.encode(afterStr, "UTF-8")
-                    val raw = fcitx.runOnReady {
-                        getAddonSubConfig(
-                            "wowtype",
-                            "associate?limit=24&left=$encLeft&right=$encRight"
-                        )
-                    }
-                    raw.findByName("cfg")?.findByName("Items")?.value
-                        ?.lines()
-                        ?.map { it.trim() }
-                        ?.filter { it.isNotEmpty() }
-                        .orEmpty()
-                }.getOrDefault(emptyList())
+                val wowtypeCands = queryWowtypeAssociateAsync(
+                    reqToken = token,
+                    beforeStr = beforeStr,
+                    afterStr = afterStr,
+                    limit = 16
+                )
+                if (token != requestToken || !canPredict()) {
+                    return@withContext LocalStageResult(emptyList(), emptyList(), emptyList(), emptyList())
+                }
                 val libime = if (wowtypeCands.isNotEmpty()) {
                     wowtypeCands
                 } else if (ctx.trailingPunctuation == TrailingPunctuation.NONE && ctx.currentClause.isNotEmpty()) {
@@ -586,8 +611,66 @@ class EchoPredictionController :
         kawaiiBar.setLocalPredictionActive(false, null)
     }
 
+    private suspend fun queryWowtypeAssociateAsync(
+        reqToken: Long,
+        beforeStr: String,
+        afterStr: String,
+        limit: Int
+    ): List<String> = try {
+        val tokStr = reqToken.toString()
+        fcitx.runIfReady {
+            setAddonSubConfig(
+                "wowtype",
+                "associate_start",
+                RawConfig(
+                    arrayOf(
+                        RawConfig("Token", tokStr),
+                        RawConfig("Left", beforeStr),
+                        RawConfig("Right", afterStr),
+                        RawConfig("Limit", limit.toString())
+                    )
+                )
+            )
+        }
+        val encTok = URLEncoder.encode(tokStr, "UTF-8")
+        var result: List<String> = emptyList()
+        var waitMs = ASSOC_POLL_INTERVAL_MS
+        for (step in 0 until ASSOC_POLL_MAX_STEPS) {
+            if (reqToken != requestToken || !canPredict()) break
+            delay(waitMs)
+            waitMs = when (step) {
+                0 -> 18L
+                1 -> 24L
+                else -> 32L
+            }
+            if (reqToken != requestToken || !canPredict()) break
+            val raw = fcitx.runOnReady {
+                getAddonSubConfig("wowtype", "associate_poll?token=$encTok")
+            }
+            val items = raw.findByName("cfg")?.findByName("Items")?.value.orEmpty()
+            when {
+                items.startsWith("READY") -> {
+                    val body = if (items.length > 5 && items[5] == '\n') items.substring(6) else ""
+                    result = body
+                        .lines()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                    break
+                }
+                items == "STALE" -> break
+            }
+        }
+        result
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
     fun release() {
         flushSessionDraftToHistory()
+        contextSyncJob?.cancel()
+        contextSyncJob = null
         cancelJobs()
         requestToken++
         isShowingPredictions = false
@@ -606,8 +689,11 @@ class EchoPredictionController :
         private const val CONTEXT_FETCH_CHARS = 160
         private const val AFTER_FETCH_CHARS = 24
         private const val MAX_PREDICTIONS = 24
-        private const val POST_COMMIT_DELAY_MS = 45L
-        private const val CURSOR_MOVE_DEBOUNCE_MS = 110L
+        private const val POST_COMMIT_DELAY_MS = 120L
+        private const val CURSOR_MOVE_DEBOUNCE_MS = 140L
+        private const val CONTEXT_SYNC_DEBOUNCE_MS = 65L
+        private const val ASSOC_POLL_INTERVAL_MS = 12L
+        private const val ASSOC_POLL_MAX_STEPS = 25
         private const val CHAIN_PREDICT_DELAY_MS = 45L
         private const val CHAIN_SUPPRESS_MS = 150L
         private const val CLIPBOARD_WINDOW_MS = 10 * 60_000L

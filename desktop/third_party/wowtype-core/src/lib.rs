@@ -137,6 +137,8 @@ pub struct EngineConfig {
     pub more_candidates: bool,
     /// 有神经语言模型时，按束搜索分数取前几条整句用它重排（0 表示不用）。
     pub nnlm_rerank: usize,
+    /// 联想预测的 NNLM 多字束搜索最大步数（1..=4，桌面端默认 4，移动端建议 2）。
+    pub associate_beam_depth: usize,
 }
 
 /// 上文末尾和候选连起来本身是一个词（我 + 要 = 我要）时，上文排序特征至少给这么多
@@ -288,6 +290,7 @@ impl Default for EngineConfig {
             prefix_candidates: 16,
             more_candidates: true,
             nnlm_rerank: 10,
+            associate_beam_depth: 4,
         }
     }
 }
@@ -1385,6 +1388,14 @@ impl Engine {
         self.config.max_candidates = max_candidates.max(1);
     }
 
+    pub fn set_nnlm_rerank(&mut self, limit: usize) {
+        self.config.nnlm_rerank = limit;
+    }
+
+    pub fn set_associate_beam_depth(&mut self, depth: usize) {
+        self.config.associate_beam_depth = depth.clamp(1, 4);
+    }
+
     pub fn lexicon(&self) -> &Arc<UserLexicon> {
         &self.lexicon
     }
@@ -1808,26 +1819,30 @@ impl Engine {
                 }
             }
 
-            // 2. 批量 NNLM 多字束生成（深度 1..=4，复用 KV 缓存与缓存 Top-K）
+            // 2. 批量 NNLM 多字束生成（深度 1..=max_depth，复用 KV 缓存与缓存 Top-K）
+            let max_depth = self.config.associate_beam_depth.clamp(1, 4);
+            let compact_beam = max_depth <= 2;
+            let init_beam_width = if compact_beam { 6 } else { 10 };
+            let branch_limit = if compact_beam { 2 } else { 3 };
             let mut beam: Vec<(String, Vec<u32>, f64, char)> = Vec::new();
             for (c, lp) in model.top_next(&context, 24) {
                 if is_assoc_beam_char(c) && lp > -5.0 {
                     let mut seq = context.clone();
                     seq.push(model.token(c));
                     beam.push((c.to_string(), seq, f64::from(lp), c));
-                    if beam.len() >= 10 {
+                    if beam.len() >= init_beam_width {
                         break;
                     }
                 }
             }
-            for step in 1..=4 {
+            for step in 1..=max_depth {
                 if beam.is_empty() {
                     break;
                 }
-                // 第 4 步若候选已是词级模型中的已知完整词，直接入池，免去冗余前向计算
+                // 最后一步（且至少 2 字）若候选已是词级模型中的已知完整词，直接入池，免去冗余前向计算
                 let mut eval_indices: Vec<usize> = Vec::with_capacity(beam.len());
                 for (i, (text, _, _, _)) in beam.iter().enumerate() {
-                    if step == 4 && self.lm.knows_word(text).unwrap_or(false) {
+                    if step == max_depth && step >= 2 && self.lm.knows_word(text).unwrap_or(false) {
                         if self.is_valid_beam_phrase(text)
                             && associable(text)
                             && not_dup_right(text)
@@ -1873,7 +1888,7 @@ impl Engine {
                             && not_echo_before(text)
                         {
                             pool.insert(text.clone());
-                        } else if step == 4 && is_forced_incomplete {
+                        } else if step == max_depth && is_forced_incomplete {
                             if let Some((fc, _)) = forced_hanzi {
                                 let mut ext = text.clone();
                                 ext.push(fc);
@@ -1888,7 +1903,7 @@ impl Engine {
                         }
                     }
 
-                    if step < 4 {
+                    if step < max_depth {
                         let mut added = 0usize;
                         for (c, lp) in tops {
                             if is_assoc_beam_char(c) && lp > -4.2 {
@@ -1898,20 +1913,24 @@ impl Engine {
                                 nseq.push(model.token(c));
                                 next_beam.push((ntext, nseq, *score + f64::from(lp), *root));
                                 added += 1;
-                                if added >= 3 {
+                                if added >= branch_limit {
                                     break;
                                 }
                             }
                         }
                     }
                 }
-                if step < 4 {
+                if step < max_depth {
                     let denom = ((step + 1) as f64).powf(0.8);
                     next_beam.sort_by(|a, b| (b.2 / denom).total_cmp(&(a.2 / denom)));
-                    let width = match step {
-                        1 => 10,
-                        2 => 8,
-                        _ => 6,
+                    let width = if compact_beam {
+                        6
+                    } else {
+                        match step {
+                            1 => 10,
+                            2 => 8,
+                            _ => 6,
+                        }
                     };
                     let mut per_root: HashMap<char, usize> = HashMap::new();
                     let mut pruned = Vec::with_capacity(width);
@@ -4297,6 +4316,52 @@ impl Engine {
         } else {
             None
         };
+        // 长句纯正确拼音快路径：当输入 >= 8 字节且无触屏边缘空间备选时，先尝试轻量无纠错精确图；
+        // 仅当首选全部由已知词构成、不存在连续单字碎拼、无孤立 a/e/o 拆裂且平均词长 >= 1.75 时，
+        // 才跳过 O(N^2) 纠错建图；像 `woxiangchimiabao`（我 想 吃 米 啊 包）这类恰好可切但碎单字硬拼的误输入，
+        // 会立刻回退到完整纠错图完成纠错。
+        if typo && normalized.len() >= 8 && spatial_snapshot.is_none() {
+            let exact_only = SyllableGraph::build(
+                &parsed,
+                GraphOptions {
+                    mode: GraphMode::Full,
+                    allow_erhua: true,
+                    typo: false,
+                    completion,
+                },
+            );
+            if exact_only.has_exact_path() && exact_only.has_path_without_medial_erhua(true) {
+                let mut found = self.query_once(&exact_only, at_ms, fuzzy)?;
+                self.keep_exact_syllable(&exact_only, &mut found, at_ms, fuzzy)?;
+                if !fuzzy && self.config.fuzzy_fallback && !self.config.shuangpin {
+                    self.fuzzy_fallback(&exact_only, &mut found);
+                }
+                let clean_top = found.first().is_some_and(|c| {
+                    if c.words.is_empty() || !c.words.iter().all(|w| w.known) {
+                        return false;
+                    }
+                    let mut total_chars = 0usize;
+                    let mut prev_single = false;
+                    for w in &c.words {
+                        let clen = w.text.chars().count();
+                        total_chars += clen;
+                        if clen == 1 {
+                            if prev_single || matches!(w.pinyin.as_str(), "a" | "e" | "o") {
+                                return false;
+                            }
+                            prev_single = true;
+                        } else {
+                            prev_single = false;
+                        }
+                    }
+                    // 平均词长 >= 1.75（4 * total_chars >= 7 * words.len()），确保主体为多字整词
+                    total_chars * 4 >= c.words.len() * 7
+                });
+                if clean_top {
+                    return Ok(found);
+                }
+            }
+        }
         let full = SyllableGraph::build_with_spatial(
             &parsed,
             GraphOptions {
@@ -4619,20 +4684,29 @@ impl Engine {
         if syllables >= NNLM_MIN_SYLLABLES && weak_syllables(&paths[order[0]]) * 2 > syllables {
             return out;
         }
+        // 无前后文且首选束搜索得分大幅领先次选（> 10.5 对数概率）时，NNLM 不会翻盘，跳过省算力
+        if left_ctx.trim().is_empty()
+            && right_tokens.is_empty()
+            && paths[order[0]].typos == 0
+            && paths[order[1]].typos == 0
+            && (paths[order[0]].score - paths[order[1]].score) > 10.5
+        {
+            return out;
+        }
         let picked = nnlm_picks(paths, &order, limit);
         let context = model.context_tokens(&left_ctx);
         let texts: Vec<&str> = picked.iter().map(|&i| paths[i].text.as_str()).collect();
         let left_scores = model.score_many(&context, &texts);
         let mut scored: Vec<(usize, f64)> = picked.iter().copied().zip(left_scores).collect();
         if !right_tokens.is_empty() && !scored.is_empty() {
-            // 两阶段右文重排：仅对左文综合靠前的 Top-4 候选计算 3 字右文续接，延迟压到 ~20-40ms
+            // 两阶段右文重排：仅对左文综合靠前的候选计算 3 字右文续接
             let mut top_pos: Vec<usize> = (0..scored.len()).collect();
             top_pos.sort_by(|&a, &b| {
                 let sa = paths[scored[a].0].score + 1.5 * scored[a].1;
                 let sb = paths[scored[b].0].score + 1.5 * scored[b].1;
                 sb.total_cmp(&sa)
             });
-            top_pos.truncate(RIGHT_RERANK_TOP);
+            top_pos.truncate(RIGHT_RERANK_TOP.min(limit));
             let top_texts: Vec<&str> = top_pos
                 .iter()
                 .map(|&p| paths[scored[p].0].text.as_str())
@@ -8335,6 +8409,33 @@ mod tests {
         let fname: Vec<String> = e.input("Filename").into_iter().map(|c| c.text).collect();
         assert_eq!(fname.first().map(String::as_str), Some("Filename"), "{fname:?}");
         assert!(!fname.iter().any(|t| t.contains("那么")), "{fname:?}");
+    }
+
+    #[test]
+    fn long_sentence_fast_path_preserves_typo_correction_on_fragmented_typos() {
+        let mut e = engine(concat!(
+            "wo xiang\t我想\t500000\n",
+            "chi\t吃\t500000\n",
+            "mian bao\t面包\t500000\n",
+            "min\t民\t200000\n",
+            "bao\t包\t200000\n",
+            "jin tian\t今天\t500000\n",
+            "suo yi\t所以\t850000\n",
+            "sou\t搜\t8000\n",
+            "yi\t一\t50000\n",
+            "mei you\t没有\t900000\n",
+            "mie\t灭\t5000\n",
+            "you\t有\t50000\n",
+        ));
+        e.set_max_candidates(30);
+        // minbao 虽可精确切为 min'bao（民包），但构成连续单字碎拼，不能走快路径跳过「面包」音节内漏字纠错
+        let bread: Vec<String> = e.input("woxiangchiminbao").into_iter().map(|c| c.text).collect();
+        assert!(bread.iter().any(|t| t == "我想吃面包"), "长句音节内漏字纠错不能被快路径跳过: {bread:?}");
+        // souyi / mieyou 虽可精确切为散字，但含连续单字，不能跳过高频整词对调纠错
+        let so_word: Vec<String> = e.input("jintiansouyi").into_iter().map(|c| c.text).collect();
+        assert!(so_word.iter().any(|t| t == "今天所以"), "长句对调纠错不能被快路径跳过: {so_word:?}");
+        let none_word: Vec<String> = e.input("woxiangmieyou").into_iter().map(|c| c.text).collect();
+        assert!(none_word.iter().any(|t| t == "我想没有"), "长句对调纠错不能被快路径跳过: {none_word:?}");
     }
 
     #[test]

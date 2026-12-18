@@ -54,7 +54,8 @@ object EchoSpatialTouchModel {
     private const val BACKSPACE_WINDOW_MS = 2_000L
     private const val RETYPE_WINDOW_MS = 1_500L
 
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val lock = Any()
     private val offsets = HashMap<String, FloatArray>(52)
     private var prefs: SharedPreferences? = null
@@ -156,6 +157,13 @@ object EchoSpatialTouchModel {
             val pdx = (touchX - pcx) / primaryBox.width
             val pdy = (touchY - pcy) / primaryBox.height
             val primaryD2 = pdx * pdx + pdy * pdy
+            val gdx = (touchX - primaryBox.centerX) / primaryBox.width
+            val gdy = (touchY - primaryBox.centerY) / primaryBox.height
+            val geoD2 = gdx * gdx + gdy * gdy
+
+            pendingTap = PendingTap(ch, touchX, touchY, primaryBox, landscape, nowMs)
+            // 同时满足相对个性化中心与几何中心均在安全区内才跳过，防止大偏移按键在物理边缘漏掉纠偏
+            if (primaryD2 <= 0.12f && geoD2 <= 0.16f) return ""
 
             val scoredAlts = ArrayList<Pair<Char, Int>>(4)
             for ((altCh, box) in boxes) {
@@ -171,13 +179,12 @@ object EchoSpatialTouchModel {
                 val ady = (touchY - acy) / box.height
                 val altD2 = adx * adx + ady * ady
                 val delta = (altD2 - primaryD2).coerceAtLeast(0f)
-                // 距离差过大（落在主按键正中）时不注入空间备选，交给常规离散纠错
-                if (delta > 0.95f) continue
+                // 仅在触点贴近邻键边缘时注入空间备选，中心区交给常规离散纠错
+                if (delta > 0.72f) continue
                 val costMilli = (800f + delta * 4200f).roundToInt().coerceIn(800, 6200)
                 scoredAlts.add(altCh to costMilli)
             }
 
-            pendingTap = PendingTap(ch, touchX, touchY, primaryBox, landscape, nowMs)
             if (scoredAlts.isEmpty()) return ""
             scoredAlts.sortBy { it.second }
             return scoredAlts.take(2).joinToString(",") { "${it.first}:${it.second}" }
@@ -246,10 +253,16 @@ object EchoSpatialTouchModel {
 
     private fun flushLocked() {
         val sp = prefs ?: return
-        val editor = sp.edit()
+        val snapshot = HashMap<String, String>(offsets.size)
         for ((k, arr) in offsets) {
-            editor.putString(k, "${arr[0]},${arr[1]}")
+            snapshot[k] = "${arr[0]},${arr[1]}"
         }
-        editor.apply()
+        ioScope.launch {
+            val editor = sp.edit()
+            for ((k, v) in snapshot) {
+                editor.putString(k, v)
+            }
+            editor.apply()
+        }
     }
 }

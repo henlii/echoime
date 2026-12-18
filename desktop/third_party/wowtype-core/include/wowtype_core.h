@@ -41,6 +41,12 @@ int wowtype_engine_set_beam_size(WowtypeEngineHandle *engine, unsigned int beam_
 /* 每次输入最多返回多少个整句候选（句首词候选另算）。返回 0 成功。 */
 int wowtype_engine_set_max_candidates(WowtypeEngineHandle *engine, unsigned int max_candidates);
 
+/* 设置每次按键用 NNLM 重排前几条整句候选（0 表示关闭，桌面默认 10，移动端建议 3）。返回 0 成功。 */
+int wowtype_engine_set_nnlm_rerank(WowtypeEngineHandle *engine, unsigned int limit);
+
+/* 设置联想预测的 NNLM 多字束搜索最大步数（1..=4，桌面默认 4，移动端建议 2）。返回 0 成功。 */
+int wowtype_engine_set_associate_beam_depth(WowtypeEngineHandle *engine, unsigned int depth);
+
 /* 开关按错键纠错（相邻键、两键按反、多按/漏按），默认开。返回 0 成功。 */
 int wowtype_engine_set_typo_correction(WowtypeEngineHandle *engine, int on);
 

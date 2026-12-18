@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -62,6 +63,7 @@ public:
 
 private:
     void loadEngineBackground();
+    void associateWorkerLoop();
     void applyIniConfigLocked(WowtypeEngineHandle *eng);
     void loadCustomPhrasesLocked(WowtypeEngineHandle *eng);
     void loadExtraDictsLocked(WowtypeEngineHandle *eng);
@@ -79,11 +81,28 @@ private:
     std::string userDir_;
     std::string rimeDir_;
 
-    mutable std::mutex engineMu_;
-    std::condition_variable engineCv_;
+    mutable std::shared_mutex engineMu_;
+    std::condition_variable_any engineCv_;
     WowtypeEngineHandle *engine_ = nullptr;
     bool loadFinished_ = false;
     std::thread loaderThread_;
+
+    // 独立后台联想线程，彻底避免 NNLM 联想占用 fcitx 主按键队列
+    struct AssocRequest {
+        std::string token;
+        std::string left;
+        std::string right;
+        size_t limit = 16;
+    };
+    mutable std::mutex assocMu_;
+    std::condition_variable assocCv_;
+    bool assocStop_ = false;
+    bool assocHasPending_ = false;
+    AssocRequest assocPending_;
+    std::string assocRunningToken_;
+    std::string assocReadyToken_;
+    std::string assocReadyItems_;
+    std::thread assocThread_;
 
     std::string syncedLeftContext_;
     std::string syncedRightContext_;

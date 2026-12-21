@@ -135,6 +135,8 @@ pub enum IpcRequest {
         left_context: String,
         #[serde(default)]
         right_context: String,
+        #[serde(default)]
+        no_learn: bool,
     },
     CommitComposition {
         session_id: u64,
@@ -268,6 +270,7 @@ mod tests {
             has_surrounding: true,
             left_context: "我把".to_string(),
             right_context: "寄出去了".to_string(),
+            no_learn: false,
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &req).unwrap();

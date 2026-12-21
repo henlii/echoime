@@ -34,7 +34,8 @@ class IpcClient {
                          int32_t mask,
                          bool has_surrounding = false,
                          const std::string& left_context = "",
-                         const std::string& right_context = "");
+                         const std::string& right_context = "",
+                         bool no_learn = false);
   IpcKeyReply CommitComposition();
   IpcKeyReply ClearComposition();
   bool FocusIn(bool inline_preedit);

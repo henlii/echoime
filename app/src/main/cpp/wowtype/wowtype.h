@@ -114,6 +114,7 @@ private:
     std::atomic<bool> traditional_{false};
     std::atomic<bool> t9Mode_{false};
     int learnedSinceSave_ = 0;
+    uint64_t lastSaveMs_ = 0;
 };
 
 class WowTypeEngineFactory : public AddonFactory {

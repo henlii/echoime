@@ -29,6 +29,7 @@ pub trait ImeBackend {
     fn destroy_session(&mut self, session_id: u64);
     fn has_session(&self, session_id: u64) -> bool;
     fn update_surrounding_context(&mut self, _session_id: u64, _left: &str, _right: &str) {}
+    fn set_no_learn(&mut self, _session_id: u64, _no_learn: bool) {}
     fn process_key(&mut self, session_id: u64, keycode: i32, mask: i32) -> KeyProcessOutput;
     fn commit_composition(&mut self, session_id: u64) -> KeyProcessOutput;
     fn clear_composition(&mut self, session_id: u64) -> KeyProcessOutput;
@@ -385,9 +386,11 @@ impl<B: ImeBackend> IpcRouter<B> {
                 has_surrounding,
                 left_context,
                 right_context,
+                no_learn,
             } => {
                 self.focused_session = Some(session_id);
-                if has_surrounding {
+                self.backend.set_no_learn(session_id, no_learn);
+                if has_surrounding && !no_learn {
                     self.backend
                         .update_surrounding_context(session_id, &left_context, &right_context);
                 }
@@ -396,8 +399,15 @@ impl<B: ImeBackend> IpcRouter<B> {
                 // 松开时传翻转后状态，因此按下时再异或一次得到翻转后的真实大写状态。
                 let is_caps_down = keycode == 0xffe5 && (mask & 0x4000_0000) == 0;
                 out.status.is_caps_lock = ((mask & 0x02) != 0) ^ is_caps_down;
-                let commit = self.apply_commit_spacing(session_id, out.commit);
-                if !out.eaten && (mask & 0x4000_0000) == 0 {
+                let commit = if no_learn {
+                    self.last_committed_char.remove(&session_id);
+                    out.commit
+                } else {
+                    self.apply_commit_spacing(session_id, out.commit)
+                };
+                if no_learn {
+                    self.last_committed_char.remove(&session_id);
+                } else if !out.eaten && (mask & 0x4000_0000) == 0 {
                     // 含 Ctrl/Alt/Super 的组合快捷键（如 Ctrl+C/V/A）或导航/删除/回车键均重置自动空格记忆
                     if (mask & (0x04 | 0x08 | 0x40)) != 0 {
                         self.last_committed_char.remove(&session_id);
@@ -1704,6 +1714,7 @@ mod tests {
                 has_surrounding: false,
                 left_context: String::new(),
                 right_context: String::new(),
+                no_learn: false,
             });
             last_ev = ev;
         }
@@ -1789,6 +1800,7 @@ mod tests {
             has_surrounding: false,
             left_context: String::new(),
             right_context: String::new(),
+            no_learn: false,
         });
         let ev_on = ev_on.unwrap();
         assert!(ev_on.status.is_caps_lock);
@@ -1802,6 +1814,7 @@ mod tests {
             has_surrounding: false,
             left_context: String::new(),
             right_context: String::new(),
+            no_learn: false,
         });
         let ev_on_dup = ev_on_dup.unwrap();
         assert!(ev_on_dup.status.is_caps_lock);
@@ -1815,6 +1828,7 @@ mod tests {
             has_surrounding: false,
             left_context: String::new(),
             right_context: String::new(),
+            no_learn: false,
         });
         let ev_up = ev_up.unwrap();
         assert!(ev_up.status.is_caps_lock);
@@ -1835,6 +1849,7 @@ mod tests {
             has_surrounding: false,
             left_context: String::new(),
             right_context: String::new(),
+            no_learn: false,
         });
         let ev_off = ev_off.unwrap();
         assert!(!ev_off.status.is_caps_lock);

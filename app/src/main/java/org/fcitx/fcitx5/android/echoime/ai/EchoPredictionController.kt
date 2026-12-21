@@ -337,18 +337,7 @@ class EchoPredictionController :
                 if (token != requestToken || !canPredict()) {
                     return@withContext LocalStageResult(emptyList(), emptyList(), emptyList(), emptyList())
                 }
-                val libime = if (wowtypeCands.isNotEmpty()) {
-                    wowtypeCands
-                } else if (ctx.trailingPunctuation == TrailingPunctuation.NONE && ctx.currentClause.isNotEmpty()) {
-                    EchoLocalPredictor.predict(
-                        context = ctx.currentClause,
-                        afterPunctuation = false,
-                        maxResults = 16
-                    )
-                } else {
-                    emptyList()
-                }
-                LocalStageResult(clip, history, colloquial, libime)
+                LocalStageResult(clip, history, colloquial, wowtypeCands)
             }
 
             if (token != requestToken || !canPredict()) {
@@ -366,7 +355,7 @@ class EchoPredictionController :
                 currentClause = ctx.currentClause,
                 rawBefore = ctx.rawBefore,
                 maxResults = MAX_PREDICTIONS,
-                preferNeuralOverColloquial = ctx.trailingPunctuation == TrailingPunctuation.NONE && libimeCands.isNotEmpty()
+                preferNeuralOverColloquial = libimeCands.isNotEmpty()
             )
 
             lastContext = ctx
@@ -563,12 +552,6 @@ class EchoPredictionController :
                             )
                         }
                     }
-                }
-            }
-            val prevClause = if (ctx.currentClause.isNotEmpty()) ctx.currentClause else ctx.previousClause
-            EchoLocalPredictor.buildLearnPair(prevClause, word)?.let { (prev, next) ->
-                service.lifecycleScope.launch {
-                    EchoLocalPredictor.learn(prev, next)
                 }
             }
         }

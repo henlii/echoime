@@ -178,9 +178,11 @@ object EchoPredictionContextParser {
             )
         }
 
-        // 末尾不是标点：若跳过空格后并不是汉字且原末尾是空格，则不误判
+        // 末尾不是标点：允许纯汉字结尾，或中英混排/中文后接短数字结尾（如「用Docker」「买了3」「看PR」）；
+        // 纯英文、网址、邮箱、长串验证码数字或普通空格结尾不触发联想。
         val tailChar = rawBefore.last()
-        if (!isCjkIdeograph(tailChar)) {
+        val isMixedAsciiTail = (tailChar in 'a'..'z' || tailChar in 'A'..'Z' || tailChar in '0'..'9')
+        if (!isCjkIdeograph(tailChar) && !isMixedAsciiTail) {
             return PredictionContextSnapshot(
                 rawBefore = rawBefore,
                 trailingPunctuation = TrailingPunctuation.NONE,
@@ -195,11 +197,43 @@ object EchoPredictionContextParser {
         }
 
         var clauseStart = rawBefore.length
+        var hasCjk = false
+        var trailingDigits = 0
+        var countingTrailingDigits = tailChar in '0'..'9'
+        var spacesSeen = 0
         while (clauseStart > 0 && (rawBefore.length - clauseStart) < MAX_CURRENT_CLAUSE) {
-            if (!isCjkIdeograph(rawBefore[clauseStart - 1])) break
+            val ch = rawBefore[clauseStart - 1]
+            val ok = isCjkIdeograph(ch) ||
+                (isMixedAsciiTail && (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || (ch == ' ' && spacesSeen == 0)))
+            if (!ok) break
+            if (ch == ' ') {
+                spacesSeen++
+            }
+            if (isCjkIdeograph(ch)) {
+                hasCjk = true
+                countingTrailingDigits = false
+            } else if (countingTrailingDigits && ch in '0'..'9') {
+                trailingDigits++
+            } else {
+                countingTrailingDigits = false
+            }
             clauseStart--
         }
-        val currentClause = rawBefore.substring(clauseStart)
+        val currentClause = rawBefore.substring(clauseStart).trimStart()
+        // 非汉字结尾必须当前分句内含汉字且末尾非 6 位以上数字（避免验证码/手机号误触发）
+        if (!isCjkIdeograph(tailChar) && (!hasCjk || trailingDigits >= 6 || currentClause.isEmpty())) {
+            return PredictionContextSnapshot(
+                rawBefore = rawBefore,
+                trailingPunctuation = TrailingPunctuation.NONE,
+                trailingPunctChar = null,
+                currentClause = "",
+                previousClause = "",
+                afterPrefix = afterPrefix,
+                appPackage = appPackage,
+                scene = scene,
+                clipboardSnippets = clipboardSnippets
+            )
+        }
 
         // 若当前分句之前还有标点，再提取上一分句供双分句上下文参考
         var prevClause = ""

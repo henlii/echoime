@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use wowtype_core::lexicon::{Lexicon, MemoryLexicon};
 use wowtype_core::lm::{BigramLm, LanguageModel};
 use wowtype_core::session::{
-    keysym, modifier, ArrowKeys, Config as SessionConfig, Frame, Key, KeyAction, Mode, PunctStyle,
-    SelectKeys, Session, ShiftToggle,
+    key_hints, keysym, modifier, ArrowKeys, Config as SessionConfig, Frame, Key, KeyAction, Mode,
+    PunctStyle, SelectKeys, Session, ShiftToggle,
 };
 use wowtype_core::shuangpin::Scheme as ShuangpinScheme;
 use wowtype_core::syllable::fuzzy;
@@ -329,6 +329,8 @@ impl WowTypeSettings {
 struct SessionState {
     session: Session<'static>,
     context_tail: String,
+    has_surrounding: bool,
+    no_learn: bool,
     ctrl_tap_down: Option<(u32, u64)>,
     shift_composing_down: Option<(u32, u64)>,
     last_cand_start: usize,
@@ -987,6 +989,9 @@ impl WowTypeEngine {
     }
 
     fn record_commit_context(st: &mut SessionState, eng: &Engine, commit: Option<&str>) {
+        if st.no_learn {
+            return;
+        }
         let Some(text) = commit else {
             return;
         };
@@ -1080,6 +1085,8 @@ impl ImeBackend for WowTypeEngine {
             SessionState {
                 session,
                 context_tail: String::new(),
+                has_surrounding: false,
+                no_learn: false,
                 ctrl_tap_down: None,
                 shift_composing_down: None,
                 last_cand_start: 0,
@@ -1121,11 +1128,28 @@ impl ImeBackend for WowTypeEngine {
         } else {
             left.to_string()
         };
+        st.has_surrounding = true;
         st.session.set_context(&st.context_tail);
         st.session.set_right_context(right);
         let eng = unsafe { self.engine.as_ref() };
         eng.set_context(&st.context_tail);
         eng.set_right_context(right);
+    }
+
+    fn set_no_learn(&mut self, session_id: u64, no_learn: bool) {
+        let Some(st) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        st.no_learn = no_learn;
+        if no_learn {
+            st.context_tail.clear();
+            st.has_surrounding = false;
+            st.session.set_context("");
+            st.session.set_right_context("");
+            let eng = unsafe { self.engine.as_ref() };
+            eng.set_context("");
+            eng.set_right_context("");
+        }
     }
 
     fn process_key(&mut self, session_id: u64, keycode: i32, mask: i32) -> KeyProcessOutput {
@@ -1477,23 +1501,44 @@ impl ImeBackend for WowTypeEngine {
         }
 
         // 6. 交给 wowtype-core Session 处理
-        let key = Key {
-            keysym: sym,
-            modifiers: mods,
-            release,
-            time_ms: now,
-            ..Key::default()
-        };
         let frame = {
             let st = self.sessions.get_mut(&session_id).unwrap();
+            let mut hints = 0u32;
+            let prev_char = if st.no_learn {
+                hints |= key_hints::NO_LEARN | key_hints::NO_AUTO_SPACE;
+                None
+            } else {
+                if st.has_surrounding {
+                    hints |= key_hints::SURROUNDING;
+                }
+                st.context_tail.chars().last()
+            };
+            let key = Key {
+                keysym: sym,
+                modifiers: mods,
+                release,
+                prev_char,
+                hints,
+                time_ms: now,
+                ..Key::default()
+            };
             let f = st.session.key(&key);
-            if !f.handled && !release {
-                if (mods & (modifier::CTRL | modifier::ALT | modifier::SUPER)) == 0
-                    && sym == keysym::BACKSPACE
-                {
+            if !f.handled && !release && !st.no_learn {
+                let has_ctrl_alt = (mods & (modifier::CTRL | modifier::ALT | modifier::SUPER)) != 0;
+                if !has_ctrl_alt && sym == keysym::BACKSPACE {
                     st.context_tail.pop();
                     st.session.set_context(&st.context_tail);
-                } else if (mods & (modifier::CTRL | modifier::ALT | modifier::SUPER)) != 0
+                } else if !has_ctrl_alt && (0x20..=0x7E).contains(&sym) {
+                    if let Some(ch) = char::from_u32(sym) {
+                        st.context_tail.push(ch);
+                        let char_count = st.context_tail.chars().count();
+                        if char_count > MAX_CONTEXT_CHARS {
+                            let skip = char_count - MAX_CONTEXT_CHARS;
+                            st.context_tail = st.context_tail.chars().skip(skip).collect();
+                        }
+                        st.session.set_context(&st.context_tail);
+                    }
+                } else if has_ctrl_alt
                     || matches!(
                         sym,
                         keysym::RETURN
@@ -1510,6 +1555,7 @@ impl ImeBackend for WowTypeEngine {
                     )
                 {
                     st.context_tail.clear();
+                    st.has_surrounding = false;
                     st.session.set_context("");
                     st.session.set_right_context("");
                 }
@@ -1913,6 +1959,7 @@ mod tests {
                 has_surrounding: false,
                 left_context: String::new(),
                 right_context: String::new(),
+                no_learn: false,
             });
             if let IpcResponse::KeyResult { context, .. } = resp {
                 last = context;
@@ -2012,6 +2059,7 @@ mod tests {
             has_surrounding: false,
             left_context: String::new(),
             right_context: String::new(),
+            no_learn: false,
         });
         match resp {
             IpcResponse::KeyResult { eaten, commit, .. } => {
@@ -2078,6 +2126,7 @@ mod tests {
             has_surrounding: false,
             left_context: String::new(),
             right_context: String::new(),
+            no_learn: false,
         });
         let (resp, _) = router.handle(IpcRequest::ProcessKey {
             session_id: sid,
@@ -2086,6 +2135,7 @@ mod tests {
             has_surrounding: false,
             left_context: String::new(),
             right_context: String::new(),
+            no_learn: false,
         });
         match resp {
             IpcResponse::KeyResult { status, .. } => {
@@ -2112,6 +2162,7 @@ mod tests {
                 has_surrounding: false,
                 left_context: String::new(),
                 right_context: String::new(),
+                no_learn: false,
             })
         };
 

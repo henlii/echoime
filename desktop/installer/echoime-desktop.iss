@@ -3,7 +3,7 @@
 
 #define MyAppName "EchoIME 输入法"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.18"
+  #define MyAppVersion "0.4.19"
 #endif
 #ifndef TsfSrcSha
   #define TsfSrcSha ""

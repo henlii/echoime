@@ -320,6 +320,19 @@ STDMETHODIMP EchoImeTsf::OnSetFocus(BOOL fForeground) {
   return S_OK;
 }
 
+static bool IsPasswordEditControl(HWND focus) {
+  if (!focus) return false;
+  WCHAR cls[64] = {0};
+  int len = GetClassNameW(focus, cls, 64);
+  if (len <= 0) return false;
+  bool is_edit = (_wcsicmp(cls, L"Edit") == 0) ||
+                 (_wcsnicmp(cls, L"RICHEDIT", 8) == 0) ||
+                 (_wcsnicmp(cls, L"RichEdit", 8) == 0);
+  if (!is_edit) return false;
+  if ((GetWindowLongW(focus, GWL_STYLE) & ES_PASSWORD) != 0) return true;
+  return SendMessageW(focus, EM_GETPASSWORDCHAR, 0, 0) != 0;
+}
+
 void EchoImeTsf::ProcessKey(ITfContext* pContext, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
   *pfEaten = FALSE;
   echoime::KeyEvent ke;
@@ -337,9 +350,10 @@ void EchoImeTsf::ProcessKey(ITfContext* pContext, WPARAM wParam, LPARAM lParam, 
   }
 
   bool prev_ascii = ipc_.is_ascii_mode();
-  bool send_surrounding = !composition_ && has_cached_surrounding_;
+  bool is_password = IsPasswordEditControl(GetFocus());
+  bool send_surrounding = !is_password && !composition_ && has_cached_surrounding_;
   echoime::IpcKeyReply reply = ipc_.ProcessKey(
-      ke.keycode, ke.mask, send_surrounding, cached_left_ctx_, cached_right_ctx_);
+      ke.keycode, ke.mask, send_surrounding, cached_left_ctx_, cached_right_ctx_, is_password);
   if (!reply.ok) {
     return;
   }
@@ -589,8 +603,7 @@ void EchoImeTsf::QueryCaretInSession(TfEditCookie ec, ITfContext* ctx, ITfContex
 
 void EchoImeTsf::ReadSurroundingInSession(TfEditCookie ec, ITfContext* ctx) {
   if (!ctx) return;
-  HWND focus = GetFocus();
-  if (focus && (GetWindowLongW(focus, GWL_STYLE) & ES_PASSWORD) != 0) {
+  if (IsPasswordEditControl(GetFocus())) {
     cached_left_ctx_.clear();
     cached_right_ctx_.clear();
     has_cached_surrounding_ = true;

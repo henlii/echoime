@@ -300,7 +300,8 @@ IpcKeyReply IpcClient::ProcessKey(int32_t keycode,
                                   int32_t mask,
                                   bool has_surrounding,
                                   const std::string& left_context,
-                                  const std::string& right_context) {
+                                  const std::string& right_context,
+                                  bool no_learn) {
   if (session_id_ == 0 && !StartSession("")) return {};
   char head[160];
   std::snprintf(head, sizeof(head),
@@ -313,6 +314,9 @@ IpcKeyReply IpcClient::ProcessKey(int32_t keycode,
     req += "\",\"right_context\":\"";
     req += EscapeJson(right_context);
     req += "\"";
+  }
+  if (no_learn) {
+    req += ",\"no_learn\":true";
   }
   req.push_back('}');
   std::string resp;

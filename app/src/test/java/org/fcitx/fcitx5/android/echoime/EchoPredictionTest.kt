@@ -280,7 +280,7 @@ class EchoPredictionTest {
             preferNeuralOverColloquial = true
         )
         assertEquals(
-            listOf("482910", "历史一", "历史二", "历史三", "历史四", "神经一", "神经二", "口语兜底"),
+            listOf("482910", "历史一", "历史二", "神经一", "神经二", "口语兜底"),
             merged
         )
     }
@@ -323,5 +323,32 @@ class EchoPredictionTest {
             afterRetypeDx > beforeRetypeDx
         )
         EchoSpatialTouchModel.resetForTest()
+    }
+
+    @Test
+    fun mixedCnEnContextTriggersAndNeuralPrioritizesOverColloquial() {
+        val dockerCtx = EchoPredictionContextParser.parse("我准备用Docker")
+        assertTrue(dockerCtx.canTrigger)
+        assertEquals("我准备用Docker", dockerCtx.currentClause)
+
+        val numCtx = EchoPredictionContextParser.parse("我买了3")
+        assertTrue(numCtx.canTrigger)
+
+        val pureEng = EchoPredictionContextParser.parse("hello world")
+        assertFalse(pureEng.canTrigger)
+
+        val otpTrailing = EchoPredictionContextParser.parse("验证码：482910")
+        assertFalse(otpTrailing.canTrigger)
+
+        val merged = EchoPredictionMerger.mergeLocal(
+            clipboard = listOf("clip1", "clip2"),
+            history = listOf("hist1", "hist2", "hist3", "hist4"),
+            colloquial = listOf("套话一", "套话二"),
+            libime = listOf("神经一", "神经二", "神经三"),
+            maxResults = 8,
+            preferNeuralOverColloquial = true
+        )
+        // 神经优先模式：剪贴板至多 1、历史至多 2，神经联想直接排在静态口语库之前
+        assertEquals(listOf("clip1", "hist1", "hist2", "神经一", "神经二", "神经三", "套话一", "套话二"), merged)
     }
 }

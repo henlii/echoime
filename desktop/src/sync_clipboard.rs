@@ -222,6 +222,7 @@ pub struct PushOutcome {
     pub hash: String,
     pub endpoint: String,
     pub used_backup: bool,
+    pub etag: Option<String>,
 }
 
 pub struct SyncClipboardClient {
@@ -333,11 +334,13 @@ impl SyncClipboardClient {
     pub fn push_text_with_html(&self, text: &str, html: &str) -> Result<PushOutcome, SyncError> {
         let (clean_text, clean_html) = prepare_rich_text(text, html, self.auto_max_bytes as usize);
         let text_len = clean_text.len() as u64;
-        let hash = hash_rich_text(&clean_text, &clean_html);
+        // 协议层 hash 严格保持纯文本 SHA-256，兼容官方 SyncClipboard 客户端校验；内部去重使用富文本哈希
+        let protocol_hash = hash_text(&clean_text);
+        let effective_hash = hash_rich_text(&clean_text, &clean_html);
         let payload = SyncClipboardPayload {
             item_type: TYPE_TEXT.to_string(),
             text: clean_text,
-            hash: hash.clone(),
+            hash: protocol_hash,
             has_data: false,
             data_name: String::new(),
             size: text_len,
@@ -356,11 +359,17 @@ impl SyncClipboardClient {
             },
             |resp, endpoint, used_backup| {
                 let code = resp.status().as_u16();
+                let etag = resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
                 match code {
                     200..=299 => Ok(PushOutcome {
-                        hash: hash.clone(),
+                        hash: effective_hash.clone(),
                         endpoint: endpoint.to_string(),
                         used_backup,
+                        etag,
                     }),
                     401 | 403 => Err(SyncError::NonRetryable(format!("认证失败（HTTP {code}）"))),
                     400..=499 => Err(SyncError::NonRetryable(format!("推送失败（HTTP {code}）"))),
@@ -434,11 +443,17 @@ impl SyncClipboardClient {
             },
             |resp, endpoint, used_backup| {
                 let code = resp.status().as_u16();
+                let etag = resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
                 match code {
                     200..=299 => Ok(PushOutcome {
                         hash: combined_hash.clone(),
                         endpoint: endpoint.to_string(),
                         used_backup,
+                        etag,
                     }),
                     401 | 403 => Err(SyncError::NonRetryable(format!("认证失败（HTTP {code}）"))),
                     400..=499 => Err(SyncError::NonRetryable(format!("更新元数据失败（HTTP {code}）"))),
@@ -541,13 +556,8 @@ impl SyncClipboardClient {
                         if payload.is_text() && !payload.has_data {
                             let (clean_text, clean_html) =
                                 prepare_rich_text(&payload.text, &payload.html, max_bytes as usize);
-                            let was_truncated =
-                                clean_text.len() < payload.text.len() || clean_html.len() < payload.html.len();
-                            let effective = if payload.hash.is_empty() || was_truncated {
-                                hash_rich_text(&clean_text, &clean_html)
-                            } else {
-                                payload.hash.to_ascii_uppercase()
-                            };
+                            // 协议层 hash 为纯文本 SHA-256，内部去重统一基于 (text, html) 计算富文本哈希
+                            let effective = hash_rich_text(&clean_text, &clean_html);
                             if skip_hashes.contains(&effective) {
                                 return Ok(PullOutcome::SkippedByHash {
                                     hash: effective,
@@ -838,5 +848,23 @@ mod tests {
         let tricky = "<pre>示例 <!--EndFragment--> 后续内容</pre>";
         let wrapped_tricky = wrap_cf_html(tricky);
         assert_eq!(extract_cf_html_fragment(&wrapped_tricky).as_deref(), Some(tricky));
+    }
+
+    #[test]
+    fn rich_text_payload_uses_plain_text_hash_for_official_client_compat() {
+        let payload = SyncClipboardPayload {
+            item_type: TYPE_TEXT.to_string(),
+            text: "加粗".to_string(),
+            hash: hash_text("加粗"),
+            has_data: false,
+            data_name: String::new(),
+            size: "加粗".len() as u64,
+            html: "<b>加粗</b>".to_string(),
+        };
+        let encoded = serde_json::to_string(&payload).unwrap();
+        let decoded: SyncClipboardPayload = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.hash, hash_text("加粗"));
+        assert_eq!(decoded.html, "<b>加粗</b>");
+        assert_ne!(hash_rich_text(&decoded.text, &decoded.html), decoded.hash);
     }
 }

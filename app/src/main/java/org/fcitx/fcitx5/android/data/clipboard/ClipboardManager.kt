@@ -4,6 +4,7 @@
  */
 package org.fcitx.fcitx5.android.data.clipboard
 
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
@@ -183,32 +184,64 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
         launch {
             mutex.withLock {
                 val entry = ClipboardEntry.fromClipData(clip, transformer) ?: return@withLock
-                if (entry.text.isBlank()) return@withLock
-                try {
-                    clbDao.find(entry.text, entry.sensitive)?.let {
-                        val refreshedTimestamp = resolveRefreshedClipboardTimestamp(entry.timestamp, it.timestamp)
-                        val refreshed = if (refreshedTimestamp > it.timestamp) {
-                            clbDao.updateTime(it.id, refreshedTimestamp)
-                            it.copy(timestamp = refreshedTimestamp)
-                        } else {
-                            it
-                        }
-                        updateLastEntry(refreshed)
-                        return@withLock
-                    }
-                    val insertedEntry = clbDb.withTransaction {
-                        val rowId = clbDao.insert(entry)
-                        removeOutdated()
-                        // new entry can be deleted immediately if clipboard limit == 0
-                        clbDao.get(rowId) ?: entry
-                    }
-                    updateLastEntry(insertedEntry)
-                    updateItemCount()
-                } catch (exception: Exception) {
-                    Timber.w("Failed to update clipboard database: $exception")
-                    updateLastEntry(entry)
-                }
+                recordEntryLocked(entry)
             }
+        }
+    }
+
+    /**
+     * 远端剪贴板拉取成功后直接落入 EchoIME 内部记录并通知顶栏，
+     * 避免后台无焦点时系统回调反读 primaryClip 返回 null 导致丢失提示。
+     */
+    fun recordSyncedText(
+        text: String,
+        mimeType: String = ClipDescription.MIMETYPE_TEXT_PLAIN,
+        timestampMs: Long = System.currentTimeMillis()
+    ) {
+        if (!enabledPref.getValue()) return
+        if (text.isBlank()) return
+        if (!::clbDao.isInitialized) return
+        val transformed = transformer?.invoke(text) ?: text
+        if (transformed.isBlank()) return
+        launch {
+            mutex.withLock {
+                recordEntryLocked(
+                    ClipboardEntry(
+                        text = transformed,
+                        timestamp = timestampMs,
+                        type = mimeType,
+                        sensitive = false
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun recordEntryLocked(entry: ClipboardEntry) {
+        if (entry.text.isBlank()) return
+        try {
+            clbDao.find(entry.text, entry.sensitive)?.let {
+                val refreshedTimestamp = resolveRefreshedClipboardTimestamp(entry.timestamp, it.timestamp)
+                val refreshed = if (refreshedTimestamp > it.timestamp) {
+                    clbDao.updateTime(it.id, refreshedTimestamp)
+                    it.copy(timestamp = refreshedTimestamp)
+                } else {
+                    it
+                }
+                updateLastEntry(refreshed)
+                return
+            }
+            val insertedEntry = clbDb.withTransaction {
+                val rowId = clbDao.insert(entry)
+                removeOutdated()
+                // new entry can be deleted immediately if clipboard limit == 0
+                clbDao.get(rowId) ?: entry
+            }
+            updateLastEntry(insertedEntry)
+            updateItemCount()
+        } catch (exception: Exception) {
+            Timber.w("Failed to update clipboard database: $exception")
+            updateLastEntry(entry)
         }
     }
 

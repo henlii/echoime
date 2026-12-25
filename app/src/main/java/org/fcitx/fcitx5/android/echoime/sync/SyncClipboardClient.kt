@@ -22,7 +22,8 @@ class SyncClipboardClient(
     private val config: EndpointConfig,
     private val httpClient: OkHttpClient = EchoHttpClients.shared,
     private val failover: EndpointFailover = EndpointFailover(config),
-    private val maxAttachmentBytes: Long = DEFAULT_MAX_ATTACHMENT_BYTES
+    private val maxAttachmentBytes: Long = DEFAULT_MAX_ATTACHMENT_BYTES,
+    private val transferHttpClient: OkHttpClient = httpClient
 ) {
 
     sealed interface PullResult {
@@ -47,7 +48,8 @@ class SyncClipboardClient(
     data class PushResult(
         val hash: String,
         val endpoint: String,
-        val usedBackup: Boolean
+        val usedBackup: Boolean,
+        val etag: String? = null
     )
 
     data class ConnectionTestResult(
@@ -147,11 +149,13 @@ class SyncClipboardClient(
             val maxBytes = maxAttachmentBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             val (cleanText, cleanHtml) = SyncClipboardHash.prepareRichText(text, html, maxBytes)
             val bytes = cleanText.toByteArray(Charsets.UTF_8)
-            val hash = SyncClipboardHash.hashRichText(cleanText, cleanHtml)
+            // 协议层 hash 严格保持纯文本 SHA-256，兼容官方 SyncClipboard 客户端校验；内部去重使用富文本哈希
+            val protocolHash = SyncClipboardHash.hashText(cleanText)
+            val effectiveHash = SyncClipboardHash.hashRichText(cleanText, cleanHtml)
             val payload = SyncClipboardPayload(
                 type = SyncClipboardPayload.TYPE_TEXT,
                 text = cleanText,
-                hash = hash,
+                hash = protocolHash,
                 hasData = false,
                 dataName = "",
                 size = bytes.size.toLong(),
@@ -169,12 +173,14 @@ class SyncClipboardClient(
                 },
                 handleResponse = { response, _, _ ->
                     checkWriteStatus(response.code, "推送剪贴板文本")
+                    response.header("ETag")
                 }
             )
             PushResult(
-                hash = hash,
+                hash = effectiveHash,
                 endpoint = attempt.endpointUrl,
-                usedBackup = attempt.usedBackup
+                usedBackup = attempt.usedBackup,
+                etag = attempt.value
             )
         }
     }
@@ -193,7 +199,7 @@ class SyncClipboardClient(
                         .put(bytes.toRequestBody(MEDIA_TYPE_OCTET_STREAM))
                         .applyAuth()
                         .build()
-                    httpClient.newCall(req).execute()
+                    transferHttpClient.newCall(req).execute()
                 },
                 handleResponse = { response, _, _ ->
                     checkWriteStatus(response.code, "上传附件")
@@ -214,14 +220,16 @@ class SyncClipboardClient(
                 .put(jsonBytes.toRequestBody(MEDIA_TYPE_JSON))
                 .applyAuth()
                 .build()
-            httpClient.newCall(metaReq).execute().use { res ->
+            val etag = httpClient.newCall(metaReq).execute().use { res ->
                 checkWriteStatus(res.code, "更新附件元数据")
+                res.header("ETag")
             }
 
             PushResult(
                 hash = hash,
                 endpoint = fileAttempt.endpointUrl,
-                usedBackup = fileAttempt.usedBackup
+                usedBackup = fileAttempt.usedBackup,
+                etag = etag
             )
         }
     }
@@ -242,7 +250,7 @@ class SyncClipboardClient(
                         .put(localFile.asRequestBody(MEDIA_TYPE_OCTET_STREAM))
                         .applyAuth()
                         .build()
-                    httpClient.newCall(req).execute()
+                    transferHttpClient.newCall(req).execute()
                 },
                 handleResponse = { response, _, _ ->
                     checkWriteStatus(response.code, "上传附件")
@@ -263,14 +271,16 @@ class SyncClipboardClient(
                 .put(jsonBytes.toRequestBody(MEDIA_TYPE_JSON))
                 .applyAuth()
                 .build()
-            httpClient.newCall(metaReq).execute().use { res ->
+            val etag = httpClient.newCall(metaReq).execute().use { res ->
                 checkWriteStatus(res.code, "更新附件元数据")
+                res.header("ETag")
             }
 
             PushResult(
                 hash = hash,
                 endpoint = fileAttempt.endpointUrl,
-                usedBackup = fileAttempt.usedBackup
+                usedBackup = fileAttempt.usedBackup,
+                etag = etag
             )
         }
     }
@@ -433,16 +443,13 @@ class SyncClipboardClient(
             }
         }
 
-        val effectiveHash = if (normalizedPayloadHash.isNotEmpty() && !textWasTruncated) {
-            normalizedPayloadHash
-        } else {
-            when {
-                resolvedText != null -> SyncClipboardHash.hashRichText(resolvedText, resolvedHtml)
-                computedFileHash != null -> computedFileHash
-                attachmentBytes != null && payload.dataName.isNotBlank() ->
-                    SyncClipboardHash.hashFile(sanitizeDataName(payload.dataName), attachmentBytes)
-                else -> fallbackMetaHash
-            }
+        val effectiveHash = when {
+            resolvedText != null -> SyncClipboardHash.hashRichText(resolvedText, resolvedHtml)
+            normalizedPayloadHash.isNotEmpty() -> normalizedPayloadHash
+            computedFileHash != null -> computedFileHash
+            attachmentBytes != null && payload.dataName.isNotBlank() ->
+                SyncClipboardHash.hashFile(sanitizeDataName(payload.dataName), attachmentBytes)
+            else -> fallbackMetaHash
         }
 
         return PullResult.Updated(
@@ -477,7 +484,7 @@ class SyncClipboardClient(
             .get()
             .applyAuth()
             .build()
-        httpClient.newCall(req).execute().use { res ->
+        transferHttpClient.newCall(req).execute().use { res ->
             when {
                 res.code == 401 || res.code == 403 ->
                     throw NonRetryableSyncException("下载附件 $safeName 认证失败（HTTP ${res.code}）")
@@ -548,7 +555,7 @@ class SyncClipboardClient(
             .get()
             .applyAuth()
             .build()
-        httpClient.newCall(req).execute().use { res ->
+        transferHttpClient.newCall(req).execute().use { res ->
             when {
                 res.code == 401 || res.code == 403 ->
                     throw NonRetryableSyncException("下载附件 $safeName 认证失败（HTTP ${res.code}）")

@@ -5,6 +5,7 @@
 package org.fcitx.fcitx5.android.echoime.sync
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Context
 import android.net.Uri
 import android.os.Build
@@ -55,8 +56,18 @@ object SyncClipboardCoordinator {
 
     internal const val LOOP_GUARD_WINDOW_MS = 3_000L
     internal const val PUSH_DEDUP_WINDOW_MS = 1_500L
+    internal const val PULL_RETRY_DELAY_MS = 1_500L
+    internal const val PENDING_FOREGROUND_CLIP_TTL_MS = 10L * 60L * 1_000L
     internal const val ANDROID_CLIPBOARD_SAFE_UTF16_CHARS = 200_000
     internal val PUSH_RETRY_DELAYS_MS = longArrayOf(1_500L, 4_000L)
+
+    private data class PendingForegroundClip(
+        val text: String,
+        val html: String,
+        val richHash: String,
+        val plainHash: String,
+        val writtenAtMs: Long
+    )
 
     private sealed interface PushPayload {
         val hash: String
@@ -142,6 +153,8 @@ object SyncClipboardCoordinator {
     @Volatile
     private var sseLastFrameAtMs: Long = 0L
     @Volatile
+    private var sseStartedAtMs: Long = 0L
+    @Volatile
     private var sseUnsupportedForConfig: EndpointConfig? = null
     private var cachedConfig: EndpointConfig? = null
     private var cachedClient: SyncClipboardClient? = null
@@ -156,6 +169,7 @@ object SyncClipboardCoordinator {
     private var lastPulledAttachmentHash: String? = null
     private var latestAttachment: RemoteAttachment? = null
     private var pendingLargeAttachment: PendingLargeAttachment? = null
+    private var pendingForegroundClip: PendingForegroundClip? = null
 
     private val echoPrefs get() = AppPrefs.getInstance().echoSync
 
@@ -310,15 +324,21 @@ object SyncClipboardCoordinator {
             EchoTransferHubClient.ensureStarted(appContext)
         }
         if (!echoPrefs.scEnabled.getValue()) return
+        val wasSseActive = synchronized(stateLock) { sseJob?.isActive == true }
         ensureBackgroundSyncStarted()
-        // 部分厂商 ROM 偶发延迟后台回调，键盘弹起时补检近期剪贴板并立即同步一次远端状态
+        // 仅在已有 SSE 且超过 5 秒未就绪或心跳超过 20 秒未刷新时重建，避免刚启动的连接被立即打断
+        val sseAgeMs = System.currentTimeMillis() - sseStartedAtMs
+        if (wasSseActive && sseAgeMs > 5_000L && !isSseFresh(maxAgeMs = 20_000L)) {
+            startSse()
+            startPolling()
+        } else if (!isSseFresh()) {
+            startPolling()
+        }
+        // 前台补写后台可能被 ROM 静默吞掉的剪贴板，随后补检近期本地复制并立刻拉取一次远端状态
         scope.launch(Dispatchers.IO) {
+            flushPendingForegroundClipIfNeeded()
             pushRecentClipboardIfNeeded()
             pullOnceInternal(forceResetEtag = false)
-        }
-        // 未确认 SSE 实时吐帧时切回前台短轮询间隔
-        if (!isSseFresh()) {
-            startPolling()
         }
     }
 
@@ -554,6 +574,22 @@ object SyncClipboardCoordinator {
         return localMatchesExact
     }
 
+    internal suspend fun <T> executePullWithRetry(
+        retryDelayMs: Long = PULL_RETRY_DELAY_MS,
+        onBeforeRetry: () -> Unit = {},
+        waitForRetry: suspend (delayMs: Long) -> Unit = { delay(it) },
+        attempt: suspend () -> Result<T>
+    ): Result<T> {
+        val first = attempt()
+        if (first.isSuccess) return first
+        if (first.exceptionOrNull() is NonRetryableSyncException) return first
+        onBeforeRetry()
+        if (retryDelayMs > 0L) {
+            waitForRetry(retryDelayMs)
+        }
+        return attempt()
+    }
+
     internal suspend fun <T> executePushWithRetry(
         retryDelaysMs: LongArray = PUSH_RETRY_DELAYS_MS,
         shouldAbort: () -> Boolean = { false },
@@ -643,7 +679,7 @@ object SyncClipboardCoordinator {
                     synchronized(stateLock) {
                         lastPushedHash = norm
                         lastPushedAtMs = System.currentTimeMillis()
-                        lastEtag = null
+                        lastEtag = pushed.etag?.takeIf { it.isNotBlank() }
                     }
                     val internalPrefs = AppPrefs.getInstance().internal
                     val route = if (pushed.usedBackup) "备用" else "主"
@@ -673,8 +709,11 @@ object SyncClipboardCoordinator {
         }
     }
 
-    private fun isSseFresh(nowMs: Long = System.currentTimeMillis()): Boolean {
-        return sseConnected && sseLastFrameAtMs > 0L && (nowMs - sseLastFrameAtMs) <= 40_000L
+    private fun isSseFresh(
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = 40_000L
+    ): Boolean {
+        return sseConnected && sseLastFrameAtMs > 0L && (nowMs - sseLastFrameAtMs) <= maxAgeMs
     }
 
     private fun startPolling() {
@@ -739,14 +778,21 @@ object SyncClipboardCoordinator {
         parseSseJsonStringField(dataLine, "hash")
 
     private fun startSse() {
+        val oldCall: Call?
         synchronized(stateLock) {
             sseJob?.cancel()
-            sseActiveCall?.cancel()
+            oldCall = sseActiveCall
             sseActiveCall = null
             sseConnected = false
             sseLastFrameAtMs = 0L
+            sseStartedAtMs = System.currentTimeMillis()
             val cfg = currentConfig()
-            if (!cfg.isConfigured() || sseUnsupportedForConfig == cfg) return
+            if (!cfg.isConfigured() || sseUnsupportedForConfig == cfg) {
+                if (oldCall != null) {
+                    scope.launch(Dispatchers.IO) { runCatching { oldCall.cancel() } }
+                }
+                return
+            }
             sseJob = scope.launch {
                 val backoffSec = longArrayOf(2L, 5L, 15L, 30L)
                 var attempt = 0
@@ -773,12 +819,18 @@ object SyncClipboardCoordinator {
                             .header("Accept", "text/event-stream")
                         activeCfg.authorizationHeader()?.let { reqBuilder.header("Authorization", it) }
                         val call = EchoHttpClients.sse.newCall(reqBuilder.build())
-                        sseActiveCall = call
+                        synchronized(stateLock) {
+                            sseActiveCall = call
+                        }
                         try {
                             call.execute().use { resp ->
                                 when (resp.code) {
                                     200 -> {
-                                        sseConnected = true
+                                        synchronized(stateLock) {
+                                            if (sseActiveCall === call) {
+                                                sseConnected = true
+                                            }
+                                        }
                                         connectedOnce = true
                                         attempt = 0
                                         val source = resp.body?.source()
@@ -786,7 +838,12 @@ object SyncClipboardCoordinator {
                                         while (isActive && echoPrefs.scEnabled.getValue() && source != null) {
                                             val line = source.readUtf8Line() ?: break
                                             if (line.isNotEmpty()) {
-                                                sseLastFrameAtMs = System.currentTimeMillis()
+                                                synchronized(stateLock) {
+                                                    if (sseActiveCall === call) {
+                                                        sseConnected = true
+                                                        sseLastFrameAtMs = System.currentTimeMillis()
+                                                    }
+                                                }
                                             }
                                             when {
                                                 line.startsWith("event:") -> {
@@ -798,12 +855,14 @@ object SyncClipboardCoordinator {
                                                         val remoteEtag = parseSseClipboardEtag(data)
                                                         val remoteHash = normalizeHash(parseSseClipboardHash(data))
                                                         val shouldSkip = synchronized(stateLock) {
-                                                            (remoteEtag != null && remoteEtag == lastEtag) ||
-                                                                (remoteHash != null && (
-                                                                    remoteHash == normalizeHash(lastPushedHash) ||
-                                                                        remoteHash == normalizeHash(lastPulledHash) ||
-                                                                        remoteHash == normalizeHash(inFlightPushHash)
-                                                                    ))
+                                                            shouldSkipSseClipboardEvent(
+                                                                remoteEtag = remoteEtag,
+                                                                remoteHash = remoteHash,
+                                                                lastEtag = lastEtag,
+                                                                lastPushedHash = lastPushedHash,
+                                                                lastPulledHash = lastPulledHash,
+                                                                inFlightPushHash = inFlightPushHash
+                                                            )
                                                         }
                                                         if (!shouldSkip) {
                                                             scope.launch {
@@ -826,10 +885,12 @@ object SyncClipboardCoordinator {
                         } catch (_: Exception) {
                             // 网络波动或主动取消，由外层决定是否退避重连
                         } finally {
-                            sseConnected = false
-                            sseLastFrameAtMs = 0L
-                            if (sseActiveCall === call) {
-                                sseActiveCall = null
+                            synchronized(stateLock) {
+                                if (sseActiveCall === call) {
+                                    sseActiveCall = null
+                                    sseConnected = false
+                                    sseLastFrameAtMs = 0L
+                                }
                             }
                         }
                         if (unsupported || connectedOnce) break
@@ -845,15 +906,41 @@ object SyncClipboardCoordinator {
                 }
             }
         }
+        if (oldCall != null) {
+            scope.launch(Dispatchers.IO) { runCatching { oldCall.cancel() } }
+        }
+    }
+
+    internal fun shouldSkipSseClipboardEvent(
+        remoteEtag: String?,
+        remoteHash: String?,
+        lastEtag: String?,
+        lastPushedHash: String?,
+        lastPulledHash: String?,
+        inFlightPushHash: String?
+    ): Boolean {
+        if (!remoteEtag.isNullOrBlank() && !lastEtag.isNullOrBlank()) {
+            // 服务端 ETag 基于完整 JSON 字节计算：ETag 明确不同时说明载荷（含 html）已变，不得仅凭纯文本 hash 跳过
+            return remoteEtag == lastEtag
+        }
+        val normRemote = normalizeHash(remoteHash) ?: return false
+        return normRemote == normalizeHash(lastPushedHash) ||
+            normRemote == normalizeHash(lastPulledHash) ||
+            normRemote == normalizeHash(inFlightPushHash)
     }
 
     private fun stopSse() {
+        val oldCall: Call?
         synchronized(stateLock) {
             sseJob?.cancel()
             sseJob = null
-            sseActiveCall?.cancel()
+            oldCall = sseActiveCall
             sseActiveCall = null
             sseConnected = false
+            sseLastFrameAtMs = 0L
+        }
+        if (oldCall != null) {
+            scope.launch(Dispatchers.IO) { runCatching { oldCall.cancel() } }
         }
     }
 
@@ -920,8 +1007,14 @@ object SyncClipboardCoordinator {
 
         val now = System.currentTimeMillis()
         val hash = SyncClipboardHash.hashRichText(cleanText, cleanHtml)
+        val plainHash = SyncClipboardHash.hashText(cleanText)
         val entry = ClipboardEntry(text = cleanText)
         val allowed = synchronized(stateLock) {
+            pendingForegroundClip?.let { pending ->
+                if (pending.plainHash != plainHash) {
+                    pendingForegroundClip = null
+                }
+            }
             if (!shouldPushEntry(
                     entry = entry,
                     lastPulledHash = lastPulledHash,
@@ -1030,6 +1123,7 @@ object SyncClipboardCoordinator {
             if (isLoop || isDedup || isSameInFlight) {
                 false
             } else {
+                pendingForegroundClip = null
                 inFlightPushHash = hash
                 true
             }
@@ -1073,14 +1167,19 @@ object SyncClipboardCoordinator {
             } else {
                 SyncClipboardClient.AUTO_SYNC_MAX_ATTACHMENT_BYTES
             }
-            client.pull(
-                lastEtag = etagToUse,
-                downloadAttachment = downloadAttachment,
-                attachmentOutputDir = attachmentCacheDir(),
-                skipAttachmentHashes = skipHashes,
-                maxDownloadBytes = maxBytes,
-                skipOversizeAttachment = !allowOversizeManual
-            ).mapCatching { result ->
+            executePullWithRetry(
+                retryDelayMs = PULL_RETRY_DELAY_MS,
+                onBeforeRetry = { EchoHttpClients.evictIdleConnections() }
+            ) {
+                client.pull(
+                    lastEtag = etagToUse,
+                    downloadAttachment = downloadAttachment,
+                    attachmentOutputDir = attachmentCacheDir(),
+                    skipAttachmentHashes = skipHashes,
+                    maxDownloadBytes = maxBytes,
+                    skipOversizeAttachment = !allowOversizeManual
+                )
+            }.mapCatching { result ->
                 when (result) {
                     is SyncClipboardClient.PullResult.NotModified -> {
                         "远端无变化"
@@ -1098,6 +1197,78 @@ object SyncClipboardCoordinator {
             }.onFailure { err ->
                 Timber.w(err, "SyncClipboard pull failed")
                 recordStatus("拉取失败：${err.message ?: err.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private suspend fun flushPendingForegroundClipIfNeeded() {
+        pullMutex.withLock {
+            val pending = synchronized(stateLock) { pendingForegroundClip } ?: return
+            val now = System.currentTimeMillis()
+            if (now - pending.writtenAtMs > PENDING_FOREGROUND_CLIP_TTL_MS) {
+                synchronized(stateLock) {
+                    if (pendingForegroundClip === pending) pendingForegroundClip = null
+                }
+                return
+            }
+            val currentClip = runCatching { appContext.clipboardManager.primaryClip }.getOrNull()
+            val currentText = if (currentClip != null && currentClip.itemCount > 0) {
+                currentClip.getItemAt(0)?.text?.toString()
+            } else {
+                null
+            }
+            if (currentText == pending.text) {
+                synchronized(stateLock) {
+                    if (pendingForegroundClip === pending) pendingForegroundClip = null
+                }
+                return
+            }
+            val currentClipTs = if (currentClip != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                currentClip.description.timestamp
+            } else {
+                0L
+            }
+            // 本地已有更新的复制内容（含非文本图片/文件）或当前为非文本剪贴板时绝不覆盖
+            val hasNonTextClip = currentClip != null && currentClip.itemCount > 0 && currentText == null
+            if (hasNonTextClip || (currentClip != null && currentClipTs > pending.writtenAtMs + 500L)) {
+                synchronized(stateLock) {
+                    if (pendingForegroundClip === pending) pendingForegroundClip = null
+                }
+                return
+            }
+            val stillCurrent = synchronized(stateLock) {
+                if (pendingForegroundClip !== pending) {
+                    false
+                } else {
+                    lastPulledHash = pending.richHash
+                    lastPulledPlainTextHash = pending.plainHash
+                    lastPulledAtMs = System.currentTimeMillis()
+                    true
+                }
+            }
+            if (!stillCurrent) return
+            val rewriteResult = withContext(Dispatchers.Main) {
+                val firstTry = runCatching {
+                    val clip = if (pending.html.isNotEmpty()) {
+                        ClipData.newHtmlText("EchoIME SyncClipboard", pending.text, pending.html)
+                    } else {
+                        ClipData.newPlainText("EchoIME SyncClipboard", pending.text)
+                    }
+                    appContext.clipboardManager.setPrimaryClip(clip)
+                }
+                if (firstTry.isSuccess || pending.html.isEmpty()) {
+                    firstTry
+                } else {
+                    runCatching {
+                        val clip = ClipData.newPlainText("EchoIME SyncClipboard", pending.text)
+                        appContext.clipboardManager.setPrimaryClip(clip)
+                    }
+                }
+            }
+            if (rewriteResult.isSuccess) {
+                synchronized(stateLock) {
+                    if (pendingForegroundClip === pending) pendingForegroundClip = null
+                }
             }
         }
     }
@@ -1163,7 +1334,7 @@ object SyncClipboardCoordinator {
             }
             var wroteHtml = false
             var wroteTruncated = false
-            var writtenLength = text.length
+            var writtenText: String = text
             val clipWriteResult = withContext(Dispatchers.Main) {
                 val firstTry = runCatching {
                     val clip = if (html.isNotEmpty()) {
@@ -1191,7 +1362,7 @@ object SyncClipboardCoordinator {
                     val clip = ClipData.newPlainText("EchoIME SyncClipboard", clipped)
                     appContext.clipboardManager.setPrimaryClip(clip)
                     wroteTruncated = clipped.length < text.length
-                    writtenLength = clipped.length
+                    writtenText = clipped
                 }
             }
             if (clipWriteResult.isFailure) {
@@ -1199,6 +1370,27 @@ object SyncClipboardCoordinator {
                 val msg = "写入系统剪贴板失败，已跳过"
                 recordStatus(msg)
                 return msg
+            }
+            val writtenLength = writtenText.length
+            val writtenAt = System.currentTimeMillis()
+            // 直接写入 EchoIME 内部剪贴板并通知顶栏，避免后台无焦点时系统回调反读 primaryClip 返回 null
+            ClipboardManager.recordSyncedText(
+                text = writtenText,
+                mimeType = if (wroteHtml) ClipDescription.MIMETYPE_TEXT_HTML else ClipDescription.MIMETYPE_TEXT_PLAIN,
+                timestampMs = writtenAt
+            )
+            synchronized(stateLock) {
+                pendingForegroundClip = if (!imeWindowVisible) {
+                    PendingForegroundClip(
+                        text = writtenText,
+                        html = if (wroteHtml) html else "",
+                        richHash = textHash,
+                        plainHash = SyncClipboardHash.hashText(writtenText),
+                        writtenAtMs = writtenAt
+                    )
+                } else {
+                    null
+                }
             }
             internalPrefs.lastSyncedClipboardHash.setValue(textHash)
             if (persistedDismissedHash != null && persistedDismissedHash != textHash) {
@@ -1450,7 +1642,11 @@ object SyncClipboardCoordinator {
         synchronized(stateLock) {
             if (cachedConfig != config || cachedClient == null) {
                 cachedConfig = config
-                cachedClient = SyncClipboardClient(config, EchoHttpClients.transfer)
+                cachedClient = SyncClipboardClient(
+                    config = config,
+                    httpClient = EchoHttpClients.clipboard,
+                    transferHttpClient = EchoHttpClients.transfer
+                )
                 lastEtag = null
             }
             return cachedClient
@@ -1463,6 +1659,7 @@ object SyncClipboardCoordinator {
             cachedClient = null
             lastEtag = null
             sseUnsupportedForConfig = null
+            pendingForegroundClip = null
         }
         pushSeq.value = pushSeq.value + 1L
     }

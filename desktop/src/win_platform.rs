@@ -139,17 +139,20 @@ pub fn is_tsf_ime_registered() -> bool {
 const ECHOIME_LANGID_HANS: u16 = 0x0804;
 const ECHOIME_TIP_STRING: &str =
     "0x0804:{E7B4A912-3C8E-4F21-9A5D-6E1F8C2B4D10}{4A2D8E65-7B19-4C3A-8E0F-1D9C5B7A3E21}";
+const ECHOIME_OVERRIDE_STRING: &str =
+    "0804:{E7B4A912-3C8E-4F21-9A5D-6E1F8C2B4D10}{4A2D8E65-7B19-4C3A-8E0F-1D9C5B7A3E21}";
+const USER_PROFILE_SUBKEY: &str = "Control Panel\\International\\User Profile";
 const CLSID_ECHOIME_TEXT_SERVICE: windows::core::GUID =
     windows::core::GUID::from_u128(0xe7b4a912_3c8e_4f21_9a5d_6e1f8c2b4d10);
 const GUID_ECHOIME_PROFILE: windows::core::GUID =
     windows::core::GUID::from_u128(0x4a2d8e65_7b19_4c3a_8e0f_1d9c5b7a3e21);
 
-fn install_echoime_layout_or_tip() -> bool {
+fn install_echoime_layout_or_tip(set_default: bool) -> bool {
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
-    type InstallLayoutOrTipFn = unsafe extern "system" fn(*const u16, u32) -> i32;
+    type LayoutOrTipFn = unsafe extern "system" fn(*const u16, u32) -> i32;
 
     let dll_name = to_wide("input.dll");
     let tip = to_wide(ECHOIME_TIP_STRING);
@@ -158,20 +161,101 @@ fn install_echoime_layout_or_tip() -> bool {
         if hmod.is_null() {
             return false;
         }
-        let proc = GetProcAddress(hmod, b"InstallLayoutOrTip\0".as_ptr());
-        let ok = if let Some(raw_fn) = proc {
-            let func: InstallLayoutOrTipFn = std::mem::transmute(raw_fn);
-            func(tip.as_ptr(), 0) != 0
-        } else {
-            false
-        };
+        let mut ok = false;
+        if let Some(raw_install) = GetProcAddress(hmod, b"InstallLayoutOrTip\0".as_ptr()) {
+            let func: LayoutOrTipFn = std::mem::transmute(raw_install);
+            ok = func(tip.as_ptr(), 0) != 0;
+        }
+        if set_default {
+            if let Some(raw_def) = GetProcAddress(hmod, b"SetDefaultLayoutOrTip\0".as_ptr()) {
+                let func: LayoutOrTipFn = std::mem::transmute(raw_def);
+                if func(tip.as_ptr(), 0) != 0 {
+                    ok = true;
+                }
+            }
+        }
         FreeLibrary(hmod);
         ok
     }
 }
 
-/// 将当前 Windows 用户会话的活动输入法切换为 EchoIME。
-/// 返回 `Ok(true)` 表示已验证切换成功，`Ok(false)` 表示原本已激活或未注册 TSF。
+fn write_input_method_override() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    let subkey = to_wide(USER_PROFILE_SUBKEY);
+    let value_name = to_wide("InputMethodOverride");
+    let value_data = to_wide(ECHOIME_OVERRIDE_STRING);
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            null(),
+            &mut hkey,
+            null_mut(),
+        ) != 0
+        {
+            return false;
+        }
+        let bytes_len = (value_data.len() * std::mem::size_of::<u16>()) as u32;
+        let rc = RegSetValueExW(
+            hkey,
+            value_name.as_ptr(),
+            0,
+            REG_SZ,
+            value_data.as_ptr() as *const u8,
+            bytes_len,
+        );
+        RegCloseKey(hkey);
+        rc == 0
+    }
+}
+
+/// 检测 Windows 持久「替代默认输入法」是否已指向 EchoIME。
+pub fn is_default_tsf_ime() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+    };
+    let subkey = to_wide(USER_PROFILE_SUBKEY);
+    let value_name = to_wide("InputMethodOverride");
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let mut buf = [0u16; 256];
+        let mut reg_type = 0u32;
+        let mut byte_len = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        );
+        RegCloseKey(hkey);
+        if rc != 0 || reg_type != REG_SZ {
+            return false;
+        }
+        let u16_len = (byte_len as usize) / std::mem::size_of::<u16>();
+        let trimmed = buf[..u16_len.min(buf.len())]
+            .split(|&c| c == 0)
+            .next()
+            .unwrap_or(&[]);
+        let current = String::from_utf16_lossy(trimmed);
+        current.trim().eq_ignore_ascii_case(ECHOIME_OVERRIDE_STRING)
+    }
+}
+
+/// 将 EchoIME 设为 Windows 持久默认输入法（跨重启保持生效），并立即切换到当前会话。
+/// 返回 `Ok(true)` 表示已设置持久默认且当前会话已激活，`Ok(false)` 表示未注册 TSF。
 pub fn activate_tsf_ime_profile() -> Result<bool, String> {
     use windows::core::Interface;
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
@@ -189,6 +273,11 @@ pub fn activate_tsf_ime_profile() -> Result<bool, String> {
     if !is_tsf_ime_registered() {
         return Ok(false);
     }
+
+    // 1. 先持久化为系统默认输入法（InstallLayoutOrTip + SetDefaultLayoutOrTip + InputMethodOverride），
+    //    避免重启进入新登录会话后回切微软拼音或其他输入法。
+    let _ = install_echoime_layout_or_tip(true);
+    let override_ok = write_input_method_override();
 
     struct ComGuard(bool);
     impl Drop for ComGuard {
@@ -218,6 +307,16 @@ pub fn activate_tsf_ime_profile() -> Result<bool, String> {
     .map_err(|e| format!("创建 TSF 输入法管理器失败：{e}"))?;
     let profiles: Option<ITfInputProcessorProfiles> = mgr.cast().ok();
 
+    if let Some(ref p) = profiles {
+        let _ = unsafe {
+            p.SetDefaultLanguageProfile(
+                ECHOIME_LANGID_HANS,
+                &CLSID_ECHOIME_TEXT_SERVICE,
+                &GUID_ECHOIME_PROFILE,
+            )
+        };
+    }
+
     let is_active = |m: &ITfInputProcessorProfileMgr| -> bool {
         let mut active = TF_INPUTPROCESSORPROFILE::default();
         if unsafe { m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active) }.is_err() {
@@ -230,7 +329,7 @@ pub fn activate_tsf_ime_profile() -> Result<bool, String> {
     };
 
     if is_active(&mgr) {
-        return Ok(false);
+        return Ok(true);
     }
 
     let flags = TF_IPPMF_FORSESSION | TF_IPPMF_ENABLEPROFILE;
@@ -253,12 +352,12 @@ pub fn activate_tsf_ime_profile() -> Result<bool, String> {
         }
     };
 
-    let mut installed_tip = false;
     let mut last_err: Option<String> = None;
 
     for attempt in 0..3 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = install_echoime_layout_or_tip(true);
         }
         match try_switch_once() {
             Ok(()) => {
@@ -271,17 +370,10 @@ pub fn activate_tsf_ime_profile() -> Result<bool, String> {
                 last_err = Some(e.to_string());
             }
         }
+    }
 
-        // 首次安装或刚执行过 regsvr32 时，当前用户配置可能尚未启用该 TIP，补充一次 InstallLayoutOrTip 后重试
-        if !installed_tip {
-            installed_tip = true;
-            if install_echoime_layout_or_tip() {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                if try_switch_once().is_ok() && is_active(&mgr) {
-                    return Ok(true);
-                }
-            }
-        }
+    if override_ok {
+        return Ok(true);
     }
 
     match last_err {

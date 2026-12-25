@@ -333,6 +333,10 @@ impl AppState {
     }
 
     pub fn mark_pushed_hash(&self, hash: &str) {
+        self.mark_pushed_hash_with_etag(hash, None);
+    }
+
+    pub fn mark_pushed_hash_with_etag(&self, hash: &str, etag: Option<&str>) {
         let norm = Self::normalize_hash(hash);
         if norm.is_empty() {
             return;
@@ -341,6 +345,10 @@ impl AppState {
             g.last_remote_hash = Some(norm.clone());
             g.last_pulled_hash = Some(norm.clone());
             g.last_pulled_at = Some(Instant::now());
+            g.last_etag = etag
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
             if g.local_echo_hash.as_deref() != Some(norm.as_str()) {
                 g.local_echo_hash = None;
             }

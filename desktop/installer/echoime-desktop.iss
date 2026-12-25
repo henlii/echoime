@@ -3,7 +3,7 @@
 
 #define MyAppName "EchoIME 输入法"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.19"
+  #define MyAppVersion "0.4.20"
 #endif
 #ifndef TsfSrcSha
   #define TsfSrcSha ""
@@ -255,5 +255,20 @@ begin
   else if CurStep = ssPostInstall then
   begin
     RegisterAutoUpdateTask;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  CurOverride, ExpectedOverride: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    ExpectedOverride := '0804:' + ECHOIME_CLSID + ECHOIME_PROFILE_GUID;
+    if RegQueryStringValue(HKCU, 'Control Panel\International\User Profile', 'InputMethodOverride', CurOverride) then
+    begin
+      if CompareText(Trim(CurOverride), ExpectedOverride) = 0 then
+        RegDeleteValue(HKCU, 'Control Panel\International\User Profile', 'InputMethodOverride');
+    end;
   end;
 end;

@@ -49,7 +49,17 @@ object EchoHttpClients {
             .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(false)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    /** 轻量剪贴板元数据通道（SyncClipboard.json），短超时+断链重试，避免唤醒后僵死连接卡住 60 秒。 */
+    val clipboard: OkHttpClient by lazy {
+        shared.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
     }
 
@@ -58,6 +68,7 @@ object EchoHttpClients {
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
     }
 
@@ -66,7 +77,12 @@ object EchoHttpClients {
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
             .build()
+    }
+
+    fun evictIdleConnections() {
+        runCatching { shared.connectionPool.evictAll() }
     }
 }
 

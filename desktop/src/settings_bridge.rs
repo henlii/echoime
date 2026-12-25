@@ -481,6 +481,7 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "darkMode": tok.is_dark,
         "builtinImeReady": builtin_ready,
         "tsfRegistered": tsf_registered,
+        "isDefaultIme": platform::is_default_tsf_ime(),
         "selfInfo": format!("本机节点：{} ({})", snap.self_node.display_name, snap.self_node.node_id),
         "paused": snap.paused,
         "scHealthy": snap.sc_healthy,
@@ -650,6 +651,24 @@ pub fn handle_command(
         "open_win_keyboard" => {
             platform::open_system_keyboard_settings();
             Ok(json!({}))
+        }
+        "set_default_ime" => {
+            if !platform::is_tsf_ime_registered() {
+                push_toast("系统输入法尚未注册，请重新运行安装包注册后再设默认");
+                return Ok(json!({}));
+            }
+            match platform::activate_tsf_ime_profile() {
+                Ok(_) => {
+                    state.log("已将 EchoIME 设为 Windows 持久默认输入法");
+                    push_snapshot(&state);
+                    push_toast("已设为系统默认输入法，重启电脑后保持生效");
+                    Ok(json!({}))
+                }
+                Err(e) => {
+                    state.log(format!("设为默认输入法失败：{e}"));
+                    Err(e)
+                }
+            }
         }
         "open_wizard" => {
             webview_window::request_open_wizard(state);

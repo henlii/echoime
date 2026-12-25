@@ -425,11 +425,14 @@ export default function App() {
                   <div>2. 任务栏右下角会显示钴蓝「中」或石板灰「英」图标：左键切中英，右键打开全部菜单。</div>
                   <div>3. 右键候选词可直接删除误学错词；已默认开启智能拼写纠错与按应用记住中英文状态。</div>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <PillButton
                     variant="primary"
-                    onClick={() => invoke("refresh_status")}
+                    onClick={() => invoke("set_default_ime")}
                   >
+                    设为系统默认输入法
+                  </PillButton>
+                  <PillButton onClick={() => invoke("refresh_status")}>
                     <RefreshCw className="w-3.5 h-3.5" /> 刷新检测
                   </PillButton>
                   <PillButton onClick={() => invoke("open_win_keyboard")}>
@@ -1689,6 +1692,26 @@ export default function App() {
                     )}
                   </div>
                 )}
+                <SettingRow
+                  label="系统默认输入法"
+                  desc={
+                    snap.isDefaultIme
+                      ? "已设为 Windows 持久默认，重启电脑后保持为 EchoIME"
+                      : "写入 Windows 替代默认输入法，防止重启后回切其他输入法"
+                  }
+                >
+                  <div className="flex items-center gap-2">
+                    <PillButton
+                      variant={snap.isDefaultIme ? "secondary" : "primary"}
+                      onClick={() => invoke("set_default_ime")}
+                    >
+                      {snap.isDefaultIme ? "重新设为默认" : "设为系统默认"}
+                    </PillButton>
+                    <PillButton onClick={() => invoke("open_win_keyboard")}>
+                      <ExternalLink className="w-3.5 h-3.5" /> 键盘设置
+                    </PillButton>
+                  </div>
+                </SettingRow>
                 <SettingRow
                   label="自动更新"
                   desc="后台自动检测，空闲时静默升级"

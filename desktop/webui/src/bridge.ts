@@ -225,6 +225,7 @@ export interface AppSnapshot {
   darkMode: boolean;
   builtinImeReady: boolean;
   tsfRegistered: boolean;
+  isDefaultIme: boolean;
   selfInfo: string;
   paused: boolean;
   scHealthy: boolean;

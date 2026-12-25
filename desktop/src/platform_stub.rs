@@ -71,6 +71,9 @@ pub fn cancel_audio_recording() {}
 pub fn is_tsf_ime_registered() -> bool {
     false
 }
+pub fn is_default_tsf_ime() -> bool {
+    false
+}
 pub fn activate_tsf_ime_profile() -> Result<bool, String> {
     Ok(false)
 }

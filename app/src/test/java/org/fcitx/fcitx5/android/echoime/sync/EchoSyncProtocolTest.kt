@@ -957,6 +957,77 @@ class EchoSyncProtocolTest {
     }
 
     @Test
+    fun syncClipboardRichTextPushKeepsPlainProtocolHashAndCapturesEtag() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val config = EndpointConfig(primaryUrl = server.url("/").toString())
+            val client = SyncClipboardClient(config, testHttpClient)
+
+            server.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "\"etag-rich-1\""))
+            val pushRes = client.pushText("加粗", "<b>加粗</b>").getOrThrow()
+            // 内部返回富文本哈希与 ETag 供防回环与 SSE 去重
+            assertEquals(SyncClipboardHash.hashRichText("加粗", "<b>加粗</b>"), pushRes.hash)
+            assertEquals("\"etag-rich-1\"", pushRes.etag)
+
+            val putReq = server.takeRequest()
+            val bodyStr = putReq.body.readUtf8()
+            val payload = SyncClipboardJson.decodeFromString<SyncClipboardPayload>(bodyStr)
+            // 协议层 hash 必须严格等于纯文本 SHA-256，确保官方 SyncClipboard.Desktop 验签通过
+            assertEquals(SyncClipboardHash.hashText("加粗"), payload.hash)
+            assertEquals("<b>加粗</b>", payload.html)
+
+            // 拉取时即使 JSON 里的 hash 是纯文本哈希，effectiveHash 仍按 (text, html) 计算以区分格式变化
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("ETag", "\"etag-rich-1\"")
+                    .setBody(bodyStr)
+            )
+            val pulled = client.pull().getOrThrow() as SyncClipboardClient.PullResult.Updated
+            assertEquals("加粗", pulled.resolvedText)
+            assertEquals("<b>加粗</b>", pulled.resolvedHtml)
+            assertEquals(SyncClipboardHash.hashRichText("加粗", "<b>加粗</b>"), pulled.effectiveHash)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun syncClipboardPullRetryRecoversTransientFailureAndStopsOnAuthError() = kotlinx.coroutines.runBlocking {
+        var attempts = 0
+        var evicted = 0
+        val recovered = SyncClipboardCoordinator.executePullWithRetry(
+            retryDelayMs = 1L,
+            onBeforeRetry = { evicted++ },
+            waitForRetry = {},
+            attempt = {
+                attempts++
+                if (attempts == 1) Result.failure(java.io.IOException("stale socket timeout"))
+                else Result.success("ok")
+            }
+        )
+        assertEquals("ok", recovered.getOrNull())
+        assertEquals(2, attempts)
+        assertEquals(1, evicted)
+
+        var authAttempts = 0
+        var authEvicted = 0
+        val authFail = SyncClipboardCoordinator.executePullWithRetry(
+            retryDelayMs = 1L,
+            onBeforeRetry = { authEvicted++ },
+            waitForRetry = {},
+            attempt = {
+                authAttempts++
+                Result.failure<String>(NonRetryableSyncException("HTTP 401"))
+            }
+        )
+        assertTrue(authFail.exceptionOrNull() is NonRetryableSyncException)
+        assertEquals(1, authAttempts)
+        assertEquals(0, authEvicted)
+    }
+
+    @Test
     fun syncClipboardPushRetryHandlesTransientNonRetryableAndSuperseded() = kotlinx.coroutines.runBlocking {
         // 1. 瞬时网络异常自动重试并在第 3 次成功
         var attempts = 0
@@ -1072,11 +1143,31 @@ class EchoSyncProtocolTest {
         val bearerCfg = EndpointConfig("http://192.168.1.10:5034", username = "", password = "my-token-123")
         assertEquals("Bearer my-token-123", bearerCfg.authorizationHeader())
 
-        // 4. SSE clipboard etag 解析
+        // 4. SSE clipboard etag 解析与同文本 HTML 变更不误跳过校验
         val etag = SyncClipboardCoordinator.parseSseClipboardEtag(
             """{"kind":"clipboard","etag":"\"abc123\"","hash":"XYZ","type":"Text","ts":1}"""
         )
         assertEquals("\"abc123\"", etag)
+        assertTrue(
+            SyncClipboardCoordinator.shouldSkipSseClipboardEvent(
+                remoteEtag = "\"e1\"",
+                remoteHash = "PLAIN_HASH",
+                lastEtag = "\"e1\"",
+                lastPushedHash = "PLAIN_HASH",
+                lastPulledHash = null,
+                inFlightPushHash = null
+            )
+        )
+        assertFalse(
+            SyncClipboardCoordinator.shouldSkipSseClipboardEvent(
+                remoteEtag = "\"e2\"",
+                remoteHash = "PLAIN_HASH",
+                lastEtag = "\"e1\"",
+                lastPushedHash = null,
+                lastPulledHash = "PLAIN_HASH",
+                inFlightPushHash = null
+            )
+        )
     }
 
     @Test

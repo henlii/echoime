@@ -1267,13 +1267,14 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
             );
             if let Some(Ok(pushed)) = res {
                 state.sc_healthy.store(true, Ordering::Relaxed);
-                state.mark_pushed_hash(&pushed.hash);
+                state.mark_pushed_hash_with_etag(&pushed.hash, pushed.etag.as_deref());
                 let tag = if clean_html.is_empty() { "文本" } else { "富文本" };
                 *state.sc_status.write().unwrap() =
                     format!("已推送{tag}（{} 字符）", clean_text.chars().count());
             } else if let Some(Err(e)) = res {
                 state.sc_healthy.store(false, Ordering::Relaxed);
                 *state.sc_status.write().unwrap() = format!("推送失败：{e}");
+                state.log(format!("剪贴板推送失败：{e}"));
             }
         }
         ClipboardContent::PngImage(png_bytes) => {
@@ -1292,8 +1293,11 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
                 );
                 if let Some(Ok(pushed)) = res {
                     state.sc_healthy.store(true, Ordering::Relaxed);
-                    state.mark_pushed_hash(&pushed.hash);
+                    state.mark_pushed_hash_with_etag(&pushed.hash, pushed.etag.as_deref());
                     *state.sc_status.write().unwrap() = format!("已推送截图（{} B）", png_bytes.len());
+                } else if let Some(Err(e)) = res {
+                    state.sc_healthy.store(false, Ordering::Relaxed);
+                    state.log(format!("剪贴板截图推送失败：{e}"));
                 }
                 let _ = fs::remove_file(&tmp);
             }
@@ -1321,8 +1325,11 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
                     );
                     if let Some(Ok(pushed)) = res {
                         state.sc_healthy.store(true, Ordering::Relaxed);
-                        state.mark_pushed_hash(&pushed.hash);
+                        state.mark_pushed_hash_with_etag(&pushed.hash, pushed.etag.as_deref());
                         *state.sc_status.write().unwrap() = format!("已推送文件：{name}");
+                    } else if let Some(Err(e)) = res {
+                        state.sc_healthy.store(false, Ordering::Relaxed);
+                        state.log(format!("剪贴板文件推送失败（{name}）：{e}"));
                     }
                 }
             }
@@ -1422,8 +1429,11 @@ pub(crate) fn poll_sc_once(state: &Arc<AppState>, force: bool) -> bool {
             }
             true
         }
-        Err(_) => {
-            state.sc_healthy.store(false, Ordering::Relaxed);
+        Err(e) => {
+            let was_healthy = state.sc_healthy.swap(false, Ordering::Relaxed);
+            if was_healthy {
+                state.log(format!("剪贴板拉取失败：{e}"));
+            }
             false
         }
     }
@@ -1468,9 +1478,8 @@ fn should_skip_sse_clipboard_event(state: &AppState, data: &str) -> bool {
         .map(|s| s.to_ascii_uppercase());
     let g = state.loop_guard.lock().unwrap();
     if let (Some(re), Some(le)) = (remote_etag, g.last_etag.as_deref()) {
-        if re == le {
-            return true;
-        }
+        // 服务端 ETag 基于完整 JSON 字节计算：ETag 不同即说明载荷（含 html）已变，不得仅凭纯文本 hash 跳过
+        return re == le;
     }
     if let Some(ref rh) = remote_hash {
         if g.last_remote_hash.as_deref() == Some(rh.as_str())

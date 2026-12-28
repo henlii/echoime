@@ -137,7 +137,7 @@ impl Default for FeatureWeights {
             // 历史只看热度（history_hot_val）：次数线性加分会无限涨，
             // 时间差的 ln(1+秒) 会让「一小时前选过」比「从没选过」还靠后
             history_count: 0.0,
-            complete_count: 0.2,
+            complete_count: 0.0,
             history_time_diff: 0.0,
             // 上下文二元分是 path.score 之外的新信息。以前给 2.0，是因为「我要」「不知道」这类
             // 语料里被并成一个词的搭配分数偏低，得靠放大才压得过偶然见过的「我腰」；现在这些搭配
@@ -203,6 +203,175 @@ impl FeatureWeights {
 /// LTR 模型钩子（LightGBM / 神经重排都可以实现它）。
 pub trait LtrModel: Send + Sync {
     fn score(&self, feature: &Feature) -> f32;
+}
+
+/// 轻量纯 Rust GBDT（梯度提升决策树）排序模型，零外部运行时依赖、单次打分无堆分配。
+/// 节点数组采用紧凑扁平结构：`left == 0 && right == 0` 表示叶子节点，返回 `leaf_value`。
+#[derive(Clone, Debug)]
+struct GbdtNode {
+    feature_idx: u8,
+    threshold: f32,
+    left: u16,
+    right: u16,
+    leaf_value: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct GbdtModel {
+    base_score: f32,
+    scale: f32,
+    trees: Vec<Vec<GbdtNode>>,
+}
+
+const BUILTIN_GBDT_JSON: &str = include_str!("../data/ltr_gbdt.json");
+
+impl GbdtModel {
+    /// 加载内嵌的开源语料训练轻量 GBDT 模型；若尚未训练（空树集合）返回 `None`。
+    pub fn builtin() -> Option<Self> {
+        Self::from_json_str(BUILTIN_GBDT_JSON)
+            .ok()
+            .filter(|m| !m.trees.is_empty())
+    }
+
+    pub fn load<P: AsRef<std::path::Path>>(path: P) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path.as_ref())?;
+        Self::from_json_str(&text)
+    }
+
+    /// 从紧凑 JSON 解析 GBDT 模型（严格校验字段类型、有限性、无半零节点及 DAG 拓扑序防环路）：
+    /// `{"version":1,"base_score":0.0,"scale":1.0,"trees":[[[feat,thresh,left,right,leaf], ...]]}`
+    pub fn from_json_str(json: &str) -> anyhow::Result<Self> {
+        let v: serde_json::Value = serde_json::from_str(json)?;
+        let base_score = v
+            .get("base_score")
+            .and_then(|x| x.as_f64())
+            .ok_or_else(|| anyhow::anyhow!("缺少合法 base_score"))? as f32;
+        let scale = v
+            .get("scale")
+            .and_then(|x| x.as_f64())
+            .ok_or_else(|| anyhow::anyhow!("缺少合法 scale"))? as f32;
+        if !base_score.is_finite() || !scale.is_finite() {
+            anyhow::bail!("base_score 或 scale 非有限实数");
+        }
+        let mut trees = Vec::new();
+        if let Some(arr) = v.get("trees").and_then(|x| x.as_array()) {
+            for tree_val in arr {
+                let Some(node_arr) = tree_val.as_array() else {
+                    continue;
+                };
+                if node_arr.is_empty() || node_arr.len() > u16::MAX as usize {
+                    continue;
+                }
+                let node_len_u64 = node_arr.len() as u64;
+                let mut nodes = Vec::with_capacity(node_arr.len());
+                let mut valid = true;
+                for (cur_idx, n) in node_arr.iter().enumerate() {
+                    let Some(tuple) = n.as_array() else {
+                        valid = false;
+                        break;
+                    };
+                    if tuple.len() != 5 {
+                        valid = false;
+                        break;
+                    }
+                    let (Some(fidx), Some(thresh_f64), Some(left_u64), Some(right_u64), Some(leaf_f64)) = (
+                        tuple[0].as_u64(),
+                        tuple[1].as_f64(),
+                        tuple[2].as_u64(),
+                        tuple[3].as_u64(),
+                        tuple[4].as_f64(),
+                    ) else {
+                        valid = false;
+                        break;
+                    };
+                    let thresh = thresh_f64 as f32;
+                    let leaf = leaf_f64 as f32;
+                    let is_leaf = left_u64 == 0 && right_u64 == 0;
+                    // 内部节点必须两子节点均非 0 且严格大于当前节点下标（保证严格有向无环拓扑）
+                    let valid_children = is_leaf
+                        || (left_u64 > cur_idx as u64
+                            && right_u64 > cur_idx as u64
+                            && left_u64 < node_len_u64
+                            && right_u64 < node_len_u64);
+                    if fidx >= FEATURE_COUNT as u64
+                        || !valid_children
+                        || !thresh.is_finite()
+                        || !leaf.is_finite()
+                    {
+                        valid = false;
+                        break;
+                    }
+                    let (Ok(fidx_u8), Ok(left_u16), Ok(right_u16)) = (
+                        u8::try_from(fidx),
+                        u16::try_from(left_u64),
+                        u16::try_from(right_u64),
+                    ) else {
+                        valid = false;
+                        break;
+                    };
+                    nodes.push(GbdtNode {
+                        feature_idx: fidx_u8,
+                        threshold: thresh,
+                        left: left_u16,
+                        right: right_u16,
+                        leaf_value: leaf,
+                    });
+                }
+                if valid && !nodes.is_empty() {
+                    trees.push(nodes);
+                }
+            }
+        }
+        Ok(Self {
+            base_score,
+            scale,
+            trees,
+        })
+    }
+
+    pub fn tree_count(&self) -> usize {
+        self.trees.len()
+    }
+
+    #[inline]
+    fn eval_tree(nodes: &[GbdtNode], vec: &[f32; FEATURE_COUNT]) -> f32 {
+        let mut idx = 0usize;
+        for _ in 0..32 {
+            let Some(node) = nodes.get(idx) else {
+                return 0.0;
+            };
+            if node.left == 0 && node.right == 0 {
+                return node.leaf_value;
+            }
+            let raw_val = vec.get(node.feature_idx as usize).copied().unwrap_or(0.0);
+            let val = if raw_val.is_finite() { raw_val } else { 0.0 };
+            idx = if val <= node.threshold {
+                node.left as usize
+            } else {
+                node.right as usize
+            };
+        }
+        0.0
+    }
+}
+
+impl LtrModel for GbdtModel {
+    fn score(&self, feature: &Feature) -> f32 {
+        if self.trees.is_empty() {
+            return 0.0;
+        }
+        let vec = feature.to_vector();
+        let mut sum = self.base_score;
+        for tree in &self.trees {
+            sum += Self::eval_tree(tree, &vec);
+        }
+        let out = sum * self.scale;
+        if out.is_finite() {
+            out
+        } else {
+            0.0
+        }
+    }
 }
 
 /// 排序器接口。
@@ -322,6 +491,34 @@ mod tests {
         let v = f.to_vector();
         assert_eq!(v[0], 1.0);
         assert_eq!(v[FEATURE_COUNT - 1], 2.0);
+    }
+
+    #[test]
+    fn gbdt_builtin_loads_and_scores_finitely() {
+        let model = GbdtModel::builtin().expect("应成功加载内嵌轻量 GBDT 模型");
+        assert!(model.tree_count() >= 1);
+        let f = Feature {
+            coverage_score: 1.0,
+            prob: 0.9,
+            head_word_nnlm: -0.2,
+            ..Feature::default()
+        };
+        let s = model.score(&f);
+        assert!(s.is_finite(), "GBDT 打分应为有限实数: {s}");
+        // 非法特征索引、字符串节点、半零节点、环路、非有限 base_score 均应安全拒绝
+        let bad = GbdtModel::from_json_str(
+            r#"{"version":1,"base_score":0.0,"scale":1.0,"trees":[[[99,0.5,1,2,0.0],[0,0,0,0,1.0],[0,0,0,0,2.0]],[["bad","x",-1,-2,9.0]],[[0,0.5,0,1,0.0],[0,0,0,0,1.0]],[[0,0.5,0,0,1.0]]]}"#,
+        )
+        .unwrap();
+        assert_eq!(bad.tree_count(), 1);
+        assert!(GbdtModel::from_json_str(r#"{"base_score":1e40,"scale":1.0,"trees":[]}"#).is_err());
+        // NaN 特征值不得传播 NaN
+        let nan_f = Feature {
+            prob: f32::NAN,
+            coverage_score: f32::INFINITY,
+            ..Feature::default()
+        };
+        assert!(model.score(&nan_f).is_finite());
     }
 }
 

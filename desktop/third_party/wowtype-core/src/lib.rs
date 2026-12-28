@@ -387,12 +387,16 @@ pub struct Engine {
 impl Engine {
     pub fn new(lexicon: Arc<dyn Lexicon>, lm: Arc<dyn LanguageModel>) -> Self {
         let merged = Arc::new(UserLexicon::new(lexicon.clone()));
+        let ranker = match crate::rank::GbdtModel::builtin() {
+            Some(gbdt) => LinearRanker::default().with_ltr(Arc::new(gbdt), 1.0),
+            None => LinearRanker::default(),
+        };
         Self {
             base_lexicon: lexicon,
             lexicon: merged,
             general_lm: lm.clone(),
             lm,
-            ranker: Arc::new(LinearRanker::default()),
+            ranker: Arc::new(ranker),
             config: EngineConfig::default(),
             history: RwLock::new(HashMap::new()),
             context: RwLock::new(String::new()),
@@ -5252,7 +5256,7 @@ impl Engine {
                 };
                 let score = -view.cost(&entry)
                     + self.config.beam.lm_weight * lm
-                    + self.ranker.score(&feature) as f64;
+                    + self.ranker.base_score(&feature) as f64;
                 if score < top + FUZZY_FALLBACK_LEAD {
                     continue;
                 }
@@ -5505,17 +5509,18 @@ impl Engine {
     fn make_candidate(&self, path: BeamPath, best_score: f64, at_ms: u64, nnlm: f32) -> Candidate {
         let mut feature = self.make_feature(&path, best_score, at_ms);
         feature.head_word_nnlm = nnlm;
-        let rank_score = self.ranker.score(&feature) as f64;
         // 单个音节打全时只有一个字：句首 LM 分反映的是语料里谁常出现在句首，
-        // 没有上下文时不该压过字频（否则 he 会先出「何」）。
-        // 只减基础模型的句首分：path.lm_score 里还有用户学过的搭配加成，学过的字要照样靠前。
+        // 没有上下文时不该压过字频（否则 he 会先出「何」）；此时同样跳过 LTR 树残差，
+        // 保持无上下文单字纯按字频与历史热度排序。
         let single_word = path.words.len() == 1 && path.words[0].syllable_count == 1;
         // 接着前文打时句首分本来就没加（见 run_query 的 mid_sentence），不用再减
         let mid_sentence = !self.context().trim().is_empty();
         let score = if single_word && !mid_sentence {
             let start = self.lm.score(None, &path.words[0].text);
+            let rank_score = self.ranker.base_score(&feature) as f64;
             path.score - self.config.beam.lm_weight * start + rank_score
         } else {
+            let rank_score = self.ranker.score(&feature) as f64;
             path.score + rank_score
         };
         Candidate {
@@ -5548,37 +5553,25 @@ impl Engine {
             [word] if !word.jianpin && word.abbrev == 0 && word.completion == 0 => Some(word.pinyin.as_str()),
             _ => None,
         };
-        let history_hot_val = self
+        // 单次读锁取出全部历史特征，保证同一候选快照一致且减少锁竞争
+        let (history_hot_val, picked, tail_heat, history_count, history_time_diff) = self
             .history
             .read()
             .ok()
             .map(|history| {
-                let exact = learn::entry_for_reading(&history, &path.text, reading)
+                let exact_entry = learn::entry_for_reading(&history, &path.text, reading);
+                let exact = exact_entry
                     .map(|e| crate::learn::decayed(e, at_ms))
                     .unwrap_or(0.0);
+                let tail_entry = path.words.last().and_then(|w| history.get(&w.text)).copied();
                 let tail = path
                     .words
                     .last()
                     .filter(|w| path.words.len() >= 2 && w.text.chars().count() >= 2)
-                    .and_then(|w| history.get(&w.text))
-                    .map(|e| crate::learn::decayed(*e, at_ms))
+                    .and_then(|_| tail_entry)
+                    .map(|e| crate::learn::decayed(e, at_ms))
                     .unwrap_or(0.0);
-                ((1.0 + exact + 0.5 * tail).ln() as f32, exact as f32)
-            })
-            .unwrap_or((0.0, 0.0));
-        let (history_hot_val, picked) = history_hot_val;
-        let (history_count, history_time_diff) = self
-            .history
-            .read()
-            .ok()
-            .map(|history| {
-                let exact = learn::entry_for_reading(&history, &path.text, reading);
-                let tail = path
-                    .words
-                    .last()
-                    .and_then(|w| history.get(&w.text))
-                    .copied();
-                let merged = match (exact, tail) {
+                let merged = match (exact_entry, tail_entry) {
                     (Some(a), Some(b)) if b.count > a.count => b,
                     (Some(a), _) => a,
                     (None, Some(b)) => b,
@@ -5588,9 +5581,15 @@ impl Engine {
                     },
                 };
                 let seconds = at_ms.saturating_sub(merged.last_used_ms) as f64 / 1000.0;
-                (merged.count as f32, (1.0 + seconds).ln() as f32)
+                (
+                    (1.0 + exact + 0.5 * tail).ln() as f32,
+                    exact as f32,
+                    tail as f32,
+                    merged.count as f32,
+                    (1.0 + seconds).ln() as f32,
+                )
             })
-            .unwrap_or((0.0, 0.0));
+            .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
 
         // 上下文：用候选首词去查二元分。
         //
@@ -5630,13 +5629,71 @@ impl Engine {
             })
             .unwrap_or((0.0, 0.0));
 
-        let user_word_rollback_score = self
+        let (user_word_rollback_score, raw_rollback_heat) = self
             .rollbacks
             .read()
             .ok()
             .and_then(|rb| rb.get(&path.text).copied())
-            .map(|e| (1.0 + learn::decayed(e, at_ms)).ln() as f32)
-            .unwrap_or(0.0);
+            .map(|e| {
+                let d = learn::decayed(e, at_ms);
+                ((1.0 + d).ln() as f32, d as f32)
+            })
+            .unwrap_or((0.0, 0.0));
+
+        // 补齐 6 个原恒为 0 的 WeType 排序特征：
+        // - complete_count: 路径中经历前缀补全的词数
+        // - other_completion: 混拼（非纯简拼）路径中的声母缩写音节总数，避免对纯简拼叠加双重扣分
+        // - hot_val_conf: 统一在线性衰减尺度扣除回滚后的用户热度置信度 [0, 1)
+        // - user_tail_conf: 句尾多字词的用户热度与会话话题置信度 [0, 1]
+        // - context_flag: 0=无上文，1=有上文，2=有上文且命中正向二元搭配或会话话题
+        // - force_emit: 精准命中的多字用户词或自定义词（O(1) contains 零分配）
+        let complete_count = path.words.iter().filter(|w| w.completion > 0).count() as f32;
+        let total_abbrev: usize = path.words.iter().map(|w| w.abbrev).sum();
+        let total_syls: usize = path.words.iter().map(|w| w.syllable_count).sum();
+        let other_completion = if !path.jianpin && total_abbrev > 0 && total_abbrev < total_syls {
+            total_abbrev as f32
+        } else {
+            0.0
+        };
+        let eff_heat = (picked - 0.85 * raw_rollback_heat).max(0.0);
+        let hot_val_conf = if eff_heat > 0.0 {
+            eff_heat / (eff_heat + 2.0)
+        } else {
+            0.0
+        };
+        let topic_hit = self.session_topics.read().ok().is_some_and(|topics| {
+            !topics.is_empty()
+                && path
+                    .words
+                    .iter()
+                    .any(|w| w.text.len() > 3 && topics.iter().any(|t| t == &w.text))
+        });
+        let user_tail_conf = ((if tail_heat > 0.0 {
+            tail_heat / (tail_heat + 2.0)
+        } else {
+            0.0
+        }) + if topic_hit { 0.25 } else { 0.0 })
+        .min(1.0);
+        let context_flag = if with_context <= 0.0 {
+            if topic_hit {
+                1.0
+            } else {
+                0.0
+            }
+        } else if context_bigram_score > 0.0 || topic_hit {
+            2.0
+        } else {
+            1.0
+        };
+        let force_emit = if path.typos == 0
+            && path.words.len() == 1
+            && path.text.chars().count() >= 2
+            && (self.lexicon.is_custom(&path.text) || self.lexicon.contains(&path.text))
+        {
+            1.0
+        } else {
+            0.0
+        };
 
         let total_swaps: usize = path.words.iter().map(|w| w.swaps).sum();
         let has_abbrev = path.words.iter().any(|w| w.abbrev > 0);
@@ -5652,6 +5709,12 @@ impl Engine {
             history_use_count: picked,
             history_time_diff,
             history_hot_val,
+            complete_count,
+            other_completion,
+            hot_val_conf,
+            user_tail_conf,
+            context_flag,
+            force_emit,
             user_word_rollback_score,
             with_context,
             context_bigram_score,
@@ -5659,7 +5722,7 @@ impl Engine {
             prefix_completion: (path.completion as f32).min(3.0),
             typo: if path.typos > 0 { 1.0 } else { 0.0 },
             swap_only: path.typos == 1 && total_swaps == 1,
-            // 其余特征在阶段二补齐；NNLM 在 make_candidate 里填。
+            // NNLM 在 make_candidate 里填。
             ..Feature::default()
         }
     }

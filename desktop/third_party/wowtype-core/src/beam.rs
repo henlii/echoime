@@ -19,8 +19,11 @@ use crate::syllable::SyllableQuery;
 /// 束搜索配置。
 #[derive(Clone, Debug)]
 pub struct BeamConfig {
-    /// 每层保留的状态数。WeType 会按输入长度在 10~40 间调度，这里先用固定值。
+    /// 每层基础保留的状态数；开启 `dynamic_beam` 时按输入长度与位置在基础值到 36 间动态调度。
     pub beam_size: usize,
+    /// 是否启用 WarmUp-Cosine 动态束宽调度（对标 WeType `BeamSizeScheduler`）：
+    /// 短输入保持低延迟，长句（>= 10 字母）中段歧义高峰自动拉宽以防漏掉正解。
+    pub dynamic_beam: bool,
     /// 一个词最多覆盖几个音节。
     pub max_word_syllables: usize,
     /// 从同一位置出发、结束于同一位置的已知词最多保留几个（按代价截断）。
@@ -67,6 +70,7 @@ impl Default for BeamConfig {
     fn default() -> Self {
         Self {
             beam_size: 20,
+            dynamic_beam: true,
             max_word_syllables: 6,
             max_expansions_per_state: 32,
             unknown_cost: 18.0,
@@ -275,6 +279,24 @@ struct Lookup {
     end: usize,
 }
 
+/// WarmUp-Cosine 动态束宽调度器（对标 WeType `WarmUpCosineDecayBeamSizeScheduler`）：
+/// - 若 `dynamic == false` 或显式设定小束宽（`< 10`，如测试限制）或短输入（`< 10` 字母），严格保持 `base`；
+/// - 长句（`>= 10` 字母）在中段切分歧义最密集区间平滑放大至最多 `min(base * 3 / 2, 36)`，尾段回落至 `base`。
+pub(crate) fn scheduled_beam_size(base: usize, pos: usize, total_len: usize, dynamic: bool) -> usize {
+    if !dynamic || base < 10 || total_len < 10 {
+        return base.max(1);
+    }
+    let peak = (base.saturating_mul(3) / 2).min(36);
+    if peak <= base {
+        return base;
+    }
+    let progress = (pos as f64 / total_len.max(1) as f64).clamp(0.0, 1.0);
+    // sin(pi * progress) 在起止处为 0，中段（0.5）达到峰值 1.0
+    let factor = (std::f64::consts::PI * progress).sin().max(0.0);
+    let extra = ((peak - base) as f64 * factor).round() as usize;
+    base + extra
+}
+
 /// 在音节图上做「按位置同步」的束搜索（词格 Viterbi）。
 ///
 /// 每个字母位置一个桶，只在同一个位置的状态之间比较、剪枝。
@@ -326,7 +348,8 @@ pub fn beam_search(
         if buckets[pos].is_empty() {
             continue;
         }
-        let states = prune(std::mem::take(&mut buckets[pos]), beam_size, per_word, |node| {
+        let step_beam = scheduled_beam_size(beam_size, pos, n, config.dynamic_beam);
+        let states = prune(std::mem::take(&mut buckets[pos]), step_beam, per_word, |node| {
             node.word.map(|(f, i)| spans[f][i].word.text.as_str())
         });
         spans[pos] = collect_spans(
@@ -1012,5 +1035,23 @@ mod tests {
         };
         let paths = beam_search(&g, &lex, &lm, &cfg);
         assert!(!paths.is_empty());
+    }
+
+    #[test]
+    fn scheduled_beam_size_boundaries() {
+        assert_eq!(scheduled_beam_size(0, 0, 20, true), 1);
+        assert_eq!(scheduled_beam_size(20, 0, 0, true), 20);
+        assert_eq!(scheduled_beam_size(6, 10, 20, true), 6);
+        assert_eq!(scheduled_beam_size(20, 10, 20, false), 20);
+        // base > 36 不得 panic，安全保持 base
+        assert_eq!(scheduled_beam_size(40, 10, 20, true), 40);
+        assert_eq!(scheduled_beam_size(64, 15, 30, true), 64);
+        // 长句中段拉宽、起止回落
+        let start = scheduled_beam_size(20, 0, 20, true);
+        let mid = scheduled_beam_size(20, 10, 20, true);
+        let end = scheduled_beam_size(20, 20, 20, true);
+        assert_eq!(start, 20);
+        assert_eq!(mid, 30);
+        assert_eq!(end, 20);
     }
 }

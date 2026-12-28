@@ -1,0 +1,164 @@
+# EchoIME 路线 A 离线评测集（纯公开通用中文用例，无隐私数据）
+# 格式：category<TAB>context<TAB>input<TAB>expected(|分隔多个可接受答案)
+# category: full_sentence | jianpin | mixed_abbr | typo | context | predict
+
+# === 1. 日常口语与聊天整句全拼 (full_sentence) ===
+full_sentence		jintianwanshangquchisha	今天晚上去吃啥|今天晚上去吃什么
+full_sentence		womenxianzaiyoudianshi	我们现在有点事
+full_sentence		nikanzhegefanganyoumeiyouwenti	你看这个方案有没有问题
+full_sentence		dengxiawofageini	等下我发给你
+full_sentence		wogangxiabanmashangdaojia	我刚下班马上到家
+full_sentence		mingtianshangwukaihuibiechidao	明天上午开会别迟到
+full_sentence		buhaoyisidaraole	不好意思打扰了
+full_sentence		zhegeshiqingxianzheyangba	这个事情先这样吧
+full_sentence		niyoukongdebangwokanyixia	你有空的帮我看一下|你有空的话帮我看一下
+full_sentence		woyijingfadaonishoujishangle	我已经发到你手机上了
+full_sentence		zhegewentiwoxianzaijiuquxiu	这个问题我现在就去修
+full_sentence		zhoumowomenyiqiqukandianying	周末我们一起去看电影
+full_sentence		nizuijinmangbumang	你最近忙不忙
+full_sentence		haodemashangchuli	好的马上处理
+full_sentence		gangkandaonidexiaoxi	刚看到你的消息
+full_sentence		zhegejiageyoumeiyouyouhui	这个价格有没有优惠
+full_sentence		kuaididaolouxiadezitikule	快递到楼下的自提库了|快递到楼下的自提柜了
+full_sentence		woxianzaiqugeinidadianhua	我现在去给你打电话
+full_sentence		mingtiantianqizenmeyang	明天天气怎么样
+full_sentence		shurufadeshouganhaishichayidian	输入法的手感还是差一点
+full_sentence		woxiangbaozhengliangduanyizhi	我想保证两端一致
+full_sentence		qingbangwojianchayixiazhegedaima	请帮我检查一下这个代码
+full_sentence		diannaochongqihouhuanchengqitale	电脑重启后换成其他了|电脑重启后换成其它了
+full_sentence		zhegecikuhaimeiyougengxinwan	这个词库还没有更新完
+full_sentence		wogenjuqingkuangzaishuo	我根据情况再说
+full_sentence		niyaobuyaoyiqilai	你要不要一起来
+full_sentence		taimafannilexiexie	太麻烦你了谢谢
+full_sentence		xianzaitaiwanlemingtianzaishuo	现在太晚了明天再说
+full_sentence		wojuedezhegebanfabucuo	我觉得这个办法不错
+full_sentence		shijianbuduolekuaiyidian	时间不多了快一点
+full_sentence		niyoushenmehaodejianyi	你有什么好的建议
+full_sentence		guoyihuierwozaigeinifa	过一会儿我再给你发|过一会我再给你发
+full_sentence		zhegewenjiantaidalechuanbuguoqu	这个文件太大了传不过去
+full_sentence		shoujishangshoubudaoxiaoxi	手机上收不到消息
+full_sentence		jiantiebanzenmetongbubushang	剪贴板怎么同步不上
+full_sentence		wogangcaidacuozile	我刚才打错字了
+full_sentence		qingwenfujinyoumeiyoucanting	请问附近有没有餐厅
+full_sentence		xiabanhouyiqiquchihuoguoba	下班后一起去吃火锅吧
+full_sentence		zhejianshizhenshibaifule	这件事真是拜服了|这件事真是败服了|这件事真是白费了
+
+# === 2. 高频简拼 (jianpin) ===
+jianpin		wx	微信
+jianpin		shrf	输入法
+jianpin		srf	输入法
+jianpin		zmb	怎么办
+jianpin		mwt	没问题
+jianpin		bhys	不好意思
+jianpin		mgx	没关系
+jianpin		jtws	今天晚上
+jianpin		bzd	不知道
+jianpin		kyd	可以的
+jianpin		xkl	辛苦了
+jianpin		xzy	先这样
+jianpin		sjh	手机号
+jianpin		sfz	身份证
+jianpin		yhk	银行卡
+jianpin		dsj	大数据
+jianpin		rgzn	人工智能
+jianpin		fwq	服务器
+jianpin		sjk	数据库
+jianpin		jtb	剪贴板
+jianpin		wsm	为什么
+jianpin		zmy	怎么样
+jianpin		sm	什么
+jianpin		bkq	不客气
+jianpin		dgd	大家都|大概的|电饭锅
+jianpin		nh	你好
+jianpin		xx	谢谢|信息|学习|消息
+jianpin		mtsw	明天上午
+jianpin		xbh	下班后
+jianpin		gkd	刚看到|赶快的|搞快点
+
+# === 3. 混拼与未打全前缀 (mixed_abbr) ===
+mixed_abbr		woxchifan	我想吃饭
+mixed_abbr		nizaigsm	你在干什么
+mixed_abbr		jintianws	今天晚上
+mixed_abbr		mingtiansw	明天上午
+mixed_abbr		dengxiafgn	等下发给你
+mixed_abbr		zhegewentizmb	这个问题怎么办
+mixed_abbr		wokeyibn	我可以帮你
+mixed_abbr		shuruf	输入法
+mixed_abbr		buhaoys	不好意思
+mixed_abbr		meiwent	没问题
+mixed_abbr		jiantieb	剪贴板
+mixed_abbr		fuwuq	服务器
+mixed_abbr		shujuk	数据库
+mixed_abbr		rengongzn	人工智能
+mixed_abbr		woyijingd	我已经到|我已经打|我已经等
+mixed_abbr		nikanzheg	你看这个
+mixed_abbr		xianzaimangbm	现在忙不忙
+mixed_abbr		gongzuoshunl	工作顺利
+mixed_abbr		kuaididaol	快递到了
+mixed_abbr		zhegefang	这个方|这个房|这个方案
+
+# === 4. 常见拼写纠错 (typo) ===
+typo		rugou	如果
+typo		meiyuo	没有
+typo		wmoen	我们
+typo		jintina	今天
+typo		xieixe	谢谢
+typo		pegyou	朋友
+typo		zhegyang	这样
+typo		kyei	可以
+typo		suyoi	所以
+typo		yigngai	应该
+typo		shijina	时间
+typo		wenti	问题
+typo		zhidao	知道
+typo		shruufa	输入法
+typo		diandao	电脑|颠倒
+typo		xihuna	喜欢
+typo		feichnag	非常
+typo		gongzou	工作
+typo		xuyoa	需要
+typo		kansh	开始|看书|看什
+
+# === 5. 带上下文选词消歧 (context) ===
+context	请帮我	fagei	发给
+context	今天晚上一起	chifan	吃饭
+context	电脑重启后	shurufa	输入法
+context	把文件发到	weixin	微信
+context	这个问题我	bzd	不知道
+context	把密码存到	jtb	剪贴板
+context	下班以后	huijia	回家
+context	今天天气	zhenhao	真好
+context	麻烦你帮我	kanxia	看下
+context	我觉得这个	fangan	方案
+context	刚才那个	wenjian	文件
+context	打开手机	shezhi	设置
+context	明天上午	kaihui	开会
+context	已经收到	xiexie	谢谢
+context	辛苦你了	zaojian	早见|早点|明天见
+
+# === 6. 半句预测联想 (predict) ===
+predict	今天晚上	一起	去|吃|看|玩|聊
+predict	不好意思	打扰	了|一下|您|你
+predict	这个问题	怎么	办|解决|样|回事|处理
+predict	明天上午	开会	吗|时间|地点|吧|呢
+predict	辛苦了	谢谢	你|大家|老板|呀|啦
+predict	我刚下班	马上	到家|回家|过来|出发|到
+predict	剪贴板	同步	不了|失败|慢|一下|功能
+predict	电脑重启	以后	就|会|还是|输入法|打开
+predict	先这样	吧	明天|回头|拜拜|再说|晚安
+predict	好的	收到	了|谢谢|马上|没问题|啦
+predict	请帮我	检查	一下|看看|看下|确认|核对
+predict	这个方案	有没有	问题|更好的|别的|其他|优化
+predict	现在太晚了	明天	再说|见|聊|处理|继续
+predict	你最近	忙不忙	呀|啊|呢|最近|有空
+predict	刚看到	你的	消息|微信|邮件|留言|回复
+
+# === 7. 正常中英混排回归保护 (mixed_cn_en) ===
+mixed_cn_en		zhegebugwoxianzaijiuquxiu	这个bug我现在就去修|这个Bug我现在就去修
+mixed_cn_en		iphoneshouji	iPhone手机
+mixed_cn_en		woyongpython	我用Python|我用python
+mixed_cn_en		yongdockerbushu	用Docker部署|用docker部署
+mixed_cn_en		woyonggith	我用GitHub
+mixed_cn_en		zhegeapijiekou	这个API接口|这个api接口
+mixed_cn_en		dakaiapp	打开App|打开app|打开APP
+mixed_cn_en		woyongMyAppceshi	我用MyApp测试

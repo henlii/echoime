@@ -70,6 +70,11 @@ Kotlin 层无需改动 `native-lib.cpp`，直接调用 `fcitx.setAddonSubConfig(
 - Android 端内置拼音引擎（`app/src/main/cpp/wowtype/`，`libwowtype.so`）：同源静态链接 `wowtype-core v0.7.18`（`libwowtype_core.a`），以原生 `fcitx5` 输入法插件形式接入 `fcitx5-android`，支持 `mmap` 零堆内存词库快照、原生拼写纠错、`words.lm` + `nnlm.bin` 整句重排、长按忘词、设置内存即时生效与跨端 WebDAV `echoime_wowtype.user.tsv` 同步（首次启动自动迁移旧 Rime `.userdb.txt`）。
 - 分类词库与热词自动更新（`scripts/curate-dicts.py` + `.github/workflows/update-dicts.yml` + `wowtype-core` `extra_lexicon` 只读叠加层）：每周由 GitHub Actions 从开源词库整理分类词库并发布到独立非 latest 的 `dict-packs-latest` Release（受 30 天冷却期、单次最多新增 1 个候选分类与只增不减策略约束，避免分类列表频繁变动）；Windows 与 Android 端均支持按需开关各分类、24 小时静默增量拉取并合并写入只读 `extra_dicts.tsv` 实时热重载，与可写的 `user.tsv` / WebDAV 同步完全隔离。
 - 双端一致的双向上下文与神经联想（`wowtype-core` `nnlm.rs` + `desktop/tsf/` + `wowtype.cpp` + `EchoPredictionController`）：Windows TSF（`ITfRange`）与 Android（`InputConnection`）均读取输入框真实光标前文（最多 160 字，经句末/32 字块对齐截断至 96 字以稳定 KV 缓存）与光标后文（最多 24 字，取首部 6 字参与 NNLM 联合重排、`nnlm_rerank = 14`），密码/敏感框自动清空；Android 预测栏优先接入 `wowtype` 实时神经联想 `associate_with_right`（支持标点后衔接与右文去重），保证双端输入与预测手感一致。
+- 路线 A 纯净自研候选排序、学习与语言模型体系（`wowtype-core`）：
+  - **学习与纠偏**：支持 2 次快速学词、长句自动拆解 2～4 字新子词、简拼/前缀/T9 键选置顶（`history.tsv` `k` 行）、跳过/退格回滚惩罚（`r` 行，驱动 `user_word_rollback_score`）与持久化退格改选纠偏对（`c` 行）；密码框（`NO_LEARN` / `try_input_sensitive`）自动禁学并清空查询快照；中英混排增加误劫持护栏。
+  - **23 维特征、动态束宽与轻量 GBDT 精排**：补齐全部 23 维排序特征，束搜索采用 WarmUp-Cosine 动态束宽调度（`scheduled_beam_size`），内置零依赖纯 Rust 轻量 GBDT 精排模型（`data/ltr_gbdt.json`，开源数据独立训练，严格 JSON 拓扑校验）。
+  - **独立高频简拼索引与口语词库校准**：内嵌零磁盘 I/O 的高频简拼优先索引（`jianpin_dict.rs` + `data/jianpin_priority.tsv`，仅作用于无冲突纯简拼且低于用户个人学习），同步校准口语词与分类词库分源词频上限。
+  - **三元语言模型、半句联想与可选 LLM 重排**：向后兼容 `WTLM v1` 并扩展 `WTLM v2` 紧凑三元表（`wordlm.rs`）；半句联想融合三元显式召回、口语短语尾词续写与单字补全罚分校准；提供默认关闭、无固定厂商绑定、200 ms 硬超时的可选 OpenAI 兼容 LLM 候选重排接口（`cloud_rerank.rs` + `wowtype_engine_set_cloud_rerank`，ABI 1.22），外发前自动脱敏左文并限制仅允许 `http://`/`https://`。
 
 ### 3.2 内置 SyncClipboard 客户端
 

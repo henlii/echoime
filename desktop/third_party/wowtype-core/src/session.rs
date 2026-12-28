@@ -3385,6 +3385,9 @@ impl<'e> Session<'e> {
             self.undo_commit = None;
             self.last_commit_reject = None;
         }
+        if let Some(engine) = self.engine {
+            engine.clear_query_snapshot();
+        }
         if commit_pending && !self.translation.source.is_empty() {
             self.commit_source();
         }
@@ -3739,6 +3742,9 @@ impl<'e> Session<'e> {
         } else {
             engine.try_input(pinyin)
         };
+        if self.sensitive() {
+            engine.clear_query_snapshot();
+        }
         if used_spatial {
             engine.clear_spatial_keys();
         }
@@ -4198,8 +4204,13 @@ impl<'e> Session<'e> {
             }
             _ if chosen.consumed < remaining => {
                 // 句首词：先放进已选栈，剩下的拼音继续选。学到的记下区间：退格退回、Esc 放弃时撤销
+                let consumed_raw = self
+                    .remaining()
+                    .get(..chosen.consumed)
+                    .unwrap_or("")
+                    .to_owned();
                 let start = self.learn_mark();
-                self.learn(&chosen.text, &chosen.pinyin);
+                self.learn_with_raw(&consumed_raw, &chosen.text, &chosen.pinyin);
                 let end = self.learn_mark();
                 self.push_selection(Selection {
                     plain: self.plain_of(&chosen.text),
@@ -4246,6 +4257,11 @@ impl<'e> Session<'e> {
         // 不看选词记录，没有拼音也收不进用户词库），记下来只是在 history.tsv 里留一份明文——
         // 终端里的 sudo 提示没有密码框标记，中文模式下打密码再回车，密码就这样进了输入习惯
         let raw_tail = tail_pinyin.is_empty() && tail.is_ascii();
+        if raw_tail || self.sensitive() {
+            if let Some(engine) = self.engine {
+                engine.clear_query_snapshot();
+            }
+        }
         let learns = !self.selections.is_empty() || (!tail.is_empty() && !raw_tail);
         if self.engine.is_some() && learns && !self.wubi() && !self.sensitive() {
             self.learned = true;
@@ -4256,8 +4272,9 @@ impl<'e> Session<'e> {
                     engine.record_english_selection(tail);
                 }
             } else if !tail.is_empty() && !raw_tail {
-                // 带上拼音：选够次数后引擎会自动把这个词收进用户词库
-                self.learn(tail, tail_pinyin);
+                // 带上原始输入键与拼音：同时支持简拼/补全历史置顶与用户词库自动入库
+                let raw_tail_input = self.remaining().to_owned();
+                self.learn_with_raw(&raw_tail_input, tail, tail_pinyin);
                 // 中英混排候选（如 EchoIME输入法）：同步记住其中嵌入的纯英文词
                 if tail.bytes().any(|b| b.is_ascii_alphabetic())
                     && tail.chars().any(|c| !c.is_ascii())
@@ -4307,12 +4324,16 @@ impl<'e> Session<'e> {
     /// 记一次选词。上文和算候选时一样（已上屏的字 + 已选的词）。
     /// 五笔（连同临时拼音）什么都不学：码位固定，选的词也不该进拼音的选词热度和用户词库。
     fn learn(&mut self, word: &str, pinyin: &str) {
+        self.learn_with_raw("", word, pinyin);
+    }
+
+    fn learn_with_raw(&mut self, raw_input: &str, word: &str, pinyin: &str) {
         let Some(engine) = self.engine.filter(|_| !self.wubi() && !self.sensitive()) else {
             return;
         };
         let context = self.context.clone() + &self.selected_text();
         engine.set_context(utf8_tail(&context, CONTEXT_BYTES));
-        engine.record_candidate_selection(word, pinyin);
+        engine.record_candidate_selection_for_input(raw_input, word, pinyin);
         // 外壳靠它数「有几次学习还没存」：选句首词进已选栈时也学了，之后按 Esc、失去焦点放弃，
         // 不报的话这次学习不计数，退出时可能不存
         self.learned = true;
@@ -4345,14 +4366,38 @@ impl<'e> Session<'e> {
             .or(self.commit_start)
             .unwrap_or(end);
         let committed_raw = self.input.clone();
+        // 保存词库简体形态用于退格拒词（避免繁体模式下分步选词后 lexicon_form 查不到整词）
+        let plain_for_reject = if !self.selections.is_empty() {
+            let mut p: String = self
+                .selections
+                .iter()
+                .map(|s| {
+                    if s.plain.is_empty() {
+                        s.text.as_str()
+                    } else {
+                        s.plain.as_str()
+                    }
+                })
+                .collect();
+            let tail_shown = text.strip_prefix(&self.selected_text()).unwrap_or("");
+            p.push_str(&self.plain_of(tail_shown));
+            p
+        } else {
+            self.plain_of(&text)
+        };
         self.commit_start = None;
         self.selections.clear();
         self.clear();
         self.emit(&text);
+        if self.sensitive() {
+            if let Some(engine) = self.engine {
+                engine.clear_query_snapshot();
+            }
+        }
         if !text.is_empty() {
             self.undo_commit = (start < end).then_some(start..end);
             if !committed_raw.is_empty() && !self.wubi() && !self.sensitive() {
-                self.last_commit_reject = Some((committed_raw, text));
+                self.last_commit_reject = Some((committed_raw, plain_for_reject));
             }
         }
     }

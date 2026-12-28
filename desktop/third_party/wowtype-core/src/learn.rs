@@ -107,6 +107,30 @@ pub fn english_word_key(text: &str) -> Option<String> {
 /// 最多存这么多个用户英文原串（`e` 行），淘汰规则和词一样。
 pub const MAX_ENGLISH: usize = 5_000;
 
+/// 最多存这么多条输入键选词映射（`k` 行，如简拼/前缀补全 `xzy -> 先这样`）。
+pub const MAX_KEY_PICKS: usize = 10_000;
+
+/// 最多存这么多条忽略/退格回滚惩罚记录（`r` 行）。
+pub const MAX_ROLLBACKS: usize = 10_000;
+
+/// 最多存这么多条持久化改错纠偏对（`c` 行，`错词 -> 对词`）。
+pub const MAX_CORRECTIONS: usize = 5_000;
+
+/// 输入键映射键校验：1..=24 字节纯小写 ASCII 字母/数字/隔音符/双拼分号。
+pub fn normalize_pick_key(raw: &str) -> Option<String> {
+    let key = raw.trim().to_ascii_lowercase();
+    if !(1..=24).contains(&key.len()) {
+        return None;
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'\'' || b == b';')
+    {
+        return None;
+    }
+    Some(key)
+}
+
 /// 一次学习改了什么：改之前、改之后的值（None 是没有这一条）。撤销时只在现在的值还等于「之后」时
 /// 才改回「之前」，后来又被别的学习改过的不动。
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +167,26 @@ pub enum Change {
         key: String,
         before: Option<EnglishWord>,
         after: Option<EnglishWord>,
+    },
+    /// 输入键选词映射（k 行，简拼/补全/T9 键 -> 词）。
+    KeyPick {
+        input: String,
+        word: String,
+        before: Option<HistoryEntry>,
+        after: Option<HistoryEntry>,
+    },
+    /// 用户词忽略/退格回滚惩罚（r 行）。
+    Rollback {
+        word: String,
+        before: Option<HistoryEntry>,
+        after: Option<HistoryEntry>,
+    },
+    /// 持久化改错纠偏对（c 行，错词 -> 对词）。
+    Correction {
+        wrong: String,
+        right: String,
+        before: Option<HistoryEntry>,
+        after: Option<HistoryEntry>,
     },
 }
 
@@ -299,6 +343,214 @@ impl UserPairs {
 
     fn insert(&mut self, prev: String, cur: String, entry: HistoryEntry) {
         self.map.entry(prev).or_default().insert(cur, entry);
+    }
+}
+
+/// 输入键 -> 选中词 -> 热度映射（用于简拼、混拼、前缀补全与 T9 历史置顶）。
+#[derive(Default, Debug, Clone)]
+pub struct KeyPicks {
+    map: HashMap<String, HashMap<String, HistoryEntry>>,
+}
+
+impl KeyPicks {
+    pub fn learn(&mut self, input: &str, word: &str, at_ms: u64) -> Option<Change> {
+        let key = normalize_pick_key(input)?;
+        if word.is_empty() || word.is_ascii() {
+            return None;
+        }
+        let before = self.get(&key, word);
+        let after = bumped(before, at_ms);
+        self.insert(key.clone(), word.to_string(), after);
+        Some(Change::KeyPick {
+            input: key,
+            word: word.to_string(),
+            before,
+            after: Some(after),
+        })
+    }
+
+    pub fn set(&mut self, input: &str, word: &str, entry: Option<HistoryEntry>) {
+        match entry {
+            Some(entry) => self.insert(input.to_string(), word.to_string(), entry),
+            None => {
+                if let Some(words) = self.map.get_mut(input) {
+                    words.remove(word);
+                    if words.is_empty() {
+                        self.map.remove(input);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn get(&self, input: &str, word: &str) -> Option<HistoryEntry> {
+        self.map.get(input).and_then(|m| m.get(word)).copied()
+    }
+
+    /// 返回该输入键下所有达到最小有效热度的词（按衰减热度降序）。
+    pub fn words_for_key(&self, input: &str, at_ms: u64) -> Vec<(String, f64)> {
+        let Some(key) = normalize_pick_key(input) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, f64)> = self
+            .map
+            .get(&key)
+            .map(|m| {
+                m.iter()
+                    .map(|(w, e)| (w.clone(), decayed(*e, at_ms)))
+                    .filter(|(_, h)| *h >= MIN_PICK_HEAT)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    pub fn decay_word(
+        &mut self,
+        input: &str,
+        word: &str,
+        factor: f64,
+        at_ms: u64,
+    ) -> Option<Change> {
+        let key = normalize_pick_key(input)?;
+        let before = self.get(&key, word)?;
+        let next = decayed(before, at_ms) * factor;
+        let after = (next >= PRUNE_HEAT).then_some(HistoryEntry {
+            count: next,
+            last_used_ms: at_ms,
+        });
+        self.set(&key, word, after);
+        Some(Change::KeyPick {
+            input: key,
+            word: word.to_string(),
+            before: Some(before),
+            after,
+        })
+    }
+
+    pub fn has_word(&self, word: &str) -> bool {
+        self.map.values().any(|m| m.contains_key(word))
+    }
+
+    pub fn remove_word(&mut self, word: &str) -> usize {
+        let mut removed = 0;
+        for words in self.map.values_mut() {
+            removed += usize::from(words.remove(word).is_some());
+        }
+        self.map.retain(|_, words| !words.is_empty());
+        removed
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&str, &str, &HistoryEntry) -> bool) {
+        for (input, words) in self.map.iter_mut() {
+            words.retain(|word, entry| keep(input, word, entry));
+        }
+        self.map.retain(|_, words| !words.is_empty());
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str, HistoryEntry)> {
+        self.map.iter().flat_map(|(k, m)| {
+            m.iter()
+                .map(move |(w, e)| (k.as_str(), w.as_str(), *e))
+        })
+    }
+
+    fn insert(&mut self, input: String, word: String, entry: HistoryEntry) {
+        self.map.entry(input).or_default().insert(word, entry);
+    }
+}
+
+/// 持久化改错纠偏对：错词 -> 改选后的正确词 -> 热度。
+#[derive(Default, Debug, Clone)]
+pub struct Corrections {
+    map: HashMap<String, HashMap<String, HistoryEntry>>,
+}
+
+impl Corrections {
+    pub fn learn(&mut self, wrong: &str, right: &str, at_ms: u64) -> Vec<Change> {
+        if wrong.is_empty()
+            || right.is_empty()
+            || wrong == right
+            || wrong.is_ascii()
+            || right.is_ascii()
+        {
+            return Vec::new();
+        }
+        let mut changes = Vec::new();
+        // 清除反向纠偏 (right -> wrong)，避免互逆纠偏并存导致候选顺序反跳
+        if let Some(opp_before) = self.get(right, wrong) {
+            self.set(right, wrong, None);
+            changes.push(Change::Correction {
+                wrong: right.to_string(),
+                right: wrong.to_string(),
+                before: Some(opp_before),
+                after: None,
+            });
+        }
+        let before = self.get(wrong, right);
+        let after = bumped(before, at_ms);
+        self.insert(wrong.to_string(), right.to_string(), after);
+        changes.push(Change::Correction {
+            wrong: wrong.to_string(),
+            right: right.to_string(),
+            before,
+            after: Some(after),
+        });
+        changes
+    }
+
+    pub fn set(&mut self, wrong: &str, right: &str, entry: Option<HistoryEntry>) {
+        match entry {
+            Some(entry) => self.insert(wrong.to_string(), right.to_string(), entry),
+            None => {
+                if let Some(m) = self.map.get_mut(wrong) {
+                    m.remove(right);
+                    if m.is_empty() {
+                        self.map.remove(wrong);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn get(&self, wrong: &str, right: &str) -> Option<HistoryEntry> {
+        self.map.get(wrong).and_then(|m| m.get(right)).copied()
+    }
+
+    pub fn heat(&self, wrong: &str, right: &str, at_ms: u64) -> f64 {
+        self.get(wrong, right).map_or(0.0, |e| decayed(e, at_ms))
+    }
+
+    pub fn has_wrong(&self, wrong: &str) -> bool {
+        self.map.contains_key(wrong)
+    }
+
+    pub fn remove_word(&mut self, word: &str) -> usize {
+        let mut removed = self.map.remove(word).map_or(0, |m| m.len());
+        for m in self.map.values_mut() {
+            removed += usize::from(m.remove(word).is_some());
+        }
+        self.map.retain(|_, m| !m.is_empty());
+        removed
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&str, &str, &HistoryEntry) -> bool) {
+        for (wrong, m) in self.map.iter_mut() {
+            m.retain(|right, e| keep(wrong, right, e));
+        }
+        self.map.retain(|_, m| !m.is_empty());
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str, HistoryEntry)> {
+        self.map.iter().flat_map(|(w, m)| {
+            m.iter()
+                .map(move |(r, e)| (w.as_str(), r.as_str(), *e))
+        })
+    }
+
+    fn insert(&mut self, wrong: String, right: String, entry: HistoryEntry) {
+        self.map.entry(wrong).or_default().insert(right, entry);
     }
 }
 
@@ -498,6 +750,76 @@ pub fn history_text_with(
             u8::from(word.learned)
         ));
     }
+    out
+}
+
+/// 完整版历史序列化：在 [`history_text_with`] 基础上追加：
+/// - `k <输入键> <选中词> <热度> <时间>`（简拼/前缀补全/T9 独立置顶）
+/// - `r <词> <回滚热度> <时间>`（连续跳过/退格降权）
+/// - `c <错词> <对词> <热度> <时间>`（退格改选持久化纠偏）
+/// 旧版本读取时自动跳过未知前缀行，保持向后兼容。
+#[allow(clippy::too_many_arguments)]
+pub fn history_text_v2(
+    words: &HashMap<String, HistoryEntry>,
+    pairs: &UserPairs,
+    new_words: &HashMap<String, NewWord>,
+    forgotten: &Forgotten,
+    english: &HashMap<String, EnglishWord>,
+    key_picks: &KeyPicks,
+    rollbacks: &HashMap<String, HistoryEntry>,
+    corrections: &Corrections,
+    now_ms: u64,
+) -> String {
+    let mut out = history_text_with(words, pairs, new_words, forgotten, english, now_ms);
+    let one_column = |s: &str| !s.is_empty() && !s.contains(['\t', '\n', '\r']);
+    let clean = |s: &str| one_column(s) && !plain_ascii(s);
+    let live = |e: &HistoryEntry| decayed(*e, now_ms) >= PRUNE_HEAT;
+
+    let kp: Vec<((&str, &str), HistoryEntry)> = key_picks
+        .iter()
+        .filter(|(k, w, e)| normalize_pick_key(k).as_deref() == Some(*k) && clean(w) && live(e))
+        .map(|(k, w, e)| ((k, w), e))
+        .collect();
+    let mut kp = kept_for_save(kp, now_ms, MAX_KEY_PICKS);
+    kp.sort_by(|a, b| a.0.cmp(&b.0));
+    for ((input, word), entry) in kp {
+        out.push_str(&format!(
+            "k\t{input}\t{word}\t{}\t{}\n",
+            heat_text(entry.count),
+            entry.last_used_ms
+        ));
+    }
+
+    let rb: Vec<(&str, HistoryEntry)> = rollbacks
+        .iter()
+        .filter(|(w, e)| clean(w) && live(e))
+        .map(|(w, e)| (w.as_str(), *e))
+        .collect();
+    let mut rb = kept_for_save(rb, now_ms, MAX_ROLLBACKS);
+    rb.sort_by(|a, b| a.0.cmp(&b.0));
+    for (word, entry) in rb {
+        out.push_str(&format!(
+            "r\t{word}\t{}\t{}\n",
+            heat_text(entry.count),
+            entry.last_used_ms
+        ));
+    }
+
+    let corr: Vec<((&str, &str), HistoryEntry)> = corrections
+        .iter()
+        .filter(|(w, r, e)| clean(w) && clean(r) && w != r && live(e))
+        .map(|(w, r, e)| ((w, r), e))
+        .collect();
+    let mut corr = kept_for_save(corr, now_ms, MAX_CORRECTIONS);
+    corr.sort_by(|a, b| a.0.cmp(&b.0));
+    for ((wrong, right), entry) in corr {
+        out.push_str(&format!(
+            "c\t{wrong}\t{right}\t{}\t{}\n",
+            heat_text(entry.count),
+            entry.last_used_ms
+        ));
+    }
+
     out
 }
 
@@ -706,6 +1028,165 @@ pub fn load_history_with<P: AsRef<Path>>(
         let at = forgotten.get(&word.text).or_else(|| forgotten.get(key.as_str()));
         at.map_or(true, |at| word.entry.last_used_ms > *at)
     });
+    apply_forgotten(forgotten, words, pairs, new_words);
+    Ok(loaded)
+}
+
+/// 完整版历史加载（单次读取文件解析全部 `w`/`p`/`n`/`f`/`e`/`k`/`r`/`c` 行，并按 `forgotten` 同步清理）。
+#[allow(clippy::too_many_arguments)]
+pub fn load_history_v2<P: AsRef<Path>>(
+    path: P,
+    words: &mut HashMap<String, HistoryEntry>,
+    pairs: &mut UserPairs,
+    new_words: &mut HashMap<String, NewWord>,
+    forgotten: &mut Forgotten,
+    english: &mut HashMap<String, EnglishWord>,
+    key_picks: &mut KeyPicks,
+    rollbacks: &mut HashMap<String, HistoryEntry>,
+    corrections: &mut Corrections,
+) -> Result<usize> {
+    let path = path.as_ref();
+    let (lines, _bad) = crate::fsutil::read_lines_lossy(path)
+        .with_context(|| format!("读取 {}", path.display()))?;
+    let mut loaded = 0usize;
+    let parse_entry = |count: &str, last: &str| -> Option<HistoryEntry> {
+        let count: f64 = count.parse().ok()?;
+        (count.is_finite() && count >= 0.0).then_some(())?;
+        Some(HistoryEntry {
+            count,
+            last_used_ms: last.parse().ok()?,
+        })
+    };
+    for line in &lines {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        match parts.as_slice() {
+            ["w", word, count, last] if !word.is_empty() && !plain_ascii(word) => {
+                if let Some(e) = parse_entry(count, last) {
+                    let newer = words
+                        .get(*word)
+                        .map_or(true, |old| e.last_used_ms > old.last_used_ms);
+                    if newer {
+                        words.insert((*word).to_string(), e);
+                    }
+                    loaded += 1;
+                }
+            }
+            ["p", prev, cur, count, last]
+                if !prev.is_empty()
+                    && !cur.is_empty()
+                    && !plain_ascii(prev)
+                    && !plain_ascii(cur) =>
+            {
+                if let Some(e) = parse_entry(count, last) {
+                    let newer = pairs
+                        .get(prev, cur)
+                        .map_or(true, |old| e.last_used_ms > old.last_used_ms);
+                    if newer {
+                        pairs.insert((*prev).to_string(), (*cur).to_string(), e);
+                    }
+                    loaded += 1;
+                }
+            }
+            ["n", word, pinyin, at] if !word.is_empty() && !pinyin.is_empty() => {
+                if let Ok(at_ms) = at.parse() {
+                    let new = NewWord {
+                        pinyin: (*pinyin).to_string(),
+                        at_ms,
+                    };
+                    new_words.entry((*word).to_string()).or_insert(new);
+                    loaded += 1;
+                }
+            }
+            ["f", word, at] if !word.is_empty() => {
+                if let Ok(at) = at.parse::<u64>() {
+                    let slot = forgotten.entry((*word).to_string()).or_insert(at);
+                    *slot = (*slot).max(at);
+                    loaded += 1;
+                }
+            }
+            ["e", word, count, last, learned] => {
+                let Some(key) = english_word_key(word) else {
+                    continue;
+                };
+                let learned = match *learned {
+                    "1" => true,
+                    "0" => false,
+                    _ => continue,
+                };
+                if let Some(entry) = parse_entry(count, last) {
+                    let slot = english.entry(key).or_insert_with(|| EnglishWord {
+                        text: (*word).to_string(),
+                        entry,
+                        learned,
+                    });
+                    if entry.last_used_ms > slot.entry.last_used_ms {
+                        slot.text = (*word).to_string();
+                        slot.entry = entry;
+                        slot.learned = learned;
+                    } else if entry.last_used_ms == slot.entry.last_used_ms {
+                        slot.learned |= learned;
+                    }
+                    loaded += 1;
+                }
+            }
+            ["k", input, word, count, last] if !word.is_empty() && !plain_ascii(word) => {
+                if let (Some(key), Some(e)) = (normalize_pick_key(input), parse_entry(count, last))
+                {
+                    let newer = key_picks
+                        .get(&key, word)
+                        .map_or(true, |old| e.last_used_ms > old.last_used_ms);
+                    if newer {
+                        key_picks.set(&key, word, Some(e));
+                    }
+                    loaded += 1;
+                }
+            }
+            ["r", word, count, last] if !word.is_empty() && !plain_ascii(word) => {
+                if let Some(e) = parse_entry(count, last) {
+                    let newer = rollbacks
+                        .get(*word)
+                        .map_or(true, |old| e.last_used_ms > old.last_used_ms);
+                    if newer {
+                        rollbacks.insert((*word).to_string(), e);
+                    }
+                    loaded += 1;
+                }
+            }
+            ["c", wrong, right, count, last]
+                if !wrong.is_empty()
+                    && !right.is_empty()
+                    && wrong != right
+                    && !plain_ascii(wrong)
+                    && !plain_ascii(right) =>
+            {
+                if let Some(e) = parse_entry(count, last) {
+                    let newer = corrections
+                        .get(wrong, right)
+                        .map_or(true, |old| e.last_used_ms > old.last_used_ms);
+                    if newer {
+                        corrections.set(wrong, right, Some(e));
+                    }
+                    loaded += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    english.retain(|key, word| {
+        let at = forgotten.get(&word.text).or_else(|| forgotten.get(key.as_str()));
+        at.map_or(true, |at| word.entry.last_used_ms > *at)
+    });
+    if !forgotten.is_empty() {
+        let before = |word: &str, ms: u64| forgotten.get(word).is_some_and(|at| ms <= *at);
+        key_picks.retain(|_, word, e| !before(base_word(word), e.last_used_ms));
+        rollbacks.retain(|word, e| !before(base_word(word), e.last_used_ms));
+        corrections.retain(|wrong, right, e| {
+            !before(base_word(wrong), e.last_used_ms) && !before(base_word(right), e.last_used_ms)
+        });
+    }
     apply_forgotten(forgotten, words, pairs, new_words);
     Ok(loaded)
 }

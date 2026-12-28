@@ -145,7 +145,8 @@ impl Default for FeatureWeights {
             // 实测逐词带上文 top1：2.0 → 86.1%，1.0 → 88.6%，0.5 → 88.4%
             // （tools/tune_weights.py 在评测集上自动调的，2026-11-17，见 docs/ENGINE.md「排序参数」）：原来是 1.0
             context_bigram_score: 1.5,
-            user_word_rollback_score: 0.8,
+            // 回滚分 >= 0，表示用户词被连续跳过或退格拒绝的惩罚强度
+            user_word_rollback_score: -1.5,
             // 这一项已经计入 path.score，再叠加就是重复计权
             lm_score_with_previous_txt: 0.0,
             // （tools/tune_weights.py 在评测集上自动调的，2026-11-17，见 docs/ENGINE.md「排序参数」）。单独调它时（别的参数是原来的值）0.5 最好；

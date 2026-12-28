@@ -65,13 +65,17 @@ fn eval_learn_cycle(data_dir: &Path) -> (usize, usize, Vec<String>) {
     let mut passed = 0usize;
     let mut total = 0usize;
     let mut details = Vec::new();
-    let t0 = 1_700_000_000_000u64;
+    let t0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1_700_000_000_000)
+        .saturating_sub(1_000_000);
 
     // 1. 简拼选词记忆：输入 xzy 明确选「先这样」（未学前不在前 5），再次打 xzy 应直接排第 1
     {
         total += 1;
         let engine = load_runtime_engine(data_dir, true);
-        let cands = engine.input("xzy");
+        let cands = engine.input_at("xzy", t0);
         let target = cands.iter().find(|c| c.text == "先这样").cloned();
         let ok = if let Some(c) = target {
             engine.record_selection_with_pinyin_at(&c.text, Some(&c.pinyin), t0);

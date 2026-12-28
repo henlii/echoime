@@ -156,6 +156,10 @@ const ENGLISH_AUTO_LEARN_THRESHOLD: f64 = 1.0;
 const ENGLISH_SHORT_OR_PINYIN_LEARN_THRESHOLD: f64 = 1.5;
 /// 退格即时负反馈的有效窗口（90 秒）：刚上屏即被退格删掉的候选在此窗口内重打同一编码时降权。
 const BACKSPACE_DEMOTE_TTL_MS: u64 = 90_000;
+/// 退格删词后关联后续改选为持久化纠偏对的时间窗口（30 秒）。
+const CORRECTION_WINDOW_MS: u64 = 30_000;
+/// 最近一次查询快照有效期（60 秒），用于自动绑定简拼选词键和检测跳过首候选。
+const SNAPSHOT_TTL_MS: u64 = 60_000;
 /// 会话级短期话题词缓存上限（仅内存，不落盘）。
 const SESSION_TOPIC_CAP: usize = 28;
 
@@ -290,7 +294,7 @@ impl Default for EngineConfig {
             english_candidate: true,
             traditional: false,
             auto_learn: true,
-            auto_learn_threshold: 3,
+            auto_learn_threshold: 2,
             typo_correction: true,
             prefix_candidates: 16,
             more_candidates: true,
@@ -366,6 +370,16 @@ pub struct Engine {
     spatial_keys: RwLock<Vec<Vec<(u8, u16)>>>,
     /// 退格即时负反馈：刚上屏即被退格撤销的候选，在短期内重打同一编码时自动降权。
     recent_demoted: RwLock<HashMap<String, (String, u64)>>,
+    /// 输入键选词映射（`k` 行）：简拼/前缀补全/T9 明确点选过的词下次优先置顶。
+    key_picks: RwLock<learn::KeyPicks>,
+    /// 用户词忽略/退格回滚惩罚（`r` 行），驱动 `user_word_rollback_score` 特征。
+    rollbacks: RwLock<HashMap<String, HistoryEntry>>,
+    /// 持久化退格改选纠偏对（`c` 行，`错词 -> 对词`）。
+    corrections: RwLock<learn::Corrections>,
+    /// 最近一次查询的 `(标准化输入键, 前若干中文候选词库形态, 时间戳)`，用于自动绑定键与跳过检测。
+    last_query_snapshot: RwLock<Option<(String, Vec<String>, u64)>>,
+    /// 刚发生退格拒绝的 `(输入键, 被拒词, 时间戳)`，30 秒内改选其他词即持久化为纠偏对。
+    pending_correction: RwLock<Option<(String, String, u64)>>,
     /// 会话级短期话题词缓存（仅内存，不落盘，用于增强连续聊天时的半句预测）。
     session_topics: RwLock<std::collections::VecDeque<String>>,
 }
@@ -398,6 +412,11 @@ impl Engine {
             saver: saver::Saver::default(),
             spatial_keys: RwLock::new(Vec::new()),
             recent_demoted: RwLock::new(HashMap::new()),
+            key_picks: RwLock::new(learn::KeyPicks::default()),
+            rollbacks: RwLock::new(HashMap::new()),
+            corrections: RwLock::new(learn::Corrections::default()),
+            last_query_snapshot: RwLock::new(None),
+            pending_correction: RwLock::new(None),
             session_topics: RwLock::new(std::collections::VecDeque::new()),
         }
     }
@@ -432,7 +451,60 @@ impl Engine {
             if map.len() >= 32 {
                 map.retain(|_, (_, ts)| at_ms.saturating_sub(*ts) <= BACKSPACE_DEMOTE_TTL_MS);
             }
-            map.insert(key, (plain, at_ms));
+            map.insert(key.clone(), (plain.clone(), at_ms));
+        }
+        if !plain.is_ascii() {
+            if let Ok(mut pending) = self.pending_correction.write() {
+                *pending = Some((key.clone(), plain.clone(), at_ms));
+            }
+            let mut changes = Vec::new();
+            // 仅当被拒词本来就是用户学过的词（或有键映射）时，立刻衰减其历史热度并记回滚；
+            // 未学过的系统常用单字（如「是」）偶发退格只走 90 秒临时 recent_demoted，不永久降权。
+            let mut had_learned = false;
+            if let Ok(mut history) = self.history.write() {
+                if let Some(before) = history.get(&plain).copied() {
+                    had_learned = true;
+                    let next = learn::decayed(before, at_ms) * 0.5;
+                    let after = (next >= learn::PRUNE_HEAT).then_some(HistoryEntry {
+                        count: next,
+                        last_used_ms: at_ms,
+                    });
+                    match after {
+                        Some(e) => {
+                            history.insert(plain.clone(), e);
+                        }
+                        None => {
+                            history.remove(&plain);
+                        }
+                    }
+                    changes.push(learn::Change::Word {
+                        word: plain.clone(),
+                        before: Some(before),
+                        after,
+                    });
+                }
+            }
+            if let Ok(mut kp) = self.key_picks.write() {
+                if let Some(ch) = kp.decay_word(&key, &plain, 0.35, at_ms) {
+                    had_learned = true;
+                    changes.push(ch);
+                }
+            }
+            if had_learned {
+                if let Ok(mut rb) = self.rollbacks.write() {
+                    let before = rb.get(&plain).copied();
+                    let after = learn::bumped(before, at_ms);
+                    rb.insert(plain.clone(), after);
+                    changes.push(learn::Change::Rollback {
+                        word: plain,
+                        before,
+                        after: Some(after),
+                    });
+                }
+            }
+            if !changes.is_empty() {
+                self.journal(changes);
+            }
         }
     }
 
@@ -440,6 +512,13 @@ impl Engine {
     pub fn clear_session_topics(&self) {
         if let Ok(mut q) = self.session_topics.write() {
             q.clear();
+        }
+    }
+
+    /// 清空最近一次查询快照（密码框 NO_LEARN、回车上屏明文或切换会话时调用，防止明文密码残留）。
+    pub fn clear_query_snapshot(&self) {
+        if let Ok(mut slot) = self.last_query_snapshot.write() {
+            *slot = None;
         }
     }
 
@@ -598,19 +677,38 @@ impl Engine {
 
     /// 带时间戳的 [`Engine::record_selection_with_pinyin`]。
     pub fn record_selection_with_pinyin_at(&self, word: &str, pinyin: Option<&str>, at_ms: u64) {
-        self.record_selection_reading(word, pinyin, at_ms, true);
+        self.record_selection_reading(None, word, pinyin, at_ms, true, true);
     }
 
-    pub(crate) fn record_candidate_selection(&self, word: &str, pinyin: &str) {
-        self.record_selection_reading(word, Some(pinyin), now_ms(), false);
+    /// 记录显式绑定到原始输入串（如简拼 `xzy`、混拼 `woxchifan`、T9 `582`）的选词。
+    pub fn record_selection_for_input_at(
+        &self,
+        raw_input: Option<&str>,
+        word: &str,
+        pinyin: Option<&str>,
+        at_ms: u64,
+    ) {
+        self.record_selection_reading(raw_input, word, pinyin, at_ms, false, true);
+    }
+
+    pub(crate) fn record_candidate_selection_for_input(
+        &self,
+        raw_input: &str,
+        word: &str,
+        pinyin: &str,
+    ) {
+        let raw = (!raw_input.trim().is_empty()).then_some(raw_input);
+        self.record_selection_reading(raw, word, Some(pinyin), now_ms(), false, true);
     }
 
     fn record_selection_reading(
         &self,
+        raw_input: Option<&str>,
         word: &str,
         pinyin: Option<&str>,
         at_ms: u64,
         legacy_shuangpin: bool,
+        allow_snapshot: bool,
     ) {
         let word = &self.lexicon_form(word);
         self.push_session_topic_words(word);
@@ -618,19 +716,226 @@ impl Engine {
         if let Some(reading) = pinyin.and_then(|p| learn::single_reading(word, p)) {
             self.record_reading(word, reading, at_ms);
         }
+        // 解析本次选词对应的标准化输入键（显式传入优先，其次按需匹配最近一次查询快照）
+        let snapshot = if allow_snapshot {
+            self.last_query_snapshot
+                .read()
+                .ok()
+                .and_then(|s| s.clone())
+                .filter(|(_, _, ts)| at_ms.saturating_sub(*ts) <= SNAPSHOT_TTL_MS)
+        } else {
+            None
+        };
+        let decoded_py_buf: Option<String> = pinyin
+            .filter(|p| !p.trim().is_empty())
+            .and_then(|p| {
+                if legacy_shuangpin && self.config.shuangpin && !p.trim().contains(' ') {
+                    Some(crate::shuangpin::to_full_pinyin(
+                        self.config.shuangpin_scheme,
+                        p.trim(),
+                    ))
+                } else {
+                    None
+                }
+            });
+        let normalized_pinyin: Option<&str> = match (&decoded_py_buf, pinyin.filter(|p| !p.trim().is_empty())) {
+            (Some(s), _) => Some(s.as_str()),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        };
+        let effective_raw: Option<String> = raw_input
+            .and_then(learn::normalize_pick_key)
+            .or_else(|| {
+                let (ref snap_key, ref snap_cands, _) = snapshot.as_ref()?;
+                if snap_cands.iter().any(|c| c == word)
+                    || normalized_pinyin.is_some_and(|py| raw_matches_pinyin_abbrev(snap_key, py))
+                {
+                    Some(snap_key.clone())
+                } else {
+                    None
+                }
+            });
+
+        // 判断输入键是否为「需要单独记 k 行的非完整键」：
+        // - 仅针对多字词（单字不写 k 行，避免只写不读占满配额）；
+        // - 双拼模式下若键串正好解成该词完整双拼（2 键/音节），属于常规全双拼而非简拼，不写 k 行。
+        let should_store_key_pick = |key: &str| -> bool {
+            if word.is_ascii() || word.chars().count() < 2 || key.len() < 2 {
+                return false;
+            }
+            if self.config.shuangpin {
+                let decoded = crate::shuangpin::decode(self.config.shuangpin_scheme, key);
+                if let Some(norm_py) = normalized_pinyin {
+                    let target = norm_py
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_ascii_lowercase();
+                    if decoded.iter().any(|d| d.pinyin.replace('\'', " ") == target) {
+                        return false;
+                    }
+                }
+            }
+            let joined_py = normalized_pinyin
+                .map(|p| p.split_whitespace().collect::<String>().to_ascii_lowercase());
+            let pinyin_is_jianpin = normalized_pinyin.is_some_and(|p| {
+                p.split_whitespace()
+                    .any(|s| crate::syllable::syllable_from_bytes(s.as_bytes()).is_none())
+            });
+            pinyin_is_jianpin || joined_py.as_deref() != Some(key)
+        };
+
+        // 1. 简拼/混拼/前缀补全/T9 键映射置顶
+        if let Some(ref key) = effective_raw {
+            if should_store_key_pick(key) {
+                if let Ok(mut kp) = self.key_picks.write() {
+                    if let Some(ch) = kp.learn(key, word, at_ms) {
+                        drop(kp);
+                        self.journal(vec![ch]);
+                    }
+                }
+            }
+        }
+
+        // 2. 跳过首位检测 -> 累计 `user_word_rollback_score` 回滚惩罚；当前选中的词快速减轻回滚惩罚。
+        //    注意：严格禁止在持有 rollbacks 写锁时再读 history，消除与 load_history 的 AB-BA 死锁风险。
+        if !word.is_ascii() {
+            let skipped_top0: Option<String> = snapshot.as_ref().and_then(|(snap_key, snap_cands, _)| {
+                if effective_raw.as_deref() != Some(snap_key.as_str()) {
+                    return None;
+                }
+                let top0 = snap_cands.first()?;
+                if top0 == word || top0.is_ascii() {
+                    return None;
+                }
+                let penalizable = top0.chars().count() >= 2
+                    || self.history.read().is_ok_and(|h| h.contains_key(top0));
+                penalizable.then(|| top0.clone())
+            });
+            let mut rb_changes = Vec::new();
+            if let Ok(mut rb) = self.rollbacks.write() {
+                if let Some(before) = rb.get(word.as_str()).copied() {
+                    let next = learn::decayed(before, at_ms) * 0.4;
+                    let after = (next >= learn::PRUNE_HEAT).then_some(HistoryEntry {
+                        count: next,
+                        last_used_ms: at_ms,
+                    });
+                    match after {
+                        Some(e) => {
+                            rb.insert(word.clone(), e);
+                        }
+                        None => {
+                            rb.remove(word.as_str());
+                        }
+                    }
+                    rb_changes.push(learn::Change::Rollback {
+                        word: word.clone(),
+                        before: Some(before),
+                        after,
+                    });
+                }
+                if let Some(top0) = skipped_top0 {
+                    let before = rb.get(&top0).copied();
+                    let after = learn::bumped(before, at_ms);
+                    rb.insert(top0.clone(), after);
+                    rb_changes.push(learn::Change::Rollback {
+                        word: top0,
+                        before,
+                        after: Some(after),
+                    });
+                }
+            }
+            if allow_snapshot {
+                self.clear_query_snapshot();
+            }
+            if !rb_changes.is_empty() {
+                self.journal(rb_changes);
+            }
+        }
+
+        // 3. 退格改选持久化纠偏（30 秒内退格拒绝 wrong 后针对同一编码/同音/1 处编辑距离重打改选 right）
+        if !word.is_ascii() {
+            let pending = self
+                .pending_correction
+                .write()
+                .ok()
+                .and_then(|mut slot| {
+                    let matched = slot.as_ref().is_some_and(|(pkey, wrong, ts)| {
+                        if at_ms.saturating_sub(*ts) > CORRECTION_WINDOW_MS || wrong == word {
+                            return false;
+                        }
+                        let exact_or_abbrev = effective_raw.as_deref() == Some(pkey.as_str())
+                            || normalized_pinyin
+                                .is_some_and(|py| raw_matches_pinyin_abbrev(pkey, py));
+                        let typo_retype = effective_raw.as_deref().is_some_and(|k| {
+                            wrong.chars().count() == word.chars().count()
+                                && edit_distance_le_1(k, pkey)
+                        });
+                        exact_or_abbrev || typo_retype
+                    });
+                    if matched {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                });
+            if let Some((pkey, wrong, _)) = pending {
+                let mut corr_changes = Vec::new();
+                if let Ok(mut corr) = self.corrections.write() {
+                    corr_changes.extend(corr.learn(&wrong, word, at_ms));
+                }
+                if let Ok(mut rb) = self.rollbacks.write() {
+                    let before = rb.get(&wrong).copied();
+                    let after = learn::bumped(before, at_ms);
+                    rb.insert(wrong.clone(), after);
+                    corr_changes.push(learn::Change::Rollback {
+                        word: wrong.clone(),
+                        before,
+                        after: Some(after),
+                    });
+                }
+                // 确保改选后的正确词热度至少压过错词，避免下次仍被错词旧热度反压
+                if let Ok(mut history) = self.history.write() {
+                    let wrong_heat = history
+                        .get(&wrong)
+                        .map_or(0.0, |e| learn::decayed(*e, at_ms));
+                    let cur = history.get(word.as_str()).copied();
+                    let cur_heat = cur.map_or(0.0, |e| learn::decayed(e, at_ms));
+                    let target_heat = (wrong_heat + 1.0).max(cur_heat);
+                    if target_heat > cur_heat + 1e-6 {
+                        let after = HistoryEntry {
+                            count: target_heat,
+                            last_used_ms: at_ms,
+                        };
+                        history.insert(word.clone(), after);
+                        corr_changes.push(learn::Change::Word {
+                            word: word.clone(),
+                            before: cur,
+                            after: Some(after),
+                        });
+                    }
+                }
+                // 仅当 pkey 确实与当前改选词的读音匹配时，才把该词绑定到 pkey 的 k 行
+                let pkey_matches_word = effective_raw.as_deref() == Some(pkey.as_str())
+                    || normalized_pinyin.is_some_and(|py| raw_matches_pinyin_abbrev(&pkey, py));
+                if pkey_matches_word && should_store_key_pick(&pkey) {
+                    if let Ok(mut kp) = self.key_picks.write() {
+                        if let Some(ch) = kp.learn(&pkey, word, at_ms) {
+                            corr_changes.push(ch);
+                        }
+                    }
+                }
+                if !corr_changes.is_empty() {
+                    self.journal(corr_changes);
+                }
+            }
+        }
+
         if !self.config.auto_learn || word.is_empty() {
             return;
         }
-        let Some(pinyin) = pinyin.filter(|p| !p.trim().is_empty()) else {
+        let Some(pinyin) = normalized_pinyin else {
             return;
-        };
-        // 旧前端可能传双拼键串（如 vsgo）。会话传的候选读音已是全拼，xian 不能再解成 xi an。
-        let decoded;
-        let pinyin = if legacy_shuangpin && self.config.shuangpin && !pinyin.trim().contains(' ') {
-            decoded = crate::shuangpin::to_full_pinyin(self.config.shuangpin_scheme, pinyin.trim());
-            decoded.as_str()
-        } else {
-            pinyin
         };
         let threshold = f64::from(self.config.auto_learn_threshold.max(1));
         if reached(heat, threshold) {
@@ -638,6 +943,117 @@ impl Engine {
         } else if self.take_new_word(word, at_ms) {
             self.add_learned_word(word, pinyin, heat.max(threshold));
         }
+        // 4. 长句自动拆子词：从 >4 字整句中提取未收录的 2~4 字完整新词进入候选新词/用户词库
+        if word.chars().count() > COMPOSED_WORD_MAX_CHARS {
+            self.learn_sentence_subphrases(word, pinyin, at_ms);
+        }
+    }
+
+    /// 从整句上屏结果中自动拆出词库未收录的 2..=4 字完整子词（如「今天去星澜阁吃饭」中的「星澜阁」）：
+    /// 第 1 次出现记入 `new_words`（30 天有效），第 2 次在另一句或单打出现时直接收进用户词库。
+    fn learn_sentence_subphrases(&self, sentence: &str, pinyin: &str, at_ms: u64) {
+        let chars: Vec<char> = sentence.chars().collect();
+        let syls: Vec<&str> = pinyin.split_whitespace().collect();
+        if chars.len() <= COMPOSED_WORD_MAX_CHARS
+            || chars.len() != syls.len()
+            || !chars.iter().all(|c| !c.is_ascii() && c.is_alphanumeric())
+            || !syls
+                .iter()
+                .all(|s| crate::syllable::syllable_from_bytes(s.as_bytes()).is_some())
+        {
+            return;
+        }
+        // 优先贪心匹配词库中已有的多字词（2..=4 字），未覆盖到的连续单字片段视为潜在新专名/新短语
+        let n = chars.len();
+        let mut covered = vec![false; n];
+        let mut i = 0;
+        while i < n {
+            let mut matched_len = 0usize;
+            for len in (2..=4.min(n - i)).rev() {
+                let sub: String = chars[i..i + len].iter().collect();
+                let sub_py = syls[i..i + len].join(" ");
+                if self.exact_word_in_lexicon(&sub, &sub_py) {
+                    matched_len = len;
+                    break;
+                }
+            }
+            if matched_len >= 2 {
+                for slot in &mut covered[i..i + matched_len] {
+                    *slot = true;
+                }
+                i += matched_len;
+            } else {
+                i += 1;
+            }
+        }
+        let threshold = f64::from(self.config.auto_learn_threshold.max(1));
+        let mut pos = 0;
+        while pos < n {
+            if covered[pos] {
+                pos += 1;
+                continue;
+            }
+            let start = pos;
+            while pos < n && !covered[pos] {
+                pos += 1;
+            }
+            // 修剪首尾常见虚词/助词（如「今天|去|星澜阁|吃饭」去掉开头单字「去」）
+            let mut s = start;
+            let mut e = pos;
+            while s < e && is_subphrase_boundary_stop(chars[s]) {
+                s += 1;
+            }
+            while e > s && is_subphrase_boundary_stop(chars[e - 1]) {
+                e -= 1;
+            }
+            let span_len = e - s;
+            if !(2..=COMPOSED_WORD_MAX_CHARS).contains(&span_len) {
+                continue;
+            }
+            let sub_word: String = chars[s..e].iter().collect();
+            let sub_py = syls[s..e].join(" ");
+            if self.lexicon.entry(&sub_word).is_some()
+                || self.exact_word_in_lexicon(&sub_word, &sub_py)
+            {
+                continue;
+            }
+            if self.take_new_word(&sub_word, at_ms) {
+                self.add_learned_word(&sub_word, &sub_py, threshold);
+            } else if let Ok(mut new_words) = self.new_words.write() {
+                let before = new_words.get(&sub_word).cloned();
+                let after = learn::NewWord {
+                    pinyin: sub_py,
+                    at_ms,
+                };
+                new_words.insert(sub_word.clone(), after.clone());
+                drop(new_words);
+                self.journal(vec![learn::Change::NewWord {
+                    word: sub_word,
+                    before,
+                    after: Some(after),
+                }]);
+            }
+        }
+    }
+
+    fn exact_word_in_lexicon(&self, word: &str, space_pinyin: &str) -> bool {
+        let mut queries = Vec::new();
+        for s in space_pinyin.split_whitespace() {
+            let Some(syl) = crate::syllable::syllable_from_bytes(s.as_bytes()) else {
+                return false;
+            };
+            queries.push(SyllableQuery::Full {
+                id: syl.id,
+                erhua: false,
+            });
+        }
+        if queries.is_empty() {
+            return false;
+        }
+        self.lexicon
+            .lookup_common(&queries)
+            .iter()
+            .any(|e| e.word == word)
     }
 
     /// 单字另按读音记一次热度（[`learn::reading_key`]，#318）。[`Engine::record_selection_at`] 已经按字记过了。
@@ -700,9 +1116,9 @@ impl Engine {
     /// 带时间戳的 [`Engine::record_composed_word`]。
     pub fn record_composed_word_at(&self, word: &str, pinyin: &str, at_ms: u64) {
         let word = &self.lexicon_form(word);
-        // 超过四个字的多半是先选句首词、再选剩下的长句，不是要造的词：照常按次数学
+        // 超过四个字的多半是先选句首词、再选剩下的长句，不是要造的词：照常按次数学并提取子词（不借用残留查询快照）
         if word.chars().count() > COMPOSED_WORD_MAX_CHARS {
-            self.record_selection_reading(word, Some(pinyin), at_ms, false);
+            self.record_selection_reading(None, word, Some(pinyin), at_ms, false, false);
             return;
         }
         let heat = self.record_selection_at(word, at_ms);
@@ -989,6 +1405,50 @@ impl Engine {
                     None => english.remove(&key),
                 };
             }
+            learn::Change::KeyPick {
+                input,
+                word,
+                before,
+                after,
+            } => {
+                let Ok(mut kp) = self.key_picks.write() else {
+                    return false;
+                };
+                if kp.get(&input, &word) != after {
+                    return false;
+                }
+                kp.set(&input, &word, before);
+            }
+            learn::Change::Rollback {
+                word,
+                before,
+                after,
+            } => {
+                let Ok(mut rb) = self.rollbacks.write() else {
+                    return false;
+                };
+                if rb.get(&word).copied() != after {
+                    return false;
+                }
+                match before {
+                    Some(entry) => rb.insert(word, entry),
+                    None => rb.remove(&word),
+                };
+            }
+            learn::Change::Correction {
+                wrong,
+                right,
+                before,
+                after,
+            } => {
+                let Ok(mut corr) = self.corrections.write() else {
+                    return false;
+                };
+                if corr.get(&wrong, &right) != after {
+                    return false;
+                }
+                corr.set(&wrong, &right, before);
+            }
         }
         true
     }
@@ -1039,22 +1499,41 @@ impl Engine {
     pub fn save_history<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
         // 后台还排着、正在写的旧数据先写完，别等这次写好以后再盖上去
         self.saver.flush();
-        let (history, pairs, new_words, forgotten, english) = self.history_snapshot()?;
-        let text =
-            crate::learn::history_text_with(&history, &pairs, &new_words, &forgotten, &english, now_ms());
+        let (history, pairs, new_words, forgotten, english, key_picks, rollbacks, corrections) =
+            self.history_snapshot()?;
+        let text = crate::learn::history_text_v2(
+            &history,
+            &pairs,
+            &new_words,
+            &forgotten,
+            &english,
+            &key_picks,
+            &rollbacks,
+            &corrections,
+            now_ms(),
+        );
         crate::fsutil::write_atomic(path.as_ref(), text.as_bytes())
     }
 
     /// 在后台存输入习惯：这里只在锁里抄一份，排成文字、写文件（两次 fsync）在存盘的线程上做。
     /// 连着几次还没写的合并成一次。[`Engine::save_wait`] 等写完。
     pub fn save_history_async<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
-        let (history, pairs, new_words, forgotten, english) = self.history_snapshot()?;
+        let (history, pairs, new_words, forgotten, english, key_picks, rollbacks, corrections) =
+            self.history_snapshot()?;
         let now = now_ms();
         self.saver.submit(
             path.as_ref().to_path_buf(),
             Box::new(move || {
-                Ok(crate::learn::history_text_with(
-                    &history, &pairs, &new_words, &forgotten, &english, now,
+                Ok(crate::learn::history_text_v2(
+                    &history,
+                    &pairs,
+                    &new_words,
+                    &forgotten,
+                    &english,
+                    &key_picks,
+                    &rollbacks,
+                    &corrections,
+                    now,
                 ))
             }),
         );
@@ -1087,6 +1566,9 @@ impl Engine {
         HashMap<String, learn::NewWord>,
         learn::Forgotten,
         HashMap<String, learn::EnglishWord>,
+        learn::KeyPicks,
+        HashMap<String, HistoryEntry>,
+        learn::Corrections,
     )> {
         let history = self
             .history
@@ -1113,7 +1595,31 @@ impl Engine {
             .read()
             .map_err(|_| anyhow::anyhow!("english lock poisoned"))?
             .clone();
-        Ok((history, pairs, new_words, forgotten, english))
+        let key_picks = self
+            .key_picks
+            .read()
+            .map_err(|_| anyhow::anyhow!("key_picks lock poisoned"))?
+            .clone();
+        let rollbacks = self
+            .rollbacks
+            .read()
+            .map_err(|_| anyhow::anyhow!("rollbacks lock poisoned"))?
+            .clone();
+        let corrections = self
+            .corrections
+            .read()
+            .map_err(|_| anyhow::anyhow!("corrections lock poisoned"))?
+            .clone();
+        Ok((
+            history,
+            pairs,
+            new_words,
+            forgotten,
+            english,
+            key_picks,
+            rollbacks,
+            corrections,
+        ))
     }
 
     /// 读回 [`Engine::save_history`] 存的输入习惯，返回条数。
@@ -1138,15 +1644,39 @@ impl Engine {
             .user_english
             .write()
             .map_err(|_| anyhow::anyhow!("english lock poisoned"))?;
-        let n = crate::learn::load_history_with(
+        let mut key_picks = self
+            .key_picks
+            .write()
+            .map_err(|_| anyhow::anyhow!("key_picks lock poisoned"))?;
+        let mut rollbacks = self
+            .rollbacks
+            .write()
+            .map_err(|_| anyhow::anyhow!("rollbacks lock poisoned"))?;
+        let mut corrections = self
+            .corrections
+            .write()
+            .map_err(|_| anyhow::anyhow!("corrections lock poisoned"))?;
+        let n = crate::learn::load_history_v2(
             path,
             &mut history,
             &mut pairs,
             &mut new_words,
             &mut forgotten,
             &mut english,
+            &mut key_picks,
+            &mut rollbacks,
+            &mut corrections,
         )?;
-        drop((history, pairs, new_words, forgotten, english));
+        drop((
+            history,
+            pairs,
+            new_words,
+            forgotten,
+            english,
+            key_picks,
+            rollbacks,
+            corrections,
+        ));
         // 别的进程忘掉的词：用户词库里的也去掉（用户词库没有时间，按忘掉的记录来）
         self.drop_forgotten_user_words();
         Ok(n)
@@ -1436,13 +1966,17 @@ impl Engine {
     /// 按忘掉的词去掉用户词库里的（合并别的进程存的用户词库、输入习惯以后）。忘掉以后又选过的
     /// （热度的时间更晚）留着；自定义词不动。
     fn drop_forgotten_user_words(&self) {
-        let words: Vec<String> = match (self.forgotten.read(), self.history.read()) {
-            (Ok(f), Ok(history)) if !f.is_empty() => f
+        let forgotten_copy = match self.forgotten.read() {
+            Ok(f) if !f.is_empty() => f.clone(),
+            _ => return,
+        };
+        let words: Vec<String> = match self.history.read() {
+            Ok(history) => forgotten_copy
                 .iter()
                 .filter(|(w, at)| history.get(w.as_str()).map_or(true, |e| e.last_used_ms <= **at))
                 .map(|(w, _)| w.clone())
                 .collect(),
-            _ => return,
+            Err(_) => return,
         };
         for word in words {
             if !self.lexicon.is_custom(&word) {
@@ -1488,6 +2022,32 @@ impl Engine {
         if let Ok(mut pairs) = self.pairs.write() {
             forgot |= pairs.remove_word(word) > 0;
         }
+        if let Ok(mut kp) = self.key_picks.write() {
+            forgot |= kp.remove_word(word) > 0;
+        }
+        if let Ok(mut rb) = self.rollbacks.write() {
+            forgot |= rb.remove(word).is_some();
+        }
+        if let Ok(mut corr) = self.corrections.write() {
+            forgot |= corr.remove_word(word) > 0;
+        }
+        // 同步清理内存级瞬态缓存，防止 30~90 秒内旧态重新回写被遗忘的词
+        if let Ok(mut pending) = self.pending_correction.write() {
+            if pending.as_ref().is_some_and(|(_, w, _)| w == word) {
+                *pending = None;
+            }
+        }
+        if let Ok(mut demoted) = self.recent_demoted.write() {
+            demoted.retain(|_, (w, _)| w != word);
+        }
+        if let Ok(mut snap) = self.last_query_snapshot.write() {
+            if let Some((_, cands, _)) = snap.as_mut() {
+                cands.retain(|c| c != word);
+            }
+        }
+        if let Ok(mut topics) = self.session_topics.write() {
+            topics.retain(|t| t != word);
+        }
         // 记下忘掉的时间（这个进程里本来没学过也记：别的应用进程可能学过，合并时按它去掉），跟输入习惯一起存
         if let Ok(mut forgotten) = self.forgotten.write() {
             forgotten.insert(word.to_string(), now_ms());
@@ -1515,6 +2075,8 @@ impl Engine {
             || self.history.read().is_ok_and(|h| h.contains_key(word))
             || self.new_words.read().is_ok_and(|n| n.contains_key(word))
             || self.pairs.read().is_ok_and(|p| p.has_prev(word))
+            || self.key_picks.read().is_ok_and(|k| k.has_word(word))
+            || self.corrections.read().is_ok_and(|c| c.has_wrong(word))
             || learn::english_word_key(word)
                 .is_some_and(|key| self.user_english.read().is_ok_and(|e| e.contains_key(&key)))
     }
@@ -2269,6 +2831,8 @@ impl Engine {
         typos_after_typed(&mut result);
         fuzzy_after_exact_word(&mut result);
         promote_picked(&mut result);
+        self.promote_key_picks(&normalized, at_ms, &mut result);
+        self.apply_persistent_corrections(at_ms, &mut result);
         self.apply_backspace_demotions(&normalized, at_ms, &mut result);
         self.promote_custom(&mut result);
         if self.config.traditional {
@@ -2432,6 +2996,7 @@ impl Engine {
         }
         sort_candidates_by_length_desc(&mut result, raw.len(), self.config.max_candidates.max(1));
         settle_corrections(&mut result, raw.len());
+        self.record_query_snapshot(raw, &result, at_ms);
         if let Ok(mut last) = self.last_words.write() {
             last.clear();
             for c in &result {
@@ -2454,6 +3019,7 @@ impl Engine {
             self.pinyin_candidates(raw, None, None, None, at_ms)?
         };
         self.prepend_custom_codes(raw, &mut result);
+        self.record_query_snapshot(raw, &result, at_ms);
         if let Ok(mut last) = self.last_words.write() {
             last.clear();
             for c in &result {
@@ -2670,6 +3236,8 @@ impl Engine {
         typos_after_typed(&mut result);
         fuzzy_after_exact_word(&mut result);
         promote_picked(&mut result);
+        self.promote_key_picks(raw_display.unwrap_or(&normalized), at_ms, &mut result);
+        self.apply_persistent_corrections(at_ms, &mut result);
         pin_single_initial(&normalized, &mut result);
         self.apply_backspace_demotions(raw_display.unwrap_or(&normalized), at_ms, &mut result);
         self.promote_custom(&mut result);
@@ -3784,8 +4352,9 @@ impl Engine {
             };
             return Some((text, strong, false));
         }
-        // 3. 内置 english.txt（仅限长度 >= 3 且非合法拼音，或用户显式输入了大写；全小写 3 字母纯辅音仅作弱锚点）
-        if !has_digit && (len >= 3 || has_upper) {
+        // 3. 内置 english.txt（仅限长度 >= 4 且非合法拼音，或用户显式输入了大写；
+        //    常用 2~3 字母科技词已收录在 TECH_ENGLISH_WORDS，不再放行普通 3 字母词如 ann/tin/peg/rug/did/dal）
+        if !has_digit && (len >= 4 || has_upper) {
             if let Some(word) = en_dict.and_then(|m| m.get(lower_slice)) {
                 let non_pinyin = !self.is_plain_pinyin(lower_slice);
                 if non_pinyin || has_upper {
@@ -3794,7 +4363,7 @@ impl Engine {
                     } else {
                         word.clone()
                     };
-                    let strong = has_upper || len >= 4 || (len == 3 && has_vowel && non_pinyin);
+                    let strong = has_upper || len >= 5;
                     return Some((text, strong, false));
                 }
             }
@@ -3836,7 +4405,8 @@ impl Engine {
     }
 
     /// 末尾英文前缀补全锚点（仅在输入末尾触发，如 `wozaiyonggith` -> `gith` 补全为 `GitHub`）。
-    /// 全小写要求至少 4 个字母，防止 `woxiangchr`（我想吃肉）等 3 字母简拼尾巴被误补为英文；含大写时允许 3 字母触发。
+    /// 返回 `(补全词, 是否强锚点)`：只有用户已学英文、科技词表或显式大写前缀为强锚点；
+    /// 普通全小写 `english.txt` 前缀（如 `mingtiansw` 中的 `answ -> answer`）为弱锚点，不抢正常中文首位。
     fn resolve_mixed_trailing_prefix(
         &self,
         display_slice: &str,
@@ -3844,7 +4414,7 @@ impl Engine {
         at_ms: u64,
         user_en: Option<&HashMap<String, learn::EnglishWord>>,
         en_sorted: Option<&[(String, String)]>,
-    ) -> Option<String> {
+    ) -> Option<(String, bool)> {
         let len = lower_slice.len();
         if !(3..=16).contains(&len) || !lower_slice.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;
@@ -3871,7 +4441,7 @@ impl Engine {
                 }
             }
             if let Some((w, _)) = best {
-                return Some(w);
+                return Some((w, true));
             }
         }
         // 2. 科技词表前缀匹配（选最短常见词，如 gith -> GitHub、pyth -> Python）
@@ -3884,9 +4454,9 @@ impl Engine {
             }
         }
         if let Some(w) = best_tech {
-            return Some(w.to_string());
+            return Some((w.to_string(), true));
         }
-        // 3. 内置 english.txt 前缀匹配（二分查找，选最短词）
+        // 3. 内置 english.txt 前缀匹配（二分查找，选最短词；无大写时仅作弱锚点）
         if let Some(sorted) = en_sorted {
             let idx = sorted.partition_point(|(k, _)| k.as_str() < lower_slice);
             let mut best_dict: Option<&str> = None;
@@ -3899,7 +4469,7 @@ impl Engine {
                 }
             }
             if let Some(w) = best_dict {
-                return Some(w.to_string());
+                return Some((w.to_string(), has_upper));
             }
         }
         None
@@ -3944,7 +4514,13 @@ impl Engine {
             c.features.typo_count == 0.0
                 && !c.words.is_empty()
                 && c.words.iter().all(|w| w.known)
-                && c.features.full_jianpin > 0.0
+                && (c.features.full_jianpin > 0.0 || c.features.prefix_completion > 0.0)
+        });
+        let known_typo_word_top = top_chinese.is_some_and(|c| {
+            c.features.typo_count <= 1.0
+                && !c.words.is_empty()
+                && c.words.iter().all(|w| w.known)
+                && c.words.iter().any(|w| w.text.chars().count() >= 2)
         });
         let single_known_chinese_word = clean_chinese_top
             && top_chinese.is_some_and(|c| c.words.len() == 1 && c.words[0].known);
@@ -4013,17 +4589,19 @@ impl Engine {
                         .iter()
                         .any(|e| e.start == start && e.end == n && !e.is_prefix && !e.is_heuristic);
                     if !already_exact {
-                        if let Some(completed) = self.resolve_mixed_trailing_prefix(
+                        if let Some((completed, prefix_strong)) = self.resolve_mixed_trailing_prefix(
                             tail_disp, tail_lower, at_ms, user_en, en_sorted,
                         ) {
-                            anchors.push(EnEdge {
-                                start,
-                                end: n,
-                                text: completed,
-                                strong: true,
-                                is_prefix: true,
-                                is_heuristic: false,
-                            });
+                            if prefix_strong || !single_known_chinese_word {
+                                anchors.push(EnEdge {
+                                    start,
+                                    end: n,
+                                    text: completed,
+                                    strong: prefix_strong,
+                                    is_prefix: true,
+                                    is_heuristic: false,
+                                });
+                            }
                         }
                     }
                 }
@@ -4359,7 +4937,25 @@ impl Engine {
 
         let max = self.config.max_candidates.max(1);
         let top_is_strong = built[0].1;
-        let mut insert_at = if !clean_chinese_top && !(known_jianpin_top && !top_is_strong) {
+        // 弱英文锚点（如普通小写 3~4 字母 english.txt 词或普通前缀）
+        // 绝不抢占合法中文整句、混简拼或 1 处纠错整词的第 1 位；纯中文长句干净时只保留强锚点。
+        if !top_is_strong && clean_chinese_top && normalized.len() >= 10 {
+            return;
+        }
+        // 判断首选混排锚点是否为显式大写/含数字/科技词/已学英文，而非纯小写普通 english.txt 词
+        let top_has_explicit_or_tech = built[0].0.words.iter().any(|w| {
+            w.text.is_ascii()
+                && (w.text.bytes().any(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    || lookup_tech_english(&w.text.to_ascii_lowercase()).is_some()
+                    || self.user_english.read().is_ok_and(|u| {
+                        u.get(&w.text.to_ascii_lowercase())
+                            .is_some_and(|e| Self::is_learned_english_active(e, at_ms))
+                    }))
+        });
+        let protected_zh_top = clean_chinese_top || known_jianpin_top || known_typo_word_top;
+        let mut insert_at = if !protected_zh_top {
+            0
+        } else if !clean_chinese_top && top_is_strong && top_has_explicit_or_tech {
             0
         } else if top_is_strong {
             1.min(result.len())
@@ -5034,6 +5630,14 @@ impl Engine {
             })
             .unwrap_or((0.0, 0.0));
 
+        let user_word_rollback_score = self
+            .rollbacks
+            .read()
+            .ok()
+            .and_then(|rb| rb.get(&path.text).copied())
+            .map(|e| (1.0 + learn::decayed(e, at_ms)).ln() as f32)
+            .unwrap_or(0.0);
+
         let total_swaps: usize = path.words.iter().map(|w| w.swaps).sum();
         let has_abbrev = path.words.iter().any(|w| w.abbrev > 0);
         Feature {
@@ -5048,14 +5652,251 @@ impl Engine {
             history_use_count: picked,
             history_time_diff,
             history_hot_val,
+            user_word_rollback_score,
             with_context,
             context_bigram_score,
             typo_count: path.typos as f32,
             prefix_completion: (path.completion as f32).min(3.0),
             typo: if path.typos > 0 { 1.0 } else { 0.0 },
             swap_only: path.typos == 1 && total_swaps == 1,
-            // 用户词等特征还没有数据源，保持 0；NNLM 在 make_candidate 里填。
+            // 其余特征在阶段二补齐；NNLM 在 make_candidate 里填。
             ..Feature::default()
+        }
+    }
+
+    /// 记录最近一次查询的标准化输入与前若干候选（词库形态），用于自动关联简拼置顶与忽略回滚。
+    fn record_query_snapshot(&self, raw: &str, result: &[Candidate], at_ms: u64) {
+        let Some(key) = learn::normalize_pick_key(raw) else {
+            return;
+        };
+        let mut top = Vec::new();
+        for c in result {
+            if is_raw_candidate(c) {
+                continue;
+            }
+            let plain = if self.config.traditional {
+                let joined: String = c.words.iter().map(|w| w.text.as_str()).collect();
+                if joined.is_empty() {
+                    c.text.clone()
+                } else {
+                    joined
+                }
+            } else {
+                c.text.clone()
+            };
+            if !plain.is_empty() && !top.contains(&plain) {
+                top.push(plain);
+                if top.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        if let Ok(mut slot) = self.last_query_snapshot.write() {
+            *slot = Some((key, top, at_ms));
+        }
+    }
+
+    /// 将当前输入键下用户明确点选过的简拼/混拼/补全/T9 候选提升至前排（词放第 1，单字遵守次位保护）。
+    /// 若该词因词频偏低未挤进前 N 候选，直接从词库精准召回并插入，确保「学一次就记住」。
+    fn promote_key_picks(&self, raw_key: &str, at_ms: u64, candidates: &mut Vec<Candidate>) {
+        let Some(key) = learn::normalize_pick_key(raw_key) else {
+            return;
+        };
+        if key.len() < 2 {
+            return;
+        }
+        let picks = self
+            .key_picks
+            .read()
+            .ok()
+            .map(|kp| kp.words_for_key(&key, at_ms))
+            .unwrap_or_default();
+        if picks.is_empty() {
+            return;
+        }
+        let rb_penalty = |word: &str| -> f64 {
+            self.rollbacks
+                .read()
+                .ok()
+                .and_then(|rb| rb.get(word).copied())
+                .map(|e| (1.0 + learn::decayed(e, at_ms)).ln())
+                .unwrap_or(0.0)
+        };
+        // 选取扣除回滚惩罚后有效热度最高的多字词置顶
+        let mut best_word: Option<(String, f64)> = None;
+        for (word, heat) in &picks {
+            if word.chars().count() <= 1 {
+                continue;
+            }
+            let eff = (*heat - 0.85 * rb_penalty(word)).max(0.0);
+            if eff < learn::MIN_PICK_HEAT {
+                continue;
+            }
+            if best_word.as_ref().is_none_or(|(_, bh)| eff > *bh) {
+                best_word = Some((word.clone(), eff));
+            }
+        }
+        let Some((target_word, target_eff)) = best_word else {
+            return;
+        };
+        // 同维度比较：原首位是否也在「同一个 key」下被用户点选过（扣除回滚分），避免全局词频误压简拼置顶
+        let first_key_eff = candidates
+            .first()
+            .filter(|c| !is_raw_candidate(c))
+            .map(|first| {
+                let first_heat = picks
+                    .iter()
+                    .find(|(w, _)| w == &first.text)
+                    .map_or(0.0, |(_, h)| *h);
+                (first_heat - 0.85 * rb_penalty(&first.text)).max(0.0)
+            })
+            .unwrap_or(0.0);
+        // 若已在候选里直接提至首位（仅当原首位在同一 key 下热度不高于目标词）
+        if let Some(pos) = candidates
+            .iter()
+            .position(|c| !is_raw_candidate(c) && c.text == target_word)
+        {
+            if pos > 0 && first_key_eff < target_eff {
+                let c = candidates.remove(pos);
+                candidates.insert(0, c);
+                make_scores_monotonic(candidates);
+            }
+            return;
+        }
+        // 未进入当前前 N 候选（如 xzy -> 先这样）：同准入规则，从词库精准召回后插到首位
+        if first_key_eff < target_eff {
+            if let Some(mut synth) = self.synthesize_key_pick_candidate(&key, &target_word, at_ms) {
+                if let Some(first) = candidates.first() {
+                    synth.score = first.score + 0.5;
+                }
+                candidates.insert(0, synth);
+                candidates.truncate(self.config.max_candidates.max(1));
+                make_scores_monotonic(candidates);
+            }
+        }
+    }
+
+    fn synthesize_key_pick_candidate(
+        &self,
+        key: &str,
+        word: &str,
+        at_ms: u64,
+    ) -> Option<Candidate> {
+        let is_t9 = key.bytes().all(|b| matches!(b, b'2'..=b'9'));
+        let mut found_py: Option<(String, f64)> = None;
+        if let Some((py, freq)) = self.lexicon.entry(word) {
+            if (is_t9 && t9_matches_pinyin(key, &py))
+                || (!is_t9 && raw_matches_pinyin_abbrev(key, &py))
+                || (self.config.shuangpin
+                    && crate::shuangpin::decode(self.config.shuangpin_scheme, key)
+                        .iter()
+                        .any(|d| raw_matches_pinyin_abbrev(&d.pinyin.replace('\'', ""), &py)))
+            {
+                found_py = Some((py, freq));
+            }
+        }
+        if found_py.is_none()
+            && !is_t9
+            && key.bytes().all(|b| b.is_ascii_lowercase())
+            && key.len() == word.chars().count()
+        {
+            let queries: Vec<SyllableQuery> = key
+                .bytes()
+                .map(|b| SyllableQuery::Jianpin { letter: b })
+                .collect();
+            for e in self.lexicon.lookup_common(&queries) {
+                if e.word == word {
+                    let py = e
+                        .keys
+                        .iter()
+                        .filter_map(|k| crate::syllable::Syllable::from_id(k.id).map(|s| s.text))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    found_py = Some((py, e.freq));
+                    break;
+                }
+            }
+        }
+        let (py, freq) = found_py?;
+        let heat = self.history_heat(word, at_ms) as f32;
+        let joined_py: String = py.split_whitespace().collect::<String>().to_ascii_lowercase();
+        let is_prefix_only = !is_t9 && joined_py.starts_with(key) && joined_py.len() > key.len();
+        let is_pure_jp = !is_t9 && !is_prefix_only && key.len() == word.chars().count();
+        Some(Candidate {
+            text: word.to_string(),
+            pinyin: py.clone(),
+            score: 0.0,
+            features: Feature {
+                coverage_score: 1.0,
+                full_jianpin: if is_pure_jp { 1.0 } else { 0.0 },
+                prefix_completion: if is_prefix_only {
+                    (joined_py.len() - key.len()).min(3) as f32
+                } else {
+                    0.0
+                },
+                history_use_count: heat,
+                history_hot_val: (1.0 + heat).ln(),
+                ..Feature::default()
+            },
+            words: vec![CandidateWord {
+                text: word.to_string(),
+                pinyin: py,
+                freq,
+                known: true,
+            }],
+            consumed: key.len(),
+        })
+    }
+
+    /// 应用持久化退格改选纠偏（`c` 行）：在 `apply_traditional` 之前执行，直接比对词库形态；
+    /// 仅当正向净热度 `heat(wrong -> right) > heat(right -> wrong)` 时把正确词提至错词之前，支持链式纠偏。
+    fn apply_persistent_corrections(&self, at_ms: u64, candidates: &mut Vec<Candidate>) {
+        if candidates.len() < 2 {
+            return;
+        }
+        let Ok(corr) = self.corrections.read() else {
+            return;
+        };
+        let mut moved = false;
+        let mut i = 0;
+        let mut guard = 0;
+        while i < candidates.len().min(10) && guard < 24 {
+            if is_raw_candidate(&candidates[i]) {
+                i += 1;
+                continue;
+            }
+            let wrong = candidates[i].text.as_str();
+            if !corr.has_wrong(wrong) {
+                i += 1;
+                continue;
+            }
+            let mut best_right: Option<(usize, f64)> = None;
+            for j in (i + 1)..candidates.len() {
+                if is_raw_candidate(&candidates[j]) {
+                    continue;
+                }
+                let right = candidates[j].text.as_str();
+                let fwd = corr.heat(wrong, right, at_ms);
+                let rev = corr.heat(right, wrong, at_ms);
+                if fwd >= learn::MIN_PICK_HEAT
+                    && fwd > rev
+                    && best_right.is_none_or(|(_, bh)| fwd - rev > bh)
+                {
+                    best_right = Some((j, fwd - rev));
+                }
+            }
+            if let Some((j, _)) = best_right {
+                let right_cand = candidates.remove(j);
+                candidates.insert(i, right_cand);
+                moved = true;
+                guard += 1;
+                // 保持 i 不前进，继续检查链式纠偏 A -> B -> C
+                continue;
+            }
+            i += 1;
+        }
+        if moved {
+            make_scores_monotonic(candidates);
         }
     }
 }
@@ -5781,9 +6622,9 @@ fn pin_single_initial(input: &str, candidates: &mut Vec<Candidate>) {
 /// 误选一次的词一个月以后就不再一直顶在前面。
 fn promote_picked(candidates: &mut Vec<Candidate>) {
     let single = |c: &Candidate| c.text.chars().count() <= 1;
-    let heat = |c: &Candidate| c.features.history_use_count;
+    let heat = |c: &Candidate| effective_pick_heat(c);
     let mut changed = false;
-    // 词和整句：选得最多的放第一（一样多时取靠前的）
+    // 词和整句：选得最多（扣除回滚惩罚后）的放第一（第一个候选被选得更多时不动）
     let best_word = candidates
         .iter()
         .enumerate()
@@ -5824,6 +6665,11 @@ fn promote_picked(candidates: &mut Vec<Candidate>) {
     }
 }
 
+/// 扣除忽略/退格回滚惩罚后的有效选词热度：长期被跳过或退格的用户词不再死占首位。
+fn effective_pick_heat(c: &Candidate) -> f32 {
+    (c.features.history_use_count - 0.85 * c.features.user_word_rollback_score).max(0.0)
+}
+
 /// [`promote_picked`]：选过的单字最多提前几个。
 const PICKED_CHARS_MAX: usize = 3;
 
@@ -5834,17 +6680,157 @@ const STRONG_PICK_HEAT: f32 = 6.0;
 /// `picked` 是最近常选的字，该排到 `first` 前面：热度到 [`STRONG_PICK_HEAT`]，而且是 `first` 的两倍以上
 /// （`first` 自己也常选时就不换，免得两个字来回跳）。误选一两次不算。
 fn strongly_picked(picked: &Candidate, first: &Candidate) -> bool {
-    let heat = picked.features.history_use_count;
-    is_picked(picked) && heat >= STRONG_PICK_HEAT && heat >= 2.0 * first.features.history_use_count.max(0.5)
+    let heat = effective_pick_heat(picked);
+    is_picked(picked)
+        && heat >= STRONG_PICK_HEAT
+        && heat >= 2.0 * effective_pick_heat(first).max(0.5)
 }
 
-/// 这个候选本身被精确选过（不是靠末词命中、纠错或补全出来的），而且热度够
+/// 这个候选本身被精确选过（不是靠末词命中、纠错或补全出来的），而且扣除回滚惩罚后热度够
 /// [`learn::MIN_PICK_HEAT`]（误选一次、过了一个月就不算）。
 fn is_picked(c: &Candidate) -> bool {
-    f64::from(c.features.history_use_count) >= learn::MIN_PICK_HEAT
+    f64::from(effective_pick_heat(c)) >= learn::MIN_PICK_HEAT
         && c.features.typo_count == 0.0
         && c.features.prefix_completion == 0.0
         && c.features.full_jianpin == 0.0
+}
+
+/// 判断用户原始键串（如 `xzy`、`woxchifan`、`shuruf`）是否匹配某词的空格分隔全拼（全拼、简拼、混简拼或前缀）。
+fn raw_matches_pinyin_abbrev(raw: &str, space_pinyin: &str) -> bool {
+    let raw = raw.trim().to_ascii_lowercase();
+    let syls: Vec<String> = space_pinyin
+        .split_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if raw.is_empty() || syls.is_empty() {
+        return false;
+    }
+    let joined: String = syls.concat();
+    if joined == raw || joined.starts_with(&raw) {
+        return true;
+    }
+    let initials: String = syls
+        .iter()
+        .filter_map(|s| s.bytes().next())
+        .map(char::from)
+        .collect();
+    if initials == raw {
+        return true;
+    }
+    // 混简拼匹配：每个音节可消耗完整音节、声母或（最后一个音节）非空前缀
+    let rb = raw.as_bytes();
+    let mut dp = vec![false; rb.len() + 1];
+    dp[0] = true;
+    for (idx, syl) in syls.iter().enumerate() {
+        let sb = syl.as_bytes();
+        let mut next = vec![false; rb.len() + 1];
+        for pos in 0..rb.len() {
+            if !dp[pos] {
+                continue;
+            }
+            if rb[pos] == sb[0] {
+                next[pos + 1] = true;
+            }
+            if rb[pos..].starts_with(sb) {
+                next[pos + sb.len()] = true;
+            }
+            if idx + 1 == syls.len() {
+                let rem = &rb[pos..];
+                if !rem.is_empty() && sb.starts_with(rem) {
+                    next[rb.len()] = true;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[rb.len()]
+}
+
+/// 两个 ASCII 键串的编辑距离（含相邻两键对调）是否不超过 1，用于识别退格后手误重打纠偏。
+fn edit_distance_le_1(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab == bb {
+        return true;
+    }
+    let la = ab.len();
+    let lb = bb.len();
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    if la == lb {
+        let mut diffs = Vec::new();
+        for i in 0..la {
+            if ab[i] != bb[i] {
+                diffs.push(i);
+                if diffs.len() > 2 {
+                    return false;
+                }
+            }
+        }
+        return diffs.len() == 1
+            || (diffs.len() == 2
+                && diffs[0] + 1 == diffs[1]
+                && ab[diffs[0]] == bb[diffs[1]]
+                && ab[diffs[1]] == bb[diffs[0]]);
+    }
+    let (short, long) = if la < lb { (ab, bb) } else { (bb, ab) };
+    let (mut i, mut j, mut skipped) = (0, 0, false);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else if !skipped {
+            skipped = true;
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// 判断 T9 数字串是否匹配空格分隔全拼的全拼数字序列或声母数字序列。
+fn t9_matches_pinyin(digits: &str, space_pinyin: &str) -> bool {
+    let letter_to_digit = |b: u8| -> Option<u8> {
+        match b {
+            b'a'..=b'c' => Some(b'2'),
+            b'd'..=b'f' => Some(b'3'),
+            b'g'..=b'i' => Some(b'4'),
+            b'j'..=b'l' => Some(b'5'),
+            b'm'..=b'o' => Some(b'6'),
+            b'p'..=b's' => Some(b'7'),
+            b't'..=b'v' => Some(b'8'),
+            b'w'..=b'z' => Some(b'9'),
+            _ => None,
+        }
+    };
+    let full_digits: String = space_pinyin
+        .bytes()
+        .filter_map(|b| letter_to_digit(b.to_ascii_lowercase()))
+        .map(char::from)
+        .collect();
+    if full_digits == digits || full_digits.starts_with(digits) {
+        return true;
+    }
+    let init_digits: String = space_pinyin
+        .split_whitespace()
+        .filter_map(|s| s.bytes().next().and_then(|b| letter_to_digit(b.to_ascii_lowercase())))
+        .map(char::from)
+        .collect();
+    init_digits == digits
+}
+
+/// 长句拆子词时的边界停用字（首尾出现这些常见虚词/单字动词时自动修剪，不把「去星澜阁」当成一个词）。
+fn is_subphrase_boundary_stop(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '地' | '得' | '了' | '着' | '过' | '吗' | '呢' | '吧' | '啊' | '呀' | '啦' | '哈'
+            | '我' | '你' | '他' | '她' | '它' | '们' | '这' | '那' | '哪' | '个' | '些'
+            | '是' | '在' | '有' | '去' | '来' | '到' | '给' | '把' | '被' | '让' | '叫'
+            | '和' | '跟' | '与' | '或' | '但' | '而' | '且' | '就' | '才' | '都' | '也'
+            | '还' | '再' | '又' | '很' | '太' | '最' | '更' | '真' | '好' | '不' | '没'
+    )
 }
 
 /// 分数改成单调递减，后面再按分数重排（繁体转换）顺序也不变。
@@ -8876,12 +9862,11 @@ mod tests {
         // 词库里没有「我特」，初始只能拿到原始串
         assert!(!e.input("wote").iter().any(|c| c.text == "我特"));
 
-        // 选不够次数不学
-        e.record_selection_with_pinyin("我特", Some("wo te"));
+        // 选不够次数不学（默认门槛 2 次）
         e.record_selection_with_pinyin("我特", Some("wo te"));
         assert!(!e.input("wote").iter().any(|c| c.text == "我特"));
 
-        // 第三次达到阈值
+        // 第二次达到默认阈值即自动入库
         e.record_selection_with_pinyin("我特", Some("wo te"));
         assert_eq!(e.user_words().len(), 1);
         assert!(
@@ -10257,5 +11242,181 @@ mod peer_learning {
         if let Some(p_comp) = spos("上") {
             assert!(p_shi < p_comp && p_lion_c < p_comp, "精确单字被补全挤到后面: {stexts:?}");
         }
+    }
+
+    #[test]
+    fn route_a_stage1_jianpin_pin_subphrase_correction_and_rollback() {
+        let make_engine = |tsv: &str| {
+            let lex = lexicon::MemoryLexicon::from_tsv_str(tsv).unwrap();
+            Engine::new(Arc::new(lex), Arc::new(lm::BigramLm::new()))
+        };
+        let mut e = make_engine(concat!(
+            "xia zhou yi\t下周一\t900000\n",
+            "xian zai you\t现在又\t800000\n",
+            "xian zhe yang\t先这样\t5000\n",
+            "shi li\t实例\t900000\n",
+            "shi li\t实力\t500000\n",
+            "jin tian\t今天\t900000\n",
+            "qu\t去\t900000\n",
+            "chi fan\t吃饭\t900000\n",
+            "zhen\t真\t900000\n",
+            "bu cuo\t不错\t900000\n",
+            "xing\t星\t500000\n",
+            "lan\t澜\t100000\n",
+            "ge\t阁\t100000\n",
+            "dian nao\t电脑\t900000\n",
+            "di\t第\t900000\n",
+            "ao\t傲\t500000\n",
+            "ming tian\t明天\t900000\n",
+            "shang wu\t上午\t900000\n",
+            "ming ti\t命题\t500000\n",
+            "mei wen ti\t没问题\t900000\n",
+            "mei\t没\t900000\n",
+        ));
+        e.set_max_candidates(20);
+        e.load_english_str("Ann\tann\nanswer\tanswer\nwent\twent\n");
+        let t0 = now_ms().saturating_sub(1_000_000);
+
+        // 1. 简拼选词置顶（模拟真实 UI 传回简拼读音 "x z y"）+ history.tsv 持久化往返
+        let before_xzy = e.input_at("xzy", t0);
+        assert_ne!(before_xzy[0].text, "先这样");
+        let chosen_xzy = before_xzy
+            .iter()
+            .find(|c| c.text == "先这样")
+            .cloned()
+            .expect("xzy 应召回先这样");
+        e.record_selection_for_input_at(
+            Some("xzy"),
+            &chosen_xzy.text,
+            Some(&chosen_xzy.pinyin),
+            t0 + 500,
+        );
+        let after_xzy = e.input_at("xzy", t0 + 1000);
+        assert_eq!(after_xzy[0].text, "先这样", "简拼选过一次应直接置顶: {after_xzy:?}");
+
+        // 1b. 简拼词位于扩展词库且初次未进入前 max_candidates：选过一次后仍应召回并置顶
+        let mut e_extra = make_engine(concat!(
+            "xia zhou yi\t下周一\t900000\n",
+            "xian zai you\t现在又\t800000\n",
+            "xiang zhe yang\t像这样\t700000\n",
+            "xian zai yao\t现在要\t600000\n",
+        ));
+        e_extra.set_max_candidates(3);
+        e_extra.lexicon().set_extra_tsv("xian zhe yang\t先这样\t30000\n");
+        let init_xzy = e_extra.input_at("xzy", t0);
+        assert!(
+            !init_xzy.iter().any(|c| c.text == "先这样"),
+            "初次应不在前 3: {init_xzy:?}"
+        );
+        e_extra.record_selection_with_pinyin_at("先这样", Some("xian zhe yang"), t0 + 100);
+        let pinned_xzy = e_extra.input_at("xzy", t0 + 200);
+        assert_eq!(
+            pinned_xzy.first().map(|c| c.text.as_str()),
+            Some("先这样"),
+            "扩展词库简拼词未入前 N 时选过一次也应召回置顶: {pinned_xzy:?}"
+        );
+
+        // 2. 长句自动拆出未登录 3 字子词（星澜阁），第二次出现自动进用户词库
+        e.record_selection_with_pinyin_at(
+            "今天去星澜阁吃饭",
+            Some("jin tian qu xing lan ge chi fan"),
+            t0 + 2000,
+        );
+        assert!(e.is_new_word("星澜阁"), "长句首次出现应将「星澜阁」记为候选新词");
+        e.record_selection_with_pinyin_at(
+            "星澜阁真不错",
+            Some("xing lan ge zhen bu cuo"),
+            t0 + 3000,
+        );
+        assert_eq!(
+            e.input_at("xinglange", t0 + 4000)[0].text,
+            "星澜阁",
+            "第二次在长句出现应自动入用户词库"
+        );
+
+        // 3. 退格改选持久化纠偏 + history.tsv 往返（超过 90 秒仍优先正确词）
+        e.record_selection_with_pinyin_at("实例", Some("shi li"), t0 + 5000);
+        e.record_selection_with_pinyin_at("实例", Some("shi li"), t0 + 6000);
+        e.record_backspace_rejection_at("shili", "实例", t0 + 7000);
+        e.record_selection_with_pinyin_at("实力", Some("shi li"), t0 + 8000);
+
+        let dir = std::env::temp_dir().join(format!("wowtype_stage1_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let hist = dir.join("history.tsv");
+        e.save_history(&hist).unwrap();
+        let saved = std::fs::read_to_string(&hist).unwrap();
+        assert!(saved.contains("k\txzy\t先这样\t"), "应写出 k 行: {saved}");
+        assert!(saved.contains("r\t实例\t"), "应写出 r 行: {saved}");
+        assert!(saved.contains("c\t实例\t实力\t"), "应写出 c 行: {saved}");
+
+        // 重建引擎加载历史，10 分钟后纠偏与简拼置顶均应生效
+        let mut e2 = make_engine(concat!(
+            "xia zhou yi\t下周一\t900000\n",
+            "xian zai you\t现在又\t800000\n",
+            "xian zhe yang\t先这样\t5000\n",
+            "shi li\t实例\t900000\n",
+            "shi li\t实力\t500000\n",
+        ));
+        e2.set_max_candidates(20);
+        e2.load_history(&hist).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(e2.input_at("xzy", t0 + 600_000)[0].text, "先这样");
+        assert_eq!(e2.input_at("shili", t0 + 600_000)[0].text, "实力");
+
+        // 4. 连续跳过首位用户词 -> 累计 user_word_rollback_score 并让位
+        let mut e3 = make_engine("shi li\t实例\t900000\nshi li\t实力\t500000\n");
+        e3.set_max_candidates(20);
+        e3.record_selection_with_pinyin_at("实例", Some("shi li"), t0);
+        e3.record_selection_with_pinyin_at("实例", Some("shi li"), t0 + 1000);
+        for i in 0..4 {
+            let _ = e3.input_at("shili", t0 + 5000 + i * 2000);
+            e3.record_selection_with_pinyin_at("实力", Some("shi li"), t0 + 6000 + i * 2000);
+        }
+        let after_rb = e3.input_at("shili", t0 + 20_000);
+        assert_eq!(after_rb[0].text, "实力");
+        let rb = after_rb
+            .iter()
+            .find(|c| c.text == "实例")
+            .map(|c| c.features.user_word_rollback_score)
+            .unwrap_or(0.0);
+        assert!(rb > 0.0, "被连续跳过后应有正回滚分: {rb}");
+
+        // 5. 中英混排护栏：普通小写 3 字母英文（Ann）和弱前缀（answer/went）不得劫持中文
+        let dn: Vec<String> = e.input("diannao").into_iter().map(|c| c.text).collect();
+        assert_eq!(dn[0], "电脑", "{dn:?}");
+        assert!(!dn.iter().any(|t| t.contains("Ann")), "不应拆出第Ann傲: {dn:?}");
+        assert_eq!(e.input("mingtiansw")[0].text, "明天上午");
+        assert_eq!(e.input("meiwent")[0].text, "没问题");
+
+        // 6. 审查回归：无关等长词退格改口（你好 -> 退格 -> 谢谢）不得写入脏纠偏 c/k 行
+        let mut e4 = make_engine("ni hao\t你好\t900000\nxie xie\t谢谢\t900000\nshi li\t实例\t900000\nshi li\t实力\t500000\n");
+        e4.set_max_candidates(20);
+        e4.record_backspace_rejection_at("nihao", "你好", t0);
+        e4.record_selection_for_input_at(Some("xiexie"), "谢谢", Some("xie xie"), t0 + 1000);
+        let dir4 = std::env::temp_dir().join(format!("wowtype_stage1_p0_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir4);
+        let hist4 = dir4.join("history.tsv");
+        e4.save_history(&hist4).unwrap();
+        let saved4 = std::fs::read_to_string(&hist4).unwrap();
+        let _ = std::fs::remove_dir_all(&dir4);
+        assert!(!saved4.contains("c\t你好\t谢谢"), "无关等长改口不得记脏 c 行: {saved4}");
+        assert!(!saved4.contains("k\tnihao\t谢谢"), "无关等长改口不得记脏 k 行: {saved4}");
+
+        // 7. 审查回归：互逆纠偏（实例->实力 后又反向 实力->实例）必须按新方向覆盖，不反跳
+        e4.record_backspace_rejection_at("shili", "实例", t0 + 2000);
+        e4.record_selection_for_input_at(Some("shili"), "实力", Some("shi li"), t0 + 3000);
+        assert_eq!(e4.input_at("shili", t0 + 100_000)[0].text, "实力");
+        e4.record_backspace_rejection_at("shili", "实力", t0 + 105_000);
+        e4.record_selection_for_input_at(Some("shili"), "实例", Some("shi li"), t0 + 106_000);
+        assert_eq!(e4.input_at("shili", t0 + 250_000)[0].text, "实例");
+
+        // 8. 审查回归：全局高频词（未在 xzy 键下选过）不得压死用户在 xzy 键下点选的简拼词
+        let mut e5 = make_engine("xia zhou yi\t下周一\t900000\nxian zhe yang\t先这样\t5000\n");
+        e5.set_max_candidates(20);
+        for i in 0..8 {
+            e5.record_selection_for_input_at(Some("xiazhouyi"), "下周一", Some("xia zhou yi"), t0 + i * 100);
+        }
+        e5.record_selection_for_input_at(Some("xzy"), "先这样", Some("x z y"), t0 + 5000);
+        assert_eq!(e5.input_at("xzy", t0 + 6000)[0].text, "先这样");
     }
 }

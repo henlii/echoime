@@ -7,6 +7,7 @@ package org.fcitx.fcitx5.android.input.bar.ui.idle
 import android.content.Context
 import android.os.Build
 import android.view.SurfaceControl
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -43,6 +44,17 @@ class InlineSuggestionsUi(override val ctx: Context) : Ui {
 
     private val scrollSurfaceView = ctx.view(::SurfaceView) {
         setZOrderOnTop(true)
+        holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    reparentAllScrollableViews()
+                }
+            }
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {}
+        })
     }
 
     private val scrollableContentViews = mutableListOf<InlineContentView>()
@@ -68,14 +80,17 @@ class InlineSuggestionsUi(override val ctx: Context) : Ui {
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun clearScrollView() {
-        scrollView.scrollTo(0, 0)
-        scrollView.removeAllViews()
         scrollableContentViews.forEach { v ->
-            v.surfaceControl?.let { sc ->
-                SurfaceControl.Transaction().reparent(sc, null).apply()
+            v.setSurfaceControlCallback(null)
+            v.surfaceControl?.takeIf { it.isValid }?.let { sc ->
+                SurfaceControl.Transaction().use { tx ->
+                    tx.reparent(sc, null).apply()
+                }
             }
         }
         scrollableContentViews.clear()
+        scrollView.scrollTo(0, 0)
+        scrollView.removeAllViews()
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -102,20 +117,35 @@ class InlineSuggestionsUi(override val ctx: Context) : Ui {
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
+    private fun reparentIfReady(surfaceControl: SurfaceControl) {
+        val parent = scrollSurfaceView.surfaceControl
+        if (surfaceControl.isValid && parent != null && parent.isValid) {
+            SurfaceControl.Transaction().use { tx ->
+                tx.reparent(surfaceControl, parent).apply()
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun reparentAllScrollableViews() {
+        scrollableContentViews.forEach { v ->
+            v.surfaceControl?.let { sc -> reparentIfReady(sc) }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
     fun setScrollableViews(views: List<InlineContentView?>) {
+        clearScrollView()
         val flexbox = view(::FlexboxLayout) {
             flexWrap = FlexWrap.NOWRAP
             justifyContent = JustifyContent.CENTER
         }
-        val parentSurfaceControl = scrollSurfaceView.surfaceControl
         views.forEach {
             if (it == null) return@forEach
             scrollableContentViews.add(it)
             it.setSurfaceControlCallback(object : InlineContentView.SurfaceControlCallback {
                 override fun onCreated(surfaceControl: SurfaceControl) {
-                    SurfaceControl.Transaction()
-                        .reparent(surfaceControl, parentSurfaceControl)
-                        .apply()
+                    reparentIfReady(surfaceControl)
                 }
 
                 override fun onDestroyed(surfaceControl: SurfaceControl) {}
@@ -130,5 +160,6 @@ class InlineSuggestionsUi(override val ctx: Context) : Ui {
             removeAllViews()
             add(flexbox, lParams(wrapContent, matchParent))
         }
+        reparentAllScrollableViews()
     }
 }

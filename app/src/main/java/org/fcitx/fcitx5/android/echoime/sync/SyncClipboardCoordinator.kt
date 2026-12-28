@@ -437,12 +437,45 @@ object SyncClipboardCoordinator {
         notifyAttachmentListeners(null)
     }
 
-    fun notifyLocalTextPushed(hash: String) {
+    fun beginManualPush(hash: String) {
+        val norm = normalizeHash(hash) ?: return
+        synchronized(stateLock) {
+            inFlightPushHash = norm
+            pendingForegroundClip = null
+        }
+    }
+
+    fun endManualPush(hash: String) {
+        val norm = normalizeHash(hash) ?: return
+        synchronized(stateLock) {
+            if (normalizeHash(inFlightPushHash) == norm) {
+                inFlightPushHash = null
+            }
+        }
+    }
+
+    /**
+     * 在短窗口（LOOP_GUARD_WINDOW_MS）内抑制本机刚写入文本触发后台自动重推，
+     * 不会污染持久化已同步哈希与 ETag。
+     */
+    fun suppressLocalAutoPushOnce(text: String) {
+        if (text.isEmpty()) return
+        val plainHash = SyncClipboardHash.hashText(text)
+        synchronized(stateLock) {
+            lastPulledHash = plainHash
+            lastPulledPlainTextHash = plainHash
+            lastPulledAtMs = System.currentTimeMillis()
+            pendingForegroundClip = null
+        }
+    }
+
+    fun notifyLocalTextPushed(hash: String, etag: String? = null) {
         val norm = normalizeHash(hash) ?: return
         synchronized(stateLock) {
             lastPushedHash = norm
             lastPushedAtMs = System.currentTimeMillis()
-            lastEtag = null
+            lastEtag = etag?.takeIf { it.isNotBlank() }
+            pendingForegroundClip = null
         }
         val internalPrefs = AppPrefs.getInstance().internal
         internalPrefs.lastSyncedClipboardHash.setValue(norm)
@@ -451,12 +484,13 @@ object SyncClipboardCoordinator {
         }
     }
 
-    fun notifyLocalAttachmentPushed(hash: String) {
+    fun notifyLocalAttachmentPushed(hash: String, etag: String? = null) {
         val norm = normalizeHash(hash) ?: return
         synchronized(stateLock) {
             lastPushedHash = norm
             lastPushedAtMs = System.currentTimeMillis()
-            lastEtag = null
+            lastEtag = etag?.takeIf { it.isNotBlank() }
+            pendingForegroundClip = null
         }
         val internalPrefs = AppPrefs.getInstance().internal
         internalPrefs.lastSyncedAttachmentHash.setValue(norm)

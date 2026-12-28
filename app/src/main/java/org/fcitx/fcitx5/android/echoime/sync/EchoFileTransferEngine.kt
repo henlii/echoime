@@ -1000,9 +1000,15 @@ object EchoFileTransferEngine {
         if (bytes.size.toLong() > SYNC_CLIPBOARD_MAX_BYTES) {
             return@withContext Result.failure(IllegalStateException("文本超过 10 MB 剪贴板同步上限"))
         }
-        val client = SyncClipboardClient(scConfig, EchoHttpClients.shared)
-        client.pushText(text).onSuccess { res ->
-            SyncClipboardCoordinator.notifyLocalTextPushed(res.hash)
+        val textHash = SyncClipboardHash.hashText(text)
+        SyncClipboardCoordinator.beginManualPush(textHash)
+        return@withContext try {
+            val client = SyncClipboardClient(scConfig, EchoHttpClients.clipboard)
+            client.pushText(text).onSuccess { res ->
+                SyncClipboardCoordinator.notifyLocalTextPushed(res.hash, res.etag)
+            }
+        } finally {
+            SyncClipboardCoordinator.endManualPush(textHash)
         }
     }
 
@@ -1042,17 +1048,27 @@ object EchoFileTransferEngine {
                                 IllegalStateException("文件超过 10 MB 剪贴板同步上限，请改选同步网络节点传输")
                             )
                         }
-                        val client = SyncClipboardClient(scConfig, EchoHttpClients.transfer)
-                        client.pushFile(item.safeName, item.file, item.isImage).map { res ->
-                            SyncClipboardCoordinator.notifyLocalAttachmentPushed(res.hash)
-                            TransferSendResult(
-                                channel = TransferChannel.SYNC_CLIPBOARD,
-                                targetLabel = target.displayLabel(),
-                                uploadedNames = listOf(item.safeName),
-                                totalBytes = item.size,
-                                endpoint = res.endpoint,
-                                usedBackup = res.usedBackup
+                        val fileHash = SyncClipboardHash.hashFile(item.safeName, item.file)
+                        SyncClipboardCoordinator.beginManualPush(fileHash)
+                        try {
+                            val client = SyncClipboardClient(
+                                config = scConfig,
+                                httpClient = EchoHttpClients.clipboard,
+                                transferHttpClient = EchoHttpClients.transfer
                             )
+                            client.pushFile(item.safeName, item.file, item.isImage).map { res ->
+                                SyncClipboardCoordinator.notifyLocalAttachmentPushed(res.hash, res.etag)
+                                TransferSendResult(
+                                    channel = TransferChannel.SYNC_CLIPBOARD,
+                                    targetLabel = target.displayLabel(),
+                                    uploadedNames = listOf(item.safeName),
+                                    totalBytes = item.size,
+                                    endpoint = res.endpoint,
+                                    usedBackup = res.usedBackup
+                                )
+                            }
+                        } finally {
+                            SyncClipboardCoordinator.endManualPush(fileHash)
                         }
                     } finally {
                         item.file.delete()

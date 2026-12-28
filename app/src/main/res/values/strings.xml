@@ -371,7 +371,7 @@
     <string name="space_behavior_voice_input">Voice input</string>
     <string name="voice_input_not_available">No system voice input enabled</string>
     <string name="echo_transfer">File Transfer</string>
-    <string name="echo_share_transfer_label">Send via EchoIME</string>
+    <string name="echo_share_transfer_label">Share via EchoIME</string>
     <string name="echo_bar_image_prefix">[Image]</string>
     <string name="echo_bar_file_prefix">[File]</string>
     <string name="echo_commit_image_unsupported">This input box does not accept images directly; opening File Transfer</string>

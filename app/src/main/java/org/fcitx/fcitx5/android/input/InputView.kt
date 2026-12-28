@@ -394,6 +394,11 @@ class InputView(
         return kawaiiBar.handleInlineSuggestions(response)
     }
 
+    @RequiresApi(Build.VERSION_CODES.R)
+    fun clearInlineSuggestions() {
+        kawaiiBar.clearInlineSuggestions()
+    }
+
     override fun onDetachedFromWindow() {
         echoVoice.release()
         echoPrediction.release()

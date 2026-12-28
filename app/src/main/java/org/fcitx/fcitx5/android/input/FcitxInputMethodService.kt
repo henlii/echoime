@@ -143,6 +143,9 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
 
     private var cursorUpdateIndex: Int = 0
 
+    // 仅在 inputView 尚未创建时暂存已到达的内嵌自动填充建议，待 onStartInputView 消费一次（避免重复 inflate）
+    private var pendingInlineSuggestionsResponse: Any? = null
+
     private var highlightColor: Int = DefaultHighlightColor
 
     private val prefs = AppPrefs.getInstance()
@@ -878,6 +881,12 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         // right cursor position, try to workaround this would simply introduce more bugs.
         selection.resetTo(attribute.initialSelStart, attribute.initialSelEnd)
         resetComposingState()
+        if (!restarting) {
+            pendingInlineSuggestionsResponse = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                inputView?.clearInlineSuggestions()
+            }
+        }
         val flags = CapabilityFlags.fromEditorInfo(attribute)
         capabilityFlags = flags
         // EditorInfo may change between onStartInput and onStartInputView
@@ -909,10 +918,17 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         postFcitxJob {
             focus(true)
         }
+        val pendingInline = pendingInlineSuggestionsResponse
+        pendingInlineSuggestionsResponse = null
         if (inputDeviceMgr.evaluateOnStartInputView(info, this)) {
             // because onStartInputView will always be called after onStartInput,
             // editorInfo and capFlags should be up-to-date
             inputView?.startInput(info, capabilityFlags, restarting)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && inlineSuggestions) {
+                (pendingInline as? InlineSuggestionsResponse)?.let { cached ->
+                    inputView?.handleInlineSuggestions(cached)
+                }
+            }
         } else {
             if (currentInputConnection?.monitorCursorAnchor() != true) {
                 if (!decorLocationUpdated) {
@@ -1181,8 +1197,9 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         val styleBundle = UiVersions.newStylesBuilder()
             .addStyle(style)
             .build()
+        val barHeight = dp(org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent.HEIGHT)
         val spec = InlinePresentationSpec
-            .Builder(Size(0, 0), Size(Int.MAX_VALUE, Int.MAX_VALUE))
+            .Builder(Size(dp(32), barHeight), Size(Int.MAX_VALUE, barHeight))
             .setStyle(styleBundle)
             .build()
         return InlineSuggestionsRequest.Builder(listOf(spec))
@@ -1193,12 +1210,24 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     @RequiresApi(Build.VERSION_CODES.R)
     override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
         if (!inlineSuggestions || !inputDeviceMgr.isVirtualKeyboard) return false
-        return inputView?.handleInlineSuggestions(response) == true
+        val iv = inputView
+        if (iv != null) {
+            pendingInlineSuggestionsResponse = null
+            return iv.handleInlineSuggestions(response)
+        }
+        pendingInlineSuggestionsResponse = if (response.inlineSuggestions.isEmpty()) null else response
+        return true
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         Timber.d("onFinishInputView: finishingInput=$finishingInput")
         decorLocationUpdated = false
+        if (finishingInput) {
+            pendingInlineSuggestionsResponse = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                inputView?.clearInlineSuggestions()
+            }
+        }
         inputDeviceMgr.onFinishInputView()
         currentInputConnection?.apply {
             finishComposingText()
@@ -1214,6 +1243,10 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
 
     override fun onFinishInput() {
         Timber.d("onFinishInput")
+        pendingInlineSuggestionsResponse = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            inputView?.clearInlineSuggestions()
+        }
         postFcitxJob {
             focus(false)
         }

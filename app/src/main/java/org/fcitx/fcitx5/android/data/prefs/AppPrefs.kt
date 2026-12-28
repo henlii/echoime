@@ -222,8 +222,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val toolbarShowLabels =
             switch(R.string.echo_toolbar_show_labels, "echo_toolbar_show_labels", false)
         val inlineSuggestions = switch(R.string.inline_suggestions, "inline_suggestions", true)
-        val toolbarNumRowOnPassword =
-            switch(R.string.toolbar_num_row_on_password, "toolbar_num_row_on_password", true)
         val popupOnKeyPress = switch(R.string.popup_on_key_press, "popup_on_key_press", true)
         val keepLettersUppercase = switch(
             R.string.keep_keyboard_letters_uppercase,

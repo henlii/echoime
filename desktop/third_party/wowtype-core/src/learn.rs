@@ -579,12 +579,47 @@ impl LanguageModel for LearnedLm<'_> {
         }
     }
 
+    fn score_trigram(&self, prev2: Option<&str>, prev1: Option<&str>, cur: &str) -> f64 {
+        let base = if prev1.is_none() && self.mid_sentence {
+            0.0
+        } else {
+            let effective_prev2 = match (prev2, prev1) {
+                (Some(p2), _) => Some(p2),
+                (None, Some(_)) => {
+                    if self.mid_sentence {
+                        self.start
+                    } else {
+                        Some(crate::wordlm::BOS)
+                    }
+                }
+                (None, None) => None,
+            };
+            self.base.score_trigram(effective_prev2, prev1, cur)
+        };
+        match prev1.or(self.start) {
+            Some(prev) => base + self.pairs.bonus(prev, cur, self.at_ms),
+            None => base,
+        }
+    }
+
     fn has_bigram(&self, prev: &str, cur: &str) -> bool {
         self.base.has_bigram(prev, cur) || self.pairs.get(prev, cur).is_some()
     }
 
     fn top_next(&self, prev: &str, limit: usize) -> Vec<(String, f64)> {
         self.base.top_next(prev, limit)
+    }
+
+    fn top_next_prob(&self, prev: &str, limit: usize) -> Vec<(String, f64)> {
+        self.base.top_next_prob(prev, limit)
+    }
+
+    fn top_next_trigram_only(&self, prev2: &str, prev1: &str, limit: usize) -> Vec<(String, f64)> {
+        self.base.top_next_trigram_only(prev2, prev1, limit)
+    }
+
+    fn top_next_trigram(&self, prev2: &str, prev1: &str, limit: usize) -> Vec<(String, f64)> {
+        self.base.top_next_trigram(prev2, prev1, limit)
     }
 }
 

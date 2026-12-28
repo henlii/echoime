@@ -16,6 +16,12 @@ pub trait LanguageModel: Send + Sync {
     /// 返回 ln P(cur | prev)。prev 为 None 表示句首。
     fn score(&self, prev: Option<&str>, cur: &str) -> f64;
 
+    /// 三元打分：返回 ln P(cur | prev2, prev1)。默认回退到二元 `score(prev1, cur)`。
+    fn score_trigram(&self, prev2: Option<&str>, prev1: Option<&str>, cur: &str) -> f64 {
+        let _ = prev2;
+        self.score(prev1, cur)
+    }
+
     /// 是否存在「显式」的二元组。上下文打分只认这个，
     /// 避免回退到一元概率时用错分布（例如从二元计数反推的一元）。
     fn has_bigram(&self, _prev: &str, _cur: &str) -> bool {
@@ -48,6 +54,16 @@ pub trait LanguageModel: Send + Sync {
     /// 结合后词常见度修正后的条件概率召回（用于半句话联想，避免纯 PMI 提升把常用词挤出前排）。
     fn top_next_prob(&self, prev: &str, limit: usize) -> Vec<(String, f64)> {
         self.top_next(prev, limit)
+    }
+
+    /// 仅返回显式三元表命中的后续词（不回退到二元），v1 模型或未命中时返回空。
+    fn top_next_trigram_only(&self, _prev2: &str, _prev1: &str, _limit: usize) -> Vec<(String, f64)> {
+        Vec::new()
+    }
+
+    /// 结合前两个词（prev2, prev1）的三元条件概率召回；无三元表时回退到 `top_next_prob(prev1, limit)`。
+    fn top_next_trigram(&self, _prev2: &str, prev1: &str, limit: usize) -> Vec<(String, f64)> {
+        self.top_next_prob(prev1, limit)
     }
 }
 
@@ -511,6 +527,11 @@ impl LanguageModel for MixedLm {
         (1.0 - self.weight) * self.general.score(prev, cur) + self.weight * self.domain.score(prev, cur)
     }
 
+    fn score_trigram(&self, prev2: Option<&str>, prev1: Option<&str>, cur: &str) -> f64 {
+        (1.0 - self.weight) * self.general.score_trigram(prev2, prev1, cur)
+            + self.weight * self.domain.score_trigram(prev2, prev1, cur)
+    }
+
     fn has_bigram(&self, prev: &str, cur: &str) -> bool {
         self.general.has_bigram(prev, cur) || self.domain.has_bigram(prev, cur)
     }
@@ -521,6 +542,18 @@ impl LanguageModel for MixedLm {
 
     fn top_next(&self, prev: &str, limit: usize) -> Vec<(String, f64)> {
         self.general.top_next(prev, limit)
+    }
+
+    fn top_next_prob(&self, prev: &str, limit: usize) -> Vec<(String, f64)> {
+        self.general.top_next_prob(prev, limit)
+    }
+
+    fn top_next_trigram_only(&self, prev2: &str, prev1: &str, limit: usize) -> Vec<(String, f64)> {
+        self.general.top_next_trigram_only(prev2, prev1, limit)
+    }
+
+    fn top_next_trigram(&self, prev2: &str, prev1: &str, limit: usize) -> Vec<(String, f64)> {
+        self.general.top_next_trigram(prev2, prev1, limit)
     }
 }
 

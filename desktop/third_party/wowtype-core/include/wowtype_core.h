@@ -16,7 +16,7 @@
  * 删函数或改参数含义时升主版本。外壳启动时用 wowtype_abi_version() 比对主版本。
  * 规则见 docs/ABI.md。 */
 #define WOWTYPE_ABI_VERSION_MAJOR 1
-#define WOWTYPE_ABI_VERSION_MINOR 21
+#define WOWTYPE_ABI_VERSION_MINOR 22
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +46,14 @@ int wowtype_engine_set_nnlm_rerank(WowtypeEngineHandle *engine, unsigned int lim
 
 /* 设置联想预测的 NNLM 多字束搜索最大步数（1..=4，桌面默认 4，移动端建议 2）。返回 0 成功。 */
 int wowtype_engine_set_associate_beam_depth(WowtypeEngineHandle *engine, unsigned int depth);
+
+/* 配置可选云/端自配 LLM 候选重排（ABI 1.22 起，默认关闭）。
+ * enabled=0 关闭；enabled!=0 时要求 base_url 为合法 http:// 或 https:// 地址且 model 非空，否则返回 -1（原配置不动）。
+ * timeout_ms 传 0 使用默认 200 ms（有效范围 50..=800 ms）。密码/敏感输入框须通过 Session 传入 WOWTYPE_KEY_HINT_NO_LEARN 避免外发。
+ * 返回 0 成功，-1 失败。 */
+int wowtype_engine_set_cloud_rerank(WowtypeEngineHandle *engine, int enabled,
+                                    const char *base_url, const char *model,
+                                    const char *api_key, unsigned int timeout_ms);
 
 /* 开关按错键纠错（相邻键、两键按反、多按/漏按），默认开。返回 0 成功。 */
 int wowtype_engine_set_typo_correction(WowtypeEngineHandle *engine, int on);

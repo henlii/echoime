@@ -34,6 +34,8 @@ use crate::lm::LanguageModel;
 
 pub const MAGIC: &[u8; 4] = b"WTLM";
 pub const VERSION: u32 = 1;
+/// 带紧凑三元表扩展的语言模型版本（完全向后兼容 v1 文件）。
+pub const VERSION_TRIGRAM: u32 = 2;
 pub const BOS: &str = "<s>";
 
 /// 模型里没有的词，回退分最低给到这里（自然对数）。
@@ -54,6 +56,10 @@ pub struct WordLm {
     starts: Vec<u32>,
     curs: Vec<u32>,
     scores: Vec<f32>,
+    /// v2 三元表（按 `(pair_key, cur)` 升序排列，`pair_key = (prev2 << 32) | prev1`）。v1 文件为空。
+    tri_keys: Vec<u64>,
+    tri_curs: Vec<u32>,
+    tri_scores: Vec<f32>,
     marker: Option<DataMarker>,
 }
 
@@ -78,7 +84,7 @@ impl WordLm {
             bail!("不是 WowType 词级语言模型");
         }
         let version = read_u32(r)?;
-        if version != VERSION {
+        if version != VERSION && version != VERSION_TRIGRAM {
             bail!("版本 {version} 不认识");
         }
         let n = read_u32(r)? as usize;
@@ -133,6 +139,31 @@ impl WordLm {
         if starts.last().copied() != Some(m as u32) || starts.windows(2).any(|w| w[0] > w[1]) {
             bail!("二元组索引坏了");
         }
+        let (tri_keys, tri_curs, tri_scores) = if version == VERSION_TRIGRAM {
+            let t = read_u32(r)? as usize;
+            let keys = read_u64s(r, t)?;
+            let t_curs = read_u32s(r, t)?;
+            let t_scores = read_f32s(r, t)?;
+            // 校验三元表按 (pair_key, cur) 严格升序、分数有限且词编号合法
+            if t_curs.iter().any(|&c| c as usize >= n)
+                || keys
+                    .iter()
+                    .any(|&k| ((k >> 32) as usize) >= n || ((k & 0xffff_ffff) as usize) >= n)
+            {
+                bail!("三元组词编号越界");
+            }
+            if t_scores.iter().any(|s| !s.is_finite()) {
+                bail!("三元组分数非法");
+            }
+            for i in 1..t {
+                if (keys[i - 1], t_curs[i - 1]) >= (keys[i], t_curs[i]) {
+                    bail!("三元组索引未按严格升序排列");
+                }
+            }
+            (keys, t_curs, t_scores)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         let mut rest = Vec::new();
         r.read_to_end(&mut rest)?;
         if !rest.is_empty() {
@@ -146,6 +177,9 @@ impl WordLm {
             starts,
             curs,
             scores,
+            tri_keys,
+            tri_curs,
+            tri_scores,
             marker,
         })
     }
@@ -167,6 +201,26 @@ impl WordLm {
 
     pub fn bigrams(&self) -> usize {
         self.curs.len()
+    }
+
+    pub fn trigrams(&self) -> usize {
+        self.tri_keys.len()
+    }
+
+    fn triple(&self, prev2: u32, prev1: u32, cur: u32) -> Option<f32> {
+        if self.tri_keys.is_empty() {
+            return None;
+        }
+        let key = (u64::from(prev2) << 32) | u64::from(prev1);
+        let lo = self.tri_keys.partition_point(|&k| k < key);
+        if lo >= self.tri_keys.len() || self.tri_keys[lo] != key {
+            return None;
+        }
+        let hi = lo + self.tri_keys[lo..].partition_point(|&k| k == key);
+        self.tri_curs[lo..hi]
+            .binary_search(&cur)
+            .ok()
+            .map(|off| self.tri_scores[lo + off])
     }
 
     fn pair(&self, prev: u32, cur: u32) -> Option<f32> {
@@ -214,13 +268,6 @@ impl LanguageModel for WordLm {
         let Some(p) = self.id(prev.unwrap_or(BOS)) else {
             return 0.0;
         };
-        // 当前词不在模型里（语料里太少见、被裁掉了）：按「没见过的搭配」给回退分（≤ 0），
-        // 和模型认识、但没跟 prev 搭配过的词一样。以前给 0，比回退分高，
-        // 结果模型不认识的冷僻词、错字词反而比常用词分高：
-        // fenbenglixi 首选成了「分崩离兮」，pingwenguodu 成了「平稳过度」。
-        // 不再额外罚分：实测再罚会把这类词所在的整句挤出前几名（日常句 90.6% -> 87.7%）。
-        // 回退分再设个下限 OOV_FLOOR：句首的回退分低到 −4.2，热词表里补的新词（大模型、黑神话、
-        // 永远的神）都不在模型里，30000 的词频实际只顶 450 用。
         let Some(c) = self.id(cur) else {
             return (self.backoff[p as usize] as f64).max(OOV_FLOOR);
         };
@@ -228,6 +275,80 @@ impl LanguageModel for WordLm {
             Some(s) => s as f64,
             None => self.backoff[p as usize] as f64,
         }
+    }
+
+    fn score_trigram(&self, prev2: Option<&str>, prev1: Option<&str>, cur: &str) -> f64 {
+        if !self.tri_keys.is_empty() {
+            if let (Some(p2_s), Some(p1_s)) = (prev2, prev1) {
+                if let (Some(p2), Some(p1), Some(c)) = (self.id(p2_s), self.id(p1_s), self.id(cur))
+                {
+                    if let Some(s) = self.triple(p2, p1, c) {
+                        return f64::from(s);
+                    }
+                }
+            }
+        }
+        self.score(prev1, cur)
+    }
+
+    fn top_next_trigram_only(&self, prev2: &str, prev1: &str, limit: usize) -> Vec<(String, f64)> {
+        if limit == 0 || self.tri_keys.is_empty() {
+            return Vec::new();
+        }
+        let (Some(p2), Some(p1)) = (self.id(prev2), self.id(prev1)) else {
+            return Vec::new();
+        };
+        let key = (u64::from(p2) << 32) | u64::from(p1);
+        let lo = self.tri_keys.partition_point(|&k| k < key);
+        if lo >= self.tri_keys.len() || self.tri_keys[lo] != key {
+            return Vec::new();
+        }
+        let hi = lo + self.tri_keys[lo..].partition_point(|&k| k == key);
+        // 与 top_next_prob 保持一致的出度先验量纲，避免冷僻高 PMI 词压过常用词
+        let mut tri: Vec<(u32, f64)> = (lo..hi)
+            .filter_map(|i| {
+                let cid = self.tri_curs[i];
+                if cid == 0 {
+                    return None;
+                }
+                let deg = self.starts[cid as usize + 1] - self.starts[cid as usize];
+                let score = f64::from(self.tri_scores[i])
+                    + 0.85 * (f64::from(deg) + 1.0).ln()
+                    + 0.8;
+                Some((cid, score))
+            })
+            .collect();
+        tri.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut out: Vec<(String, f64)> = Vec::with_capacity(limit.min(tri.len()));
+        for (cid, sc) in tri {
+            if let Ok(w) = std::str::from_utf8(self.word_bytes(cid as usize)) {
+                if w != BOS {
+                    out.push((w.to_string(), sc));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn top_next_trigram(&self, prev2: &str, prev1: &str, limit: usize) -> Vec<(String, f64)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut out = self.top_next_trigram_only(prev2, prev1, limit);
+        if out.len() < limit {
+            for (w, sc) in self.top_next_prob(prev1, limit) {
+                if !out.iter().any(|(ew, _)| ew == &w) {
+                    out.push((w, sc));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn knows_word(&self, word: &str) -> Option<bool> {
@@ -356,6 +477,21 @@ fn read_f32s(r: &mut impl std::io::Read, n: usize) -> Result<Vec<f32>> {
     read_words(r, n, f32::from_le_bytes)
 }
 
+fn read_u64s(r: &mut impl std::io::Read, n: usize) -> Result<Vec<u64>> {
+    let mut out = Vec::with_capacity(n.min(1 << 20));
+    let mut chunk = [0u8; 1 << 14];
+    let mut left = n;
+    while left > 0 {
+        let take = left.min(chunk.len() / 8);
+        r.read_exact(&mut chunk[..take * 8]).context("文件截断")?;
+        out.extend(chunk[..take * 8].chunks_exact(8).map(|c| {
+            u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+        }));
+        left -= take;
+    }
+    Ok(out)
+}
+
 struct Reader<'a> {
     d: &'a [u8],
     at: usize,
@@ -363,8 +499,9 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let s = self.d.get(self.at..self.at + n).context("文件截断")?;
-        self.at += n;
+        let end = self.at.checked_add(n).context("文件截断")?;
+        let s = self.d.get(self.at..end).context("文件截断")?;
+        self.at = end;
         Ok(s)
     }
     fn u32(&mut self) -> Result<u32> {
@@ -372,15 +509,23 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
     fn u32s(&mut self, n: usize) -> Result<Vec<u32>> {
-        let b = self.take(n * 4)?;
+        let bytes = n.checked_mul(4).context("文件截断")?;
+        let b = self.take(bytes)?;
         Ok(b.chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+    fn u64s(&mut self, n: usize) -> Result<Vec<u64>> {
+        let bytes = n.checked_mul(8).context("文件截断")?;
+        let b = self.take(bytes)?;
+        Ok(b.chunks_exact(8)
+            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
             .collect())
     }
 }
 
 /// 给模型文件加上（或换掉）版本标记：词表 1 号插入标记，原来 1 号及以后的词编号加一；
-/// 已经有标记时只换掉那个词。格式版本不变，0.4.0 的读取代码照样能读。
+/// 已经有标记时只换掉那个词。同时支持 v1 与 v2（带三元表）格式，原版本不变。
 pub fn set_data_marker(data: &[u8], marker: &DataMarker) -> Result<Vec<u8>> {
     let body = marker.body();
     if body.len() > 255 {
@@ -391,7 +536,7 @@ pub fn set_data_marker(data: &[u8], marker: &DataMarker) -> Result<Vec<u8>> {
         bail!("不是 WowType 词级语言模型");
     }
     let version = r.u32()?;
-    if version != VERSION {
+    if version != VERSION && version != VERSION_TRIGRAM {
         bail!("版本 {version} 不认识");
     }
     let n = r.u32()? as usize;
@@ -404,18 +549,44 @@ pub fn set_data_marker(data: &[u8], marker: &DataMarker) -> Result<Vec<u8>> {
         let len = r.take(1)?[0] as usize;
         words.push(r.take(len)?);
     }
-    let backoff = r.take(n * 4)?;
-    let starts = r.u32s(n + 1)?;
+    let backoff_bytes = n.checked_mul(4).context("词表太大")?;
+    let backoff = r.take(backoff_bytes)?;
+    let starts_len = n.checked_add(1).context("词表太大")?;
+    let starts = r.u32s(starts_len)?;
     let curs = r.u32s(m)?;
-    let scores = r.take(m * 4)?;
+    let scores_bytes = m.checked_mul(4).context("二元组数太大")?;
+    let scores = r.take(scores_bytes)?;
+    if curs.iter().any(|&c| c as usize >= n) {
+        bail!("二元组词编号越界");
+    }
+    let tri_part = if version == VERSION_TRIGRAM {
+        let t = r.u32()? as usize;
+        let t_keys = r.u64s(t)?;
+        let t_curs = r.u32s(t)?;
+        let t_scores_bytes = t.checked_mul(4).context("三元组数太大")?;
+        let t_scores = r.take(t_scores_bytes)?;
+        if t_curs.iter().any(|&c| c as usize >= n)
+            || t_keys
+                .iter()
+                .any(|&k| ((k >> 32) as usize) >= n || ((k & 0xffff_ffff) as usize) >= n)
+        {
+            bail!("三元组词编号越界");
+        }
+        Some((t, t_keys, t_curs, t_scores))
+    } else {
+        None
+    };
     if r.at != data.len() {
         bail!("文件末尾多了 {} 字节", data.len() - r.at);
     }
     let has = n > 1 && words[1].starts_with(datamark::KEY.as_bytes());
+    if !has && n >= u32::MAX as usize {
+        bail!("词表已达上限，无法插入版本标记");
+    }
 
     let mut out = Vec::with_capacity(data.len() + body.len() + 16);
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&((n + usize::from(!has)) as u32).to_le_bytes());
     out.extend_from_slice(&(m as u32).to_le_bytes());
     for (i, w) in words.iter().enumerate() {
@@ -445,6 +616,20 @@ pub fn set_data_marker(data: &[u8], marker: &DataMarker) -> Result<Vec<u8>> {
         out.extend_from_slice(&c.to_le_bytes());
     }
     out.extend_from_slice(scores);
+    if let Some((t, t_keys, t_curs, t_scores)) = tri_part {
+        out.extend_from_slice(&(t as u32).to_le_bytes());
+        let shift = |id: u32| if has || id == 0 { id } else { id + 1 };
+        for &k in &t_keys {
+            let p2 = shift((k >> 32) as u32);
+            let p1 = shift((k & 0xffff_ffff) as u32);
+            let nk = (u64::from(p2) << 32) | u64::from(p1);
+            out.extend_from_slice(&nk.to_le_bytes());
+        }
+        for &c in &t_curs {
+            out.extend_from_slice(&shift(c).to_le_bytes());
+        }
+        out.extend_from_slice(t_scores);
+    }
     Ok(out)
 }
 
@@ -487,8 +672,29 @@ impl Default for BuildConfig {
     }
 }
 
-/// 把计数写成模型文件，返回 (词数, 二元组数)。
+/// 把计数写成 v1 模型文件，返回 (字节, 词数, 二元组数)。
 pub fn build(counts: &Counts, config: BuildConfig) -> Result<(Vec<u8>, usize, usize)> {
+    let (bytes, n, m, _) = build_inner(counts, None, 0, config)?;
+    Ok((bytes, n, m))
+}
+
+/// 把一元、二元与三元计数 `(prev2, prev1, cur, count)` 写成 v2（`WTLM v2`）模型文件，
+/// 返回 `(字节, 词数, 二元组数, 三元组数)`。
+pub fn build_v2(
+    counts: &Counts,
+    trigrams: &[(u32, u32, u32, u32)],
+    max_trigrams: usize,
+    config: BuildConfig,
+) -> Result<(Vec<u8>, usize, usize, usize)> {
+    build_inner(counts, Some(trigrams), max_trigrams, config)
+}
+
+fn build_inner(
+    counts: &Counts,
+    trigrams: Option<&[(u32, u32, u32, u32)]>,
+    max_trigrams: usize,
+    config: BuildConfig,
+) -> Result<(Vec<u8>, usize, usize, usize)> {
     let n_all = counts.words.len();
     let history = &counts.history;
     let mut kept: Vec<(u64, u32)> = counts
@@ -501,11 +707,43 @@ pub fn build(counts: &Counts, config: BuildConfig) -> Result<(Vec<u8>, usize, us
         kept.select_nth_unstable_by(config.max_bigrams, |a, b| b.1.cmp(&a.1));
         kept.truncate(config.max_bigrams);
     }
+    // 先归并、过滤并确定性裁剪三元组，再据此标记词表活跃词，避免重复低频条误丢或被裁词膨胀词表
+    let kept_tri: Vec<((usize, usize, usize), u64)> = if let Some(tris) = trigrams {
+        let mut merged: std::collections::HashMap<(usize, usize, usize), u64> =
+            std::collections::HashMap::new();
+        for &(p2, p1, c, cnt) in tris {
+            let (p2, p1, c) = (p2 as usize, p1 as usize, c as usize);
+            if p2 >= n_all || p1 >= n_all || c >= n_all {
+                continue;
+            }
+            *merged.entry((p2, p1, c)).or_insert(0) += u64::from(cnt);
+        }
+        let mut kept_t: Vec<((usize, usize, usize), u64)> = merged
+            .into_iter()
+            .filter(|&(_, cnt)| cnt >= u64::from(config.min_count))
+            .collect();
+        if kept_t.len() > max_trigrams {
+            let cmp = |a: &((usize, usize, usize), u64), b: &((usize, usize, usize), u64)| {
+                b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            };
+            kept_t.select_nth_unstable_by(max_trigrams, cmp);
+            kept_t.truncate(max_trigrams);
+        }
+        kept_t
+    } else {
+        Vec::new()
+    };
+
     // 只留在搭配里出现过、或者自己够常见的词，重新编号（<s> 永远是 0）
     let mut in_pair = vec![false; n_all];
     for &(key, _) in &kept {
         in_pair[(key >> 32) as usize] = true;
         in_pair[(key & 0xffff_ffff) as usize] = true;
+    }
+    for &((p2, p1, c), _) in &kept_tri {
+        in_pair[p2] = true;
+        in_pair[p1] = true;
+        in_pair[c] = true;
     }
     let mut remap = vec![u32::MAX; n_all];
     let mut words = Vec::new();
@@ -527,12 +765,15 @@ pub fn build(counts: &Counts, config: BuildConfig) -> Result<(Vec<u8>, usize, us
 
     let mut rows: Vec<Vec<(u32, f32)>> = vec![Vec::new(); words.len()];
     let mut mass = vec![0.0f64; n_all];
+    let mut bigram_counts: std::collections::HashMap<(usize, usize), u32> =
+        std::collections::HashMap::new();
     for &(key, c) in &kept {
         let (p, q) = ((key >> 32) as usize, (key & 0xffff_ffff) as usize);
         if remap[p] == u32::MAX || remap[q] == u32::MAX {
             continue;
         }
         mass[p] += (c as f64 - config.discount).max(0.0);
+        bigram_counts.insert((p, q), c);
     }
     let lambda: Vec<f64> = (0..n_all)
         .map(|p| {
@@ -543,6 +784,15 @@ pub fn build(counts: &Counts, config: BuildConfig) -> Result<(Vec<u8>, usize, us
             }
         })
         .collect();
+    let p_bigram = |p: usize, q: usize| -> f64 {
+        let pu = p_uni(q);
+        if let Some(&c) = bigram_counts.get(&(p, q)) {
+            if history[p] > 0 {
+                return (c as f64 - config.discount).max(0.0) / history[p] as f64 + lambda[p] * pu;
+            }
+        }
+        lambda[p] * pu
+    };
     for &(key, c) in &kept {
         let (p, q) = ((key >> 32) as usize, (key & 0xffff_ffff) as usize);
         if remap[p] == u32::MAX || remap[q] == u32::MAX {
@@ -553,9 +803,15 @@ pub fn build(counts: &Counts, config: BuildConfig) -> Result<(Vec<u8>, usize, us
         let score = (prob / pu).ln().min(config.max_score);
         rows[remap[p] as usize].push((remap[q], score as f32));
     }
+
+    let version = if trigrams.is_some() {
+        VERSION_TRIGRAM
+    } else {
+        VERSION
+    };
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&(words.len() as u32).to_le_bytes());
     let m: usize = rows.iter().map(Vec::len).sum();
     out.extend_from_slice(&(m as u32).to_le_bytes());
@@ -584,7 +840,52 @@ pub fn build(counts: &Counts, config: BuildConfig) -> Result<(Vec<u8>, usize, us
             out.extend_from_slice(&s.to_le_bytes());
         }
     }
-    Ok((out, words.len(), m))
+
+    let mut t_count = 0usize;
+    if trigrams.is_some() {
+        let kept_tri: Vec<((usize, usize, usize), u64)> = kept_tri
+            .into_iter()
+            .filter(|&((p2, p1, c), _)| {
+                remap[p2] != u32::MAX && remap[p1] != u32::MAX && remap[c] != u32::MAX
+            })
+            .collect();
+        let mut pair_sum: std::collections::HashMap<(usize, usize), u64> =
+            std::collections::HashMap::new();
+        let mut pair_mass: std::collections::HashMap<(usize, usize), f64> =
+            std::collections::HashMap::new();
+        for &((p2, p1, _), cnt) in &kept_tri {
+            *pair_sum.entry((p2, p1)).or_insert(0) += cnt;
+            *pair_mass.entry((p2, p1)).or_insert(0.0) += (cnt as f64 - config.discount).max(0.0);
+        }
+        let mut tri_entries: Vec<(u64, u32, f32)> = Vec::with_capacity(kept_tri.len());
+        for ((p2, p1, c), cnt) in kept_tri {
+            let sum = *pair_sum.get(&(p2, p1)).unwrap_or(&cnt);
+            let bg_cnt = u64::from(*bigram_counts.get(&(p2, p1)).unwrap_or(&0));
+            let denom = sum.max(bg_cnt).max(1) as f64;
+            let mass_p = *pair_mass.get(&(p2, p1)).unwrap_or(&0.0);
+            let lam = (1.0 - mass_p / denom).clamp(1e-6, 1.0);
+            let p_bg = p_bigram(p1, c);
+            let p_tri = (cnt as f64 - config.discount).max(0.0) / denom + lam * p_bg;
+            let score = (p_tri / p_uni(c))
+                .ln()
+                .clamp(-config.max_score, config.max_score) as f32;
+            let pair_key = (u64::from(remap[p2]) << 32) | u64::from(remap[p1]);
+            tri_entries.push((pair_key, remap[c], score));
+        }
+        tri_entries.sort_by_key(|&(k, c, _)| (k, c));
+        t_count = tri_entries.len();
+        out.extend_from_slice(&(t_count as u32).to_le_bytes());
+        for &(k, _, _) in &tri_entries {
+            out.extend_from_slice(&k.to_le_bytes());
+        }
+        for &(_, c, _) in &tri_entries {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        for &(_, _, s) in &tri_entries {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    Ok((out, words.len(), m, t_count))
 }
 
 #[cfg(test)]
@@ -713,5 +1014,88 @@ mod tests {
         let mut longer = bytes.clone();
         longer.push(0);
         assert!(set_data_marker(&longer, &marker).is_err());
+    }
+
+    #[test]
+    fn round_trip_v2_trigram_scores_and_predict() {
+        let words: Vec<String> = ["<s>", "不好意思", "打扰", "了", "一下", "大家"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let key = |a: u64, b: u64| a << 32 | b;
+        let counts = Counts {
+            words,
+            unigram: vec![20, 20, 20, 30, 25, 40],
+            history: vec![20, 20, 20, 0, 0, 0],
+            bigram: vec![
+                (key(1, 2), 15),
+                (key(2, 5), 14), // 二元里「打扰 -> 大家」更高
+                (key(2, 3), 4),
+            ],
+        };
+        let trigrams = vec![
+            (1, 2, 3, 12), // 三元里「不好意思 打扰 -> 了」占主导
+            (1, 2, 4, 6),
+        ];
+        let (bytes, n, m, t) = build_v2(&counts, &trigrams, 100, BuildConfig::default()).unwrap();
+        assert_eq!((n, m, t), (6, 3, 2));
+        let lm = WordLm::from_bytes(&bytes).unwrap();
+        assert_eq!(lm.trigrams(), 2);
+        // 三元命中高于纯二元回退
+        assert!(
+            lm.score_trigram(Some("不好意思"), Some("打扰"), "了")
+                > lm.score(Some("打扰"), "了")
+        );
+        // 未命中的三元平滑回退到二元
+        assert_eq!(
+            lm.score_trigram(Some("不好意思"), Some("打扰"), "大家"),
+            lm.score(Some("打扰"), "大家")
+        );
+        let top = lm.top_next_trigram("不好意思", "打扰", 3);
+        assert_eq!(top[0].0, "了");
+        assert_eq!(top[1].0, "一下");
+        assert_eq!(top[2].0, "大家");
+
+        // v2 同样支持 set_data_marker 且不破坏三元表分数
+        let marker = DataMarker::new("words.lm", "2026.12.28.0", "v2 test").unwrap();
+        let marked = set_data_marker(&bytes, &marker).unwrap();
+        let lm_marked = WordLm::from_bytes(&marked).unwrap();
+        assert_eq!(lm_marked.data_marker(), Some(&marker));
+        assert_eq!(lm_marked.trigrams(), 2);
+        assert_eq!(
+            lm_marked.score_trigram(Some("不好意思"), Some("打扰"), "了"),
+            lm.score_trigram(Some("不好意思"), Some("打扰"), "了")
+        );
+        assert_eq!(
+            lm_marked.top_next_trigram("不好意思", "打扰", 3),
+            top
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_v2_trigram() {
+        let words: Vec<String> = ["<s>", "甲", "乙", "丙"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let key = |a: u64, b: u64| a << 32 | b;
+        let counts = Counts {
+            words,
+            unigram: vec![10, 10, 10, 10],
+            history: vec![10, 10, 10, 0],
+            bigram: vec![(key(1, 2), 6), (key(2, 3), 6)],
+        };
+        let (bytes, _, _, _) =
+            build_v2(&counts, &[(1, 2, 3, 5)], 10, BuildConfig::default()).unwrap();
+        // 1. 篡改三元分数为 NaN
+        let mut nan_bytes = bytes.clone();
+        let len = nan_bytes.len();
+        nan_bytes[len - 4..len].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(WordLm::from_bytes(&nan_bytes).is_err());
+
+        // 2. 篡改三元 cur 编号越界
+        let mut oob_bytes = bytes.clone();
+        oob_bytes[len - 8..len - 4].copy_from_slice(&999u32.to_le_bytes());
+        assert!(WordLm::from_bytes(&oob_bytes).is_err());
     }
 }

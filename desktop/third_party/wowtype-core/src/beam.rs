@@ -366,7 +366,11 @@ pub fn beam_search(
         for state in states {
             let parent = arena.len();
             arena.push(state);
-            let prev_text = state.word.map(|(f, i)| spans[f][i].word.text.clone());
+            let prev1_text: Option<&str> = state.word.map(|(f, i)| spans[f][i].word.text.as_str());
+            let prev2_text: Option<&str> = state
+                .parent
+                .and_then(|p| arena[p].word)
+                .map(|(f, i)| spans[f][i].word.text.as_str());
             for (idx, span) in spans[pos].iter().enumerate() {
                 let word = &span.word;
                 if state.typos + word.typos > effective_max_typos {
@@ -374,7 +378,7 @@ pub fn beam_search(
                 }
                 let (lm_raw, covered) = if word.known {
                     (
-                        lm.score(prev_text.as_deref(), &word.text),
+                        lm.score_trigram(prev2_text, prev1_text, &word.text),
                         word.syllable_count,
                     )
                 } else {

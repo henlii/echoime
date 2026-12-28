@@ -8,6 +8,7 @@ pub mod autospace;
 pub mod beam;
 pub mod calc;
 pub mod clipboard;
+pub mod cloud_rerank;
 pub mod convert;
 pub mod datamark;
 pub mod datetime;
@@ -53,6 +54,7 @@ pub mod wubi;
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -383,6 +385,12 @@ pub struct Engine {
     pending_correction: RwLock<Option<(String, String, u64)>>,
     /// 会话级短期话题词缓存（仅内存，不落盘，用于增强连续聊天时的半句预测）。
     session_topics: RwLock<std::collections::VecDeque<String>>,
+    /// 可选云/端自配 LLM 候选重排开关（原子快速路径，默认 false，零锁开销）。
+    cloud_rerank_enabled: AtomicBool,
+    /// 可选云/端自配 LLM 候选重排配置（用户自配端点与模型，默认关闭）。
+    cloud_rerank_cfg: RwLock<cloud_rerank::CloudRerankConfig>,
+    /// 可选云/端自配 LLM 候选重排客户端（带缓存与 200 ms 硬超时）。
+    cloud_reranker: cloud_rerank::CloudReranker,
 }
 
 impl Engine {
@@ -423,7 +431,28 @@ impl Engine {
             last_query_snapshot: RwLock::new(None),
             pending_correction: RwLock::new(None),
             session_topics: RwLock::new(std::collections::VecDeque::new()),
+            cloud_rerank_enabled: AtomicBool::new(false),
+            cloud_rerank_cfg: RwLock::new(cloud_rerank::CloudRerankConfig::default()),
+            cloud_reranker: cloud_rerank::CloudReranker::new(),
         }
+    }
+
+    /// 配置可选云/端自配 LLM 候选重排（默认关闭；用户主动配置 OpenAI 兼容端点后按硬超时生效）。
+    pub fn set_cloud_rerank_config(&self, cfg: cloud_rerank::CloudRerankConfig) {
+        let active = cfg.is_active();
+        if let Ok(mut slot) = self.cloud_rerank_cfg.write() {
+            *slot = cfg;
+        }
+        self.cloud_rerank_enabled.store(active, Ordering::Release);
+        self.cloud_reranker.clear_cache();
+    }
+
+    /// 读取当前可选 LLM 候选重排配置。
+    pub fn cloud_rerank_config(&self) -> cloud_rerank::CloudRerankConfig {
+        self.cloud_rerank_cfg
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// 设置当前输入的手机触屏空间备选键（每位置最多 2 个 `(小写邻键, 代价千分比)`）。
@@ -2278,11 +2307,11 @@ impl Engine {
             if wc >= 2 && before_no_punct.ends_with(word) {
                 return false;
             }
-            if ends_with_punct && wc >= 2 && !last_clause.is_empty() {
-                if last_clause == word || last_clause.starts_with(word) {
+            if !last_clause.is_empty() {
+                if wc >= 3 && last_clause.contains(word) {
                     return false;
                 }
-                if wc >= 3 && last_clause.contains(word) {
+                if ends_with_punct && wc >= 2 && (last_clause == word || last_clause.starts_with(word)) {
                     return false;
                 }
             }
@@ -2302,6 +2331,25 @@ impl Engine {
                 keys.push(tail);
             }
         }
+        // 为每个尾键提取紧邻的前置词 prev2（优先匹配词级模型已知词，用于三元 LM 预测与打分）
+        let find_prev2 = |key: &str| -> Option<String> {
+            let klen = key.chars().count();
+            if chars.len() <= klen {
+                return None;
+            }
+            let prefix_end = chars.len() - klen;
+            for n in (1..=prefix_end.min(4)).rev() {
+                let cand: String = chars[prefix_end - n..prefix_end].iter().collect();
+                if self.lm.knows_word(&cand).unwrap_or(false) {
+                    return Some(cand);
+                }
+            }
+            None
+        };
+        let key_prev2: Vec<(String, Option<String>)> = keys
+            .iter()
+            .map(|k| (k.clone(), find_prev2(k)))
+            .collect();
 
         // 收集所有匹配尾键上的用户高频搭配及其最大衰减热度
         let mut learned: Vec<String> = Vec::new();
@@ -2373,6 +2421,35 @@ impl Engine {
                 let mut raw_lm: Vec<(String, f64)> = Vec::new();
                 let mut seen_lm: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
+                // 优先召回 WTLM v2 显式三元搭配（不回退二元，避免 v1 或未命中把 1 字噪声提前灌满）+ 高频口语短语续写尾词
+                for (key, prev2) in &key_prev2 {
+                    if let Some(p2) = prev2 {
+                        for (w, sc) in self.lm.top_next_trigram_only(p2, key, 24) {
+                            let wn = w.chars().count();
+                            if wn == 0 || wn > 4 || !associable(&w) || w == *key {
+                                continue;
+                            }
+                            if !not_dup_right(&w) || !not_echo_before(&w) {
+                                continue;
+                            }
+                            if seen_lm.insert(w.clone()) {
+                                raw_lm.push((w, sc + 1.2));
+                            }
+                        }
+                    }
+                    for cont in crate::jianpin_dict::JianpinPriority::global().continuations(key) {
+                        if !associable(cont) || !not_dup_right(cont) || !not_echo_before(cont) {
+                            continue;
+                        }
+                        if let Some(first) = cont.chars().next() {
+                            if f64::from(model.next_char_logprob(&context, first))
+                                >= ASSOCIATE_MIN_LOGPROB
+                            {
+                                pool.insert(cont.clone());
+                            }
+                        }
+                    }
+                }
                 for key in &keys {
                     let key_len = key.chars().count();
                     let hits = self.lm.top_next_prob(key, ASSOCIATE_LM_PER_KEY);
@@ -2485,13 +2562,16 @@ impl Engine {
                     let forced_lp = forced_hanzi.map(|(_, lp)| lp).unwrap_or(-99.0);
 
                     if step == 1 {
-                        if *score >= -2.8
-                            && (stop_lp >= -2.5 || forced_lp < -1.1)
-                            && associable(text)
-                            && not_dup_right(text)
-                            && not_echo_before(text)
+                        let is_closing_particle = matches!(
+                            text.chars().next(),
+                            Some('了' | '吗' | '吧' | '呀' | '啊' | '呢' | '啦')
+                        );
+                        if (*score >= -2.8 && (stop_lp >= -2.5 || forced_lp < -1.1))
+                            || (is_closing_particle && *score >= -2.4)
                         {
-                            pool.insert(text.clone());
+                            if associable(text) && not_dup_right(text) && not_echo_before(text) {
+                                pool.insert(text.clone());
+                            }
                         }
                     } else {
                         let is_forced_incomplete = forced_lp > -0.7;
@@ -2619,7 +2699,7 @@ impl Engine {
                     if mine && avg_lp < -5.8 {
                         return None;
                     }
-                    let norm_l = l / n.powf(0.82);
+                    let norm_l = l / n.powf(0.65);
                     // 用户搭配改为连续热度加分而非布尔硬置顶，既优先个人习惯又不让过时误点压死高概率语境
                     let user_bonus = if mine {
                         (0.7 + 0.55 * (1.0 + user_heat).ln()).min(2.2)
@@ -2627,7 +2707,19 @@ impl Engine {
                         0.0
                     };
                     let single_penalty = if n == 1.0 && right_tokens.is_empty() {
-                        -0.55
+                        let completes_compound = !ends_with_punct
+                            && keys
+                                .iter()
+                                .filter(|k| (1..=3).contains(&k.chars().count()))
+                                .any(|k| {
+                                    let joined = format!("{k}{w}");
+                                    self.lm.knows_word(&joined).unwrap_or(false)
+                                });
+                        if l >= -1.2 || completes_compound {
+                            -0.10
+                        } else {
+                            -0.55
+                        }
                     } else {
                         0.0
                     };
@@ -2637,11 +2729,19 @@ impl Engine {
                         0.0
                     };
                     let wordlm_bonus = if !ends_with_punct {
-                        keys.iter()
-                            .filter(|k| k.chars().count() <= 3)
-                            .find(|k| self.lm.has_bigram(k, &w))
-                            .map(|k| 0.18 * self.lm.score(Some(k), &w).clamp(0.0, 4.0))
-                            .unwrap_or(0.0)
+                        key_prev2
+                            .iter()
+                            .filter(|(k, _)| k.chars().count() <= 3)
+                            .filter_map(|(k, p2)| {
+                                let has_bg = self.lm.has_bigram(k, &w);
+                                let tri_sc = self.lm.score_trigram(p2.as_deref(), Some(k), &w);
+                                if has_bg || (p2.is_some() && tri_sc > 0.0) {
+                                    Some(0.18 * tri_sc.clamp(0.0, 4.5))
+                                } else {
+                                    None
+                                }
+                            })
+                            .fold(0.0f64, f64::max)
                     } else {
                         0.0
                     };
@@ -2746,9 +2846,24 @@ impl Engine {
                 res.push(w);
             }
         }
-        for key in &keys {
+        for (key, prev2) in &key_prev2 {
             if res.len() >= limit {
                 break;
+            }
+            if let Some(p2) = prev2 {
+                for (word, _) in self.lm.top_next_trigram_only(p2, key, limit.saturating_mul(2)) {
+                    if res.len() >= limit {
+                        break;
+                    }
+                    if associable(&word)
+                        && word != *key
+                        && not_dup_right(&word)
+                        && not_echo_before(&word)
+                        && !res.contains(&word)
+                    {
+                        res.push(word);
+                    }
+                }
             }
             for (word, _) in self.predict_next(key, limit.saturating_mul(2)) {
                 if res.len() >= limit {
@@ -2761,6 +2876,23 @@ impl Engine {
                     && !res.contains(&word)
                 {
                     res.push(word);
+                }
+            }
+        }
+        for (key, _) in &key_prev2 {
+            if res.len() >= limit {
+                break;
+            }
+            for cont in crate::jianpin_dict::JianpinPriority::global().continuations(key) {
+                if res.len() >= limit {
+                    break;
+                }
+                if associable(cont)
+                    && not_dup_right(cont)
+                    && not_echo_before(cont)
+                    && !res.contains(cont)
+                {
+                    res.push(cont.clone());
                 }
             }
         }
@@ -3022,13 +3154,31 @@ impl Engine {
     }
 
     pub fn try_input_at(&self, raw: &str, at_ms: u64) -> Result<Vec<Candidate>> {
+        self.try_input_internal(raw, at_ms, true)
+    }
+
+    /// 敏感/密码输入框专用输入接口：绝不触发可选云端重排，也不保留查询快照。
+    pub fn try_input_sensitive(&self, raw: &str) -> Result<Vec<Candidate>> {
+        let res = self.try_input_internal(raw, now_ms(), false);
+        self.clear_query_snapshot();
+        res
+    }
+
+    fn try_input_internal(
+        &self,
+        raw: &str,
+        at_ms: u64,
+        allow_cloud: bool,
+    ) -> Result<Vec<Candidate>> {
         let mut result = if self.config.shuangpin {
             self.shuangpin_candidates(raw, at_ms)?
         } else {
-            self.pinyin_candidates(raw, None, None, None, at_ms)?
+            self.pinyin_candidates(raw, None, None, None, at_ms, allow_cloud)?
         };
         self.prepend_custom_codes(raw, &mut result);
-        self.record_query_snapshot(raw, &result, at_ms);
+        if allow_cloud {
+            self.record_query_snapshot(raw, &result, at_ms);
+        }
         if let Ok(mut last) = self.last_words.write() {
             last.clear();
             for c in &result {
@@ -3089,7 +3239,7 @@ impl Engine {
             if let Some(abbrev) = &abbrev {
                 // 按双拼读不通、每个键都是声母（sm）：当全拼的简拼 s'm 打，和全拼打 sm 一样
                 let mut result =
-                    self.pinyin_candidates(&abbrev.pinyin, Some(display), None, None, at_ms)?;
+                    self.pinyin_candidates(&abbrev.pinyin, Some(display), None, None, at_ms, false)?;
                 map_shuangpin_consumed(&mut result, abbrev, raw, display.len(), leading);
                 return Ok(result);
             }
@@ -3145,6 +3295,7 @@ impl Engine {
             Some(&graph),
             found,
             at_ms,
+            false,
         )?;
         map_shuangpin_consumed(&mut result, primary, raw, display.len(), leading);
         if let Some(abbrev) = abbrev.filter(|a| a.ends.len() <= SHUANGPIN_ABBREV_MAX_KEYS) {
@@ -3173,7 +3324,7 @@ impl Engine {
         };
         if !result.iter().any(known) {
             let mut front =
-                self.pinyin_candidates(&abbrev.pinyin, Some(display), None, None, at_ms)?;
+                self.pinyin_candidates(&abbrev.pinyin, Some(display), None, None, at_ms, false)?;
             map_shuangpin_consumed(&mut front, abbrev, raw, display.len(), leading);
             front.retain(|c| !result.iter().any(|r| r.text == c.text));
             result.splice(0..0, front);
@@ -3220,6 +3371,7 @@ impl Engine {
         shuangpin_graph: Option<&SyllableGraph>,
         found: Option<Vec<Candidate>>,
         at_ms: u64,
+        allow_cloud: bool,
     ) -> Result<Vec<Candidate>> {
         let display = raw.trim();
         let normalized = display.to_ascii_lowercase();
@@ -3254,6 +3406,9 @@ impl Engine {
         self.apply_backspace_demotions(raw_display.unwrap_or(&normalized), at_ms, &mut result);
         result.truncate(self.config.max_candidates.max(1));
         self.promote_custom(&mut result);
+        if allow_cloud && shuangpin_graph.is_none() && !self.config.shuangpin {
+            self.apply_cloud_rerank(&normalized, at_ms, &mut result);
+        }
         self.append_raw_candidate(raw_display.unwrap_or(display), at_ms, &mut result);
         let english_only = drop_forced_chinese(&mut result);
         if shuangpin_graph.is_none() && !self.config.shuangpin {
@@ -5803,21 +5958,72 @@ impl Engine {
         if !floor_score.is_finite() {
             return;
         }
+        let top_score = candidates
+            .iter()
+            .filter(|c| !is_raw_candidate(c))
+            .map(|c| c.score)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let top_text: Option<String> = candidates
+            .iter()
+            .find(|c| !is_raw_candidate(c))
+            .map(|c| c.text.clone());
+        let min_nnlm: f32 = candidates
+            .iter()
+            .filter(|c| !is_raw_candidate(c))
+            .map(|c| c.features.head_word_nnlm)
+            .fold(f32::INFINITY, f32::min);
+        let nnlm_enabled = self.config.nnlm_rerank > 0;
+        let nnlm_model = if nnlm_enabled {
+            self.nnlm.read().ok().and_then(|m| m.clone())
+        } else {
+            None
+        };
         let jp_pinyin: String = normalized
             .bytes()
             .map(|b| (b as char).to_string())
             .collect::<Vec<_>>()
             .join(" ");
         let mut ctx_cache: Option<String> = None;
+        let mut nnlm_ctx_top: Option<Option<(Vec<u32>, f64)>> = None;
         let mut changed = false;
         for entry in entries {
-            if let Some(cand) = candidates.iter_mut().find(|c| {
+            if let Some((idx, cand)) = candidates.iter_mut().enumerate().find(|(_, c)| {
                 !is_raw_candidate(c) && c.features.typo_count == 0.0 && c.text == entry.word
             }) {
                 let rb = cand.features.user_word_rollback_score as f64;
                 if rb <= 0.01 {
-                    // 带上下文时若原候选被负上下文分压低，叠加正向优先加成以维持合理竞争
                     cand.score += entry.boost;
+                    // 仅当开启 nnlm_rerank 且该候选确因落到截断位后吃到最差 NNLM 地板分时，
+                    // 才用真实 NNLM 相对分替换地板差值，不覆盖原有束搜索/词频差距也不重复计分。
+                    if nnlm_enabled
+                        && idx >= self.config.nnlm_rerank
+                        && min_nnlm < -0.5
+                        && (cand.features.head_word_nnlm - min_nnlm).abs() < 0.05
+                    {
+                        let ctx_trimmed = ctx_cache
+                            .get_or_insert_with(|| self.context().trim().to_string())
+                            .as_str();
+                        if !ctx_trimmed.is_empty() {
+                            if let Some(model) = &nnlm_model {
+                                let pair = nnlm_ctx_top.get_or_insert_with(|| {
+                                    let top_w = top_text.as_deref()?;
+                                    let toks = model.context_tokens(ctx_trimmed);
+                                    let top_s = f64::from(model.score_many(&toks, &[top_w])[0]);
+                                    Some((toks, top_s))
+                                });
+                                if let Some((ctx_toks, top_s)) = pair.as_ref() {
+                                    let entry_s =
+                                        f64::from(model.score_many(ctx_toks, &[entry.word])[0]);
+                                    let rel_nnlm = (entry_s - *top_s).clamp(-NNLM_FLOOR, 0.0);
+                                    let delta = rel_nnlm - f64::from(cand.features.head_word_nnlm);
+                                    if delta > 0.0 {
+                                        cand.score += 1.5 * delta;
+                                        cand.features.head_word_nnlm = rel_nnlm as f32;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     changed = true;
                 }
                 continue;
@@ -5846,8 +6052,33 @@ impl Engine {
             } else {
                 0.0
             };
-            // 以当前候选末位为基准加 boost 与正向上下文/历史分，避免低频落榜词倒挂反超原前排高频词
-            let score = floor_score - 0.1 + entry.boost + 1.5 * ctx_score.max(0.0) + 3.0 * hist_hot;
+            // 若带上下文且开启 NNLM 重排，复用已缓存的上下文与首候选分计算相对语境分；
+            // 否则以候选末位为基准加 boost，避免低频落榜词无语境倒挂反超原前排高频词。
+            let score = if nnlm_enabled && !ctx_trimmed.is_empty() && top_score.is_finite() {
+                if let Some(model) = &nnlm_model {
+                    let pair = nnlm_ctx_top.get_or_insert_with(|| {
+                        let top_w = top_text.as_deref()?;
+                        let toks = model.context_tokens(ctx_trimmed);
+                        let top_s = f64::from(model.score_many(&toks, &[top_w])[0]);
+                        Some((toks, top_s))
+                    });
+                    if let Some((ctx_toks, top_s)) = pair.as_ref() {
+                        let entry_s = f64::from(model.score_many(ctx_toks, &[entry.word])[0]);
+                        let nnlm_delta = (entry_s - *top_s).clamp(-8.0, 8.0);
+                        top_score - 1.5
+                            + entry.boost * 0.5
+                            + nnlm_delta
+                            + 1.5 * ctx_score.max(0.0)
+                            + 3.0 * hist_hot
+                    } else {
+                        floor_score - 0.1 + entry.boost + 1.5 * ctx_score.max(0.0) + 3.0 * hist_hot
+                    }
+                } else {
+                    floor_score - 0.1 + entry.boost + 1.5 * ctx_score.max(0.0) + 3.0 * hist_hot
+                }
+            } else {
+                floor_score - 0.1 + entry.boost + 1.5 * ctx_score.max(0.0) + 3.0 * hist_hot
+            };
             candidates.push(Candidate {
                 text: entry.word.to_string(),
                 pinyin: jp_pinyin.clone(),
@@ -6614,6 +6845,35 @@ fn is_exact_frequent_word(c: &Candidate) -> bool {
         && !c.features.fuzzy
 }
 
+/// 整句精确全拼保护：>=5 个合法全拼音节、全部为词库已知词、末尾词为多字词或高频虚词/单字，
+/// 且无纠错/无模糊/无补全/无全简拼。
+/// 防止长句末尾合法音节（如 `...qitale` 的 `le`）被前缀补全（`le -> lei` -> `其他类`）抢占首位，
+/// 同时不误伤合法未打全长句（如 `womenyiqiquchifa` 末尾低频单字「发」不应压过补全「吃饭」）。
+fn is_exact_full_sentence(c: &Candidate) -> bool {
+    let last_word_solid = c
+        .words
+        .last()
+        .is_some_and(|w| w.text.chars().count() >= 2 || w.freq >= 500_000.0);
+    last_word_solid
+        && c.words.len() >= 2
+        && c.words.iter().all(|w| w.known)
+        && c.features.coverage_score >= 1.0
+        && c.features.typo_count == 0.0
+        && c.features.prefix_completion == 0.0
+        && c.features.full_jianpin == 0.0
+        && !c.features.fuzzy
+        && {
+            let mut syl_count = 0usize;
+            for tok in c.pinyin.split_whitespace() {
+                if !crate::syllable::is_valid(tok) {
+                    return false;
+                }
+                syl_count += 1;
+            }
+            syl_count >= 5
+        }
+}
+
 /// 照着打的读法本身就是词库里一个够常用的词时，模糊音兜底的词排在第一个这样的词后面
 /// （`penyou`：喷油、朋友；`zuijing`：最精、最近）。
 ///
@@ -6642,14 +6902,26 @@ fn fuzzy_after_exact_word(candidates: &mut Vec<Candidate>) {
     *candidates = keep;
 }
 
-/// 打全了、整个输入正好是一个够常用的词（[`EXACT_PROTECT_MIN_FREQ`]）时，补全出来的候选都排在这些词后面。
+/// 打全了、整个输入正好是一个够常用的词（[`EXACT_PROTECT_MIN_FREQ`]）或完整全拼长句时，
+/// 补全出来的候选都排在这些精确候选后面。
 ///
 /// [`protect_exact_input`] 只认第一个这样的词：它已经排第一时什么都不挪。`fangxiangji` 第一个是「放像机」，
-/// 补全的「方向键」（jian）就一直压在同样打全了的「芳香剂」前面。补全只能「加」候选，不能抢打全了的词的位置。
+/// 补全的「方向键」（jian）就一直压在同样打全了的「芳香剂」前面。补全只能「加」候选，不能抢打全了的词或长句的位置。
 /// 用户选过的补全不挪。
 fn completions_after_exact_words(candidates: &mut Vec<Candidate>) {
-    let exact_word = is_exact_frequent_word;
-    let Some(last) = candidates.iter().rposition(exact_word) else {
+    let has_exact_word = candidates.iter().any(is_exact_frequent_word);
+    let is_exact: fn(&Candidate) -> bool = if has_exact_word {
+        is_exact_frequent_word
+    } else {
+        is_exact_full_sentence
+    };
+    // 整词保护按 rposition 保护所有同音整词；整句保护按 position 只让位于首条高质量精确整句，避免压过未打全长句
+    let anchor = if has_exact_word {
+        candidates.iter().rposition(is_exact)
+    } else {
+        candidates.iter().position(is_exact)
+    };
+    let Some(last) = anchor else {
         return;
     };
     let yields = |c: &Candidate| c.features.prefix_completion > 0.0 && c.features.history_use_count == 0.0;
@@ -6665,7 +6937,11 @@ fn completions_after_exact_words(candidates: &mut Vec<Candidate>) {
             keep.push(c);
         }
     }
-    let at = keep.iter().rposition(exact_word).map_or(keep.len(), |i| i + 1);
+    let at = if has_exact_word {
+        keep.iter().rposition(is_exact).map_or(keep.len(), |i| i + 1)
+    } else {
+        keep.iter().position(is_exact).map_or(keep.len(), |i| i + 1)
+    };
     keep.splice(at..at, moved);
     make_scores_monotonic(&mut keep);
     *candidates = keep;
@@ -6705,6 +6981,59 @@ impl Engine {
         if candidates.iter().any(custom) {
             // 稳定排序：自定义词之间、其余候选之间都保持原来的顺序
             candidates.sort_by_key(|c| !custom(c));
+        }
+    }
+
+    /// 可选云/端自配 LLM 候选重排：仅当用户主动开启且满足长度与非敏感护栏时执行，
+    /// 绝不覆盖自定义词或用户已绑定的键选词，超时即退回本地排序。
+    fn apply_cloud_rerank(&self, normalized: &str, at_ms: u64, candidates: &mut Vec<Candidate>) {
+        if !self.cloud_rerank_enabled.load(Ordering::Relaxed) || candidates.len() < 2 {
+            return;
+        }
+        let cfg = self.cloud_rerank_config();
+        if !cfg.is_active() || normalized.len() < cfg.min_pinyin_len {
+            return;
+        }
+        // 首位已是自定义词或用户显式键选置顶词时不越权覆盖
+        if self.lexicon.is_custom(&candidates[0].text) {
+            return;
+        }
+        if let Ok(kp) = self.key_picks.read() {
+            if kp
+                .words_for_key(normalized, at_ms)
+                .iter()
+                .any(|(w, _)| w == &candidates[0].text)
+            {
+                return;
+            }
+        }
+        let mut indices: Vec<usize> = Vec::with_capacity(6);
+        let mut texts: Vec<String> = Vec::with_capacity(6);
+        for (i, c) in candidates.iter().enumerate() {
+            if is_raw_candidate(c) || c.text.is_ascii() {
+                continue;
+            }
+            indices.push(i);
+            texts.push(c.text.clone());
+            if texts.len() >= 6 {
+                break;
+            }
+        }
+        if texts.len() < 2 {
+            return;
+        }
+        let left_ctx = self.context.read().map(|g| g.clone()).unwrap_or_default();
+        if let Some(rel) = self
+            .cloud_reranker
+            .pick_best(&cfg, &left_ctx, normalized, &texts)
+        {
+            if rel > 0 && rel < indices.len() {
+                let target_idx = indices[rel];
+                let dest_idx = indices[0];
+                let picked = candidates.remove(target_idx);
+                candidates.insert(dest_idx, picked);
+                make_scores_monotonic(candidates);
+            }
         }
     }
 }

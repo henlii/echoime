@@ -3739,6 +3739,8 @@ impl<'e> Session<'e> {
         }
         let queried = if self.t9 {
             engine.try_t9_input(pinyin)
+        } else if self.sensitive() {
+            engine.try_input_sensitive(pinyin)
         } else {
             engine.try_input(pinyin)
         };
@@ -4059,13 +4061,18 @@ impl<'e> Session<'e> {
         let mut seg_key_count = 0usize;
         let mut has_chinese_seg = false;
 
+        let sensitive = self.sensitive();
         let mut flush_seg =
             |seg: &str, out: &mut String, running_ctx: &mut String, prev_char: &mut Option<char>| -> bool {
                 if seg.is_empty() {
                     return true;
                 }
                 engine.set_context(utf8_tail(running_ctx, CONTEXT_BYTES));
-                let Ok(found) = engine.try_input(seg) else {
+                let Ok(found) = (if sensitive {
+                    engine.try_input_sensitive(seg)
+                } else {
+                    engine.try_input(seg)
+                }) else {
                     return false;
                 };
                 let best = found.into_iter().next().filter(|c| {

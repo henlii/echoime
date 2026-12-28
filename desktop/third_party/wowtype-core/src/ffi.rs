@@ -645,6 +645,69 @@ pub unsafe extern "C" fn wowtype_engine_set_associate_beam_depth(
     0
 }
 
+/// 配置可选云/端自配 LLM 候选重排（默认关闭；用户自配 OpenAI 兼容端点后按硬超时生效）。
+/// `base_url` / `model` / `api_key` 为 NULL 时视作空串，非空但非法 UTF-8 返回 -1；
+/// `enabled != 0` 时要求 `base_url` 为合法 http(s) 地址、`model` 非空且无控制字符，否则返回 -1（原配置不动）。
+/// `timeout_ms == 0` 使用默认 200 ms。返回 0 成功，-1 失败。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_set_cloud_rerank(
+    engine: *mut WowtypeEngineHandle,
+    enabled: c_int,
+    base_url: *const c_char,
+    model: *const c_char,
+    api_key: *const c_char,
+    timeout_ms: u32,
+) -> c_int {
+    if engine.is_null() {
+        set_last_error("engine is null");
+        return -1;
+    }
+    let opt_str = |p: *const c_char, name: &str| -> Result<String, ()> {
+        if p.is_null() {
+            return Ok(String::new());
+        }
+        match unsafe { cstr_to_str(p) } {
+            Some(s) => Ok(s.to_string()),
+            None => {
+                set_last_error(format!("{name} is not valid UTF-8"));
+                Err(())
+            }
+        }
+    };
+    let Ok(url) = opt_str(base_url, "base_url") else {
+        return -1;
+    };
+    let Ok(mdl) = opt_str(model, "model") else {
+        return -1;
+    };
+    let Ok(key) = opt_str(api_key, "api_key") else {
+        return -1;
+    };
+    if key.chars().any(|c| c.is_control()) {
+        set_last_error("api_key contains control characters");
+        return -1;
+    }
+    let cfg = crate::cloud_rerank::CloudRerankConfig {
+        enabled: enabled != 0,
+        base_url: url,
+        model: mdl,
+        api_key: key,
+        key_file: None,
+        timeout_ms: if timeout_ms == 0 {
+            200
+        } else {
+            u64::from(timeout_ms)
+        },
+        ..crate::cloud_rerank::CloudRerankConfig::default()
+    };
+    if cfg.enabled && !cfg.is_active() {
+        set_last_error("invalid cloud rerank config: require http(s) base_url and non-empty model");
+        return -1;
+    }
+    unsafe { &*engine }.engine.set_cloud_rerank_config(cfg);
+    0
+}
+
 /// 开关按错键纠错（相邻键、两键按反、多按/漏按）。返回 0 成功，-1 失败。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_engine_set_typo_correction(
@@ -1383,7 +1446,7 @@ pub extern "C" fn wowtype_abi_version() -> c_int {
 
 /// C 接口版本，和 `wowtype_core.h` 里的 `WOWTYPE_ABI_VERSION_*` 一致（测试会比对）。
 pub const ABI_VERSION_MAJOR: c_int = 1;
-pub const ABI_VERSION_MINOR: c_int = 21;
+pub const ABI_VERSION_MINOR: c_int = 22;
 
 /// WowType 版本号字符串。
 #[no_mangle]
@@ -1440,7 +1503,78 @@ mod tests {
         };
         assert_eq!(read("WOWTYPE_ABI_VERSION_MAJOR"), ABI_VERSION_MAJOR);
         assert_eq!(read("WOWTYPE_ABI_VERSION_MINOR"), ABI_VERSION_MINOR);
-        assert_eq!(wowtype_abi_version(), 1021);
+        assert_eq!(wowtype_abi_version(), 1022);
+    }
+
+    #[test]
+    fn cloud_rerank_ffi_roundtrip() {
+        assert_eq!(
+            unsafe {
+                wowtype_engine_set_cloud_rerank(
+                    ptr::null_mut(),
+                    1,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    200,
+                )
+            },
+            -1
+        );
+        let lexicon = concat!(env!("CARGO_MANIFEST_DIR"), "/data/demo_lexicon.tsv");
+        let lexicon = CString::new(lexicon).unwrap();
+        let engine = unsafe { wowtype_engine_new(lexicon.as_ptr(), ptr::null()) };
+        assert!(!engine.is_null());
+        let url = CString::new("https://api.example.com/v1").unwrap();
+        let model = CString::new("demo-model").unwrap();
+        assert_eq!(
+            unsafe {
+                wowtype_engine_set_cloud_rerank(
+                    engine,
+                    1,
+                    url.as_ptr(),
+                    model.as_ptr(),
+                    ptr::null(),
+                    250,
+                )
+            },
+            0
+        );
+        let cfg = unsafe { &*engine }.engine.cloud_rerank_config();
+        assert!(cfg.is_active());
+        assert_eq!(cfg.timeout_ms, 250);
+        // 非法协议配置应拒绝并返回 -1，且不覆盖原有有效配置
+        let bad_url = CString::new("file:///etc/passwd").unwrap();
+        assert_eq!(
+            unsafe {
+                wowtype_engine_set_cloud_rerank(
+                    engine,
+                    1,
+                    bad_url.as_ptr(),
+                    model.as_ptr(),
+                    ptr::null(),
+                    200,
+                )
+            },
+            -1
+        );
+        assert!(unsafe { &*engine }.engine.cloud_rerank_config().is_active());
+        // 关闭开关
+        assert_eq!(
+            unsafe {
+                wowtype_engine_set_cloud_rerank(
+                    engine,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            },
+            0
+        );
+        assert!(!unsafe { &*engine }.engine.cloud_rerank_config().is_active());
+        unsafe { wowtype_engine_free(engine) };
     }
 
     #[test]

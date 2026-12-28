@@ -19,6 +19,7 @@ pub struct JianpinEntry {
 
 pub struct JianpinPriority {
     by_key: HashMap<&'static str, Vec<JianpinEntry>>,
+    continuations_by_prefix: HashMap<String, Vec<String>>,
 }
 
 const BUILTIN_TSV: &str = include_str!("../data/jianpin_priority.tsv");
@@ -31,6 +32,7 @@ impl JianpinPriority {
 
     fn parse(text: &'static str) -> Self {
         let mut by_key: HashMap<&'static str, Vec<JianpinEntry>> = HashMap::new();
+        let mut cont_scored: HashMap<String, Vec<(String, f64)>> = HashMap::new();
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -51,17 +53,56 @@ impl JianpinPriority {
             if !boost.is_finite() || boost <= 0.0 {
                 continue;
             }
+            let clamped = boost.min(6.0);
             by_key.entry(key).or_default().push(JianpinEntry {
                 word,
                 pinyin,
-                boost: boost.min(6.0),
+                boost: clamped,
             });
+            // 从高频口语短语自动抽取「前 2~3 字 -> 续写尾词（1~3 字）」索引，按 boost 降序保留前 12 条
+            let chars: Vec<char> = word.chars().collect();
+            if chars.len() >= 3 && chars.iter().all(|c| !c.is_ascii()) {
+                for split in 2..chars.len().min(4) {
+                    let prefix: String = chars[..split].iter().collect();
+                    let suffix: String = chars[split..].iter().collect();
+                    let suf_len = suffix.chars().count();
+                    if (1..=3).contains(&suf_len) {
+                        let list = cont_scored.entry(prefix).or_default();
+                        if let Some(existing) = list.iter_mut().find(|(s, _)| s == &suffix) {
+                            if clamped > existing.1 {
+                                existing.1 = clamped;
+                            }
+                        } else {
+                            list.push((suffix, clamped));
+                        }
+                    }
+                }
+            }
         }
-        Self { by_key }
+        let continuations_by_prefix = cont_scored
+            .into_iter()
+            .map(|(k, mut list)| {
+                list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                list.truncate(12);
+                (k, list.into_iter().map(|(s, _)| s).collect())
+            })
+            .collect();
+        Self {
+            by_key,
+            continuations_by_prefix,
+        }
     }
 
     pub fn lookup(&self, key: &str) -> &[JianpinEntry] {
         self.by_key.get(key).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// 给定前文尾词（2~3 字），返回内置高频日常词组中自然续写的尾段候选。
+    pub fn continuations(&self, prefix: &str) -> &[String] {
+        self.continuations_by_prefix
+            .get(prefix)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn key_count(&self) -> usize {

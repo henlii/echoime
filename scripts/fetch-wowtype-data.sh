@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: Copyright 2026 EchoIME Contributors
 #
-# 按需下载并校验 WowType 官方雾凇词库与语言模型数据包（不纳入 Git 版本控制）。
+# 按需下载并校验 WowType 语言模型数据包，并默认叠加构建白霜拼音（rime-frost）主词库（不纳入 Git 版本控制）。
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -10,15 +10,36 @@ OUT_DIR="$ROOT_DIR/desktop/runtime/wowtype-data"
 S2T_SRC="$ROOT_DIR/desktop/third_party/wowtype-core/data/s2t.tsv"
 OPENCC_LIC_SRC="$ROOT_DIR/desktop/third_party/wowtype-core/data/OPENCC-LICENSE"
 DAILY_SEED_SRC="$ROOT_DIR/scripts/daily-colloquial.tsv"
+FROST_BUILDER="$ROOT_DIR/scripts/build-frost-lexicon.py"
 
 DATA_TAG="v0.7.18"
 DATA_FILE="wowtype-data-rime-ice-2026.12.04.8.tar.gz"
 DATA_URL="https://github.com/Gloridust/WowType/releases/download/${DATA_TAG}/${DATA_FILE}"
 DATA_SHA256="9339e79d2192d85720e66c17ad24f10f46b7cdf9e743b3a28014f1eb5144a780"
+LEXICON_STAMP="rime-frost-8b244a30"
 
 FORCE=0
-if [[ "${1:-}" == "--force" ]]; then
-    FORCE=1
+USE_RIME_ICE=0
+FROST_SOURCE_DIR=""
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --force) FORCE=1 ;;
+        --rime-ice) USE_RIME_ICE=1 ;;
+        --frost-source-dir)
+            shift
+            FROST_SOURCE_DIR="${1:-}"
+            ;;
+        *)
+            echo "未知参数：$1" >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+EXPECTED_STAMP="${DATA_SHA256}:${LEXICON_STAMP}"
+if [[ "$USE_RIME_ICE" -eq 1 ]]; then
+    EXPECTED_STAMP="${DATA_SHA256}:rime-ice"
 fi
 
 ANDROID_ZIP="$ROOT_DIR/app/src/main/assets/echoime/wowtype-data.zip"
@@ -62,10 +83,10 @@ PY
 
 if [[ "$FORCE" -eq 0 && -f "$OUT_DIR/lexicon.tsv" && -f "$OUT_DIR/s2t.tsv" && -f "$OUT_DIR/.source.sha256" ]]; then
     cur_sha="$(tr -d '[:space:]' < "$OUT_DIR/.source.sha256" || true)"
-    if [[ "$cur_sha" == "$DATA_SHA256" ]]; then
+    if [[ "$cur_sha" == "$EXPECTED_STAMP" ]]; then
         sync_seed_packs "$OUT_DIR"
-        echo "WowType 数据目录已就绪（SHA256 匹配）：$OUT_DIR"
-        if [[ ! -f "$ANDROID_ZIP" || ( -f "$DAILY_SEED_SRC" && "$DAILY_SEED_SRC" -nt "$ANDROID_ZIP" ) ]]; then
+        echo "WowType 数据目录已就绪（指纹匹配）：$OUT_DIR"
+        if [[ ! -f "$ANDROID_ZIP" || ( -f "$DAILY_SEED_SRC" && "$DAILY_SEED_SRC" -nt "$ANDROID_ZIP" ) || "$OUT_DIR/lexicon.tsv" -nt "$ANDROID_ZIP" ]]; then
             pack_android_zip
         fi
         exit 0
@@ -131,6 +152,13 @@ if [[ ! -f "$STAGE/lexicon.tsv" ]]; then
     exit 1
 fi
 
+if [[ "$USE_RIME_ICE" -eq 0 && -f "$FROST_BUILDER" ]]; then
+    if [[ -n "$FROST_SOURCE_DIR" ]]; then
+        python3 "$FROST_BUILDER" --source-dir "$FROST_SOURCE_DIR" --output "$STAGE/lexicon.tsv" --self-test
+    else
+        python3 "$FROST_BUILDER" --output "$STAGE/lexicon.tsv" --self-test
+    fi
+fi
 if [[ -f "$S2T_SRC" ]]; then
     cp "$S2T_SRC" "$STAGE/s2t.tsv"
 fi
@@ -138,7 +166,7 @@ if [[ -f "$OPENCC_LIC_SRC" ]]; then
     cp "$OPENCC_LIC_SRC" "$STAGE/OPENCC-LICENSE"
 fi
 sync_seed_packs "$STAGE"
-printf '%s\n' "$DATA_SHA256" > "$STAGE/.source.sha256"
+printf '%s\n' "$EXPECTED_STAMP" > "$STAGE/.source.sha256"
 
 mkdir -p "$(dirname "$OUT_DIR")"
 rm -rf "$OUT_DIR"

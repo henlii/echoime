@@ -51,8 +51,12 @@ pub struct GridRowLayout {
 fn visual_char_units(s: &str) -> f32 {
     let mut u = 0.0f32;
     for ch in s.chars() {
-        if ch.is_ascii() {
-            u += 0.55;
+        if matches!(ch, 'M' | 'W' | 'm' | 'w') {
+            u += 0.90;
+        } else if ch.is_ascii_uppercase() {
+            u += 0.72;
+        } else if ch.is_ascii() {
+            u += 0.58;
         } else {
             u += 1.0;
         }
@@ -60,17 +64,43 @@ fn visual_char_units(s: &str) -> f32 {
     u
 }
 
+/// 展开态多行网格的单个选项固定单元宽度（DIP）：
+/// 仅由字号、序号列宽与左右内边距决定，绝不随候选文字或翻页内容抖动；
+/// 1 倍格稳定容纳 3 个全角汉字，超长候选按整数倍率（2x / 3x / ...）跨列。
+pub fn expanded_grid_unit_width(font_sz: f32, num_col_w: f32, cell_pad_x: f32) -> f32 {
+    (cell_pad_x * 2.0 + num_col_w + font_sz * 3.4 + 4.0)
+        .round()
+        .max(80.0)
+}
+
+/// 展开态多行网格的固定窗口卡片宽度（DIP，不受预编辑长度或当前页词长拉伸）。
+pub fn expanded_grid_card_width(
+    grid_cols: usize,
+    unit_col_w: f32,
+    grid_side_pad: f32,
+    scrollbar_gutter: f32,
+    max_card_w: f32,
+) -> f32 {
+    let cols = grid_cols.clamp(3, 9) as f32;
+    let grid_w = grid_side_pad * 2.0 + cols * unit_col_w + scrollbar_gutter;
+    grid_w.clamp(112.0, max_card_w.max(112.0))
+}
+
 /// 按候选文字（含注释）视觉长度计算应占据的网格列数（`1..=grid_cols`）：
-/// - 1~2 个汉字（或等效短英文）占 1 列；
-/// - 3~6 个汉字占 2 列；
-/// - 7~10 个汉字占 3 列，依此类推。
+/// - 1~3 个汉字（或等效短英文）占 1 倍格；
+/// - 4~8 个汉字占 2 倍格；
+/// - 9~13 个汉字占 3 倍格，之后每超出 5 个汉字宽增加 1 倍格。
 pub fn candidate_col_span(text: &str, comment: &str, grid_cols: usize) -> usize {
     let cols = grid_cols.max(1);
     let mut units = visual_char_units(text);
     if !comment.is_empty() {
         units += 0.4 + visual_char_units(comment) * 0.75;
     }
-    let span = ((units + 1.55) / 4.1).ceil() as usize;
+    let span = if units <= 3.0 {
+        1
+    } else {
+        1 + ((units - 3.0) / 5.0).ceil() as usize
+    };
     span.clamp(1, cols)
 }
 
@@ -2378,5 +2408,52 @@ mod tests {
         v = adjust_expanded_view_start(0, 8, v);
         assert_eq!(v, 0);
         assert_eq!(adjust_expanded_view_start(2, 3, 0), 0);
+
+        // 3 个汉字占 1 倍格，4 个汉字占 2 倍格（与微信展开网格完全一致）
+        let wechat_rows = pack_candidate_rows_from_pairs(
+            [
+                ("你好压抑", ""),
+                ("你好呀有", ""),
+                ("你好呀要", ""),
+                ("你好吖有", ""),
+                ("你好吖", ""),
+                ("你好", ""),
+                ("你号", ""),
+                ("拟好", ""),
+            ],
+            6,
+        );
+        assert_eq!(wechat_rows.len(), 2);
+        assert_eq!(
+            wechat_rows[0]
+                .cells
+                .iter()
+                .map(|c| (c.col_start, c.col_span))
+                .collect::<Vec<_>>(),
+            vec![(0, 2), (2, 2), (4, 2)]
+        );
+        assert_eq!(
+            wechat_rows[1]
+                .cells
+                .iter()
+                .map(|c| (c.col_start, c.col_span))
+                .collect::<Vec<_>>(),
+            vec![(0, 2), (2, 1), (3, 1), (4, 1), (5, 1)]
+        );
+
+        // 宽大写英文（如 WWWW / GitHub）应升至 2 倍列避免 1 倍格截断，短缩写（API / iOS）保持 1 倍列
+        assert_eq!(candidate_col_span("API", "", 6), 1);
+        assert_eq!(candidate_col_span("iOS", "", 6), 1);
+        assert_eq!(candidate_col_span("WWWW", "", 6), 2);
+        assert_eq!(candidate_col_span("GitHub", "", 6), 2);
+        assert_eq!(candidate_col_span("超长整句候选测试内容一二三四五六七八九十", "", 5), 5);
+
+        // 展开态固定单元宽与固定框宽仅依赖字号与列数，不随内容或页数变化
+        let unit = expanded_grid_unit_width(15.0, 16.0, 8.0);
+        assert_eq!(unit, 87.0);
+        let card5 = expanded_grid_card_width(5, unit, 6.0, 10.0, 920.0);
+        let card6 = expanded_grid_card_width(6, unit, 6.0, 10.0, 920.0);
+        assert_eq!(card5, 6.0 * 2.0 + 5.0 * 87.0 + 10.0);
+        assert_eq!(card6, 6.0 * 2.0 + 6.0 * 87.0 + 10.0);
     }
 }

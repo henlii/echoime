@@ -1124,8 +1124,11 @@ impl Engine {
     }
 
     /// 学到的词收进用户词库。heat 是选用热度，决定频次。
+    ///
+    /// 对齐微信输入法策略：单字只记在选字历史（`history.tsv` + 读音热度）中，由 `promote_picked`
+    /// 控制单字排序，不自动写入用户词库 `user.tsv`，避免冷僻单字获得高词频后干扰整句束搜索拼接。
     fn add_learned_word(&self, word: &str, pinyin: &str, heat: f64) {
-        if pinyin.trim().is_empty() {
+        if pinyin.trim().is_empty() || word.chars().count() < 2 {
             return;
         }
         // 频次随选用次数增长但有上限，避免用户词压过通用高频词
@@ -10529,6 +10532,31 @@ mod tests {
             e.record_selection_with_pinyin("我特", Some("wo te"));
         }
         assert!(e.user_words().is_empty());
+    }
+
+    #[test]
+    fn single_char_auto_learn_stays_in_history_not_user_dict() {
+        let lex = MemoryLexicon::from_tsv_str(
+            "kun\t困\t20000000\nkun\t堃\t200\nming\t明\t20000000\n",
+        )
+        .unwrap();
+        let e = Engine::new(Arc::new(lex), Arc::new(BigramLm::default()));
+        for _ in 0..4 {
+            e.record_selection_with_pinyin("堃", Some("kun"));
+        }
+        // 单字只记选字历史，不写入用户词库，避免以高词频干扰整句束搜索拼接
+        assert!(
+            e.user_words().is_empty(),
+            "单字不应自动写入用户词库: {:?}",
+            e.user_words()
+        );
+        // 单打 kun 时靠选字历史仍提至第 2 位（对齐微信 SingleUserWordCanbeSecond）
+        let single = e.input("kun");
+        assert_eq!(single[0].text, "困");
+        assert_eq!(single[1].text, "堃");
+        // 多字拼接 kunming 不被冷僻单字「堃」劫持
+        let multi = e.input("kunming");
+        assert_eq!(multi[0].text, "困明");
     }
 
     #[test]

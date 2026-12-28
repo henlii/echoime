@@ -477,8 +477,13 @@ mod win_impl {
 
             let mut measured_cands: Vec<MeasuredCand> = Vec::new();
             let mut measured_rows: Vec<MeasuredRow> = Vec::new();
-            let mut grid_cols = ev.context.page_size.clamp(3, 9);
-            let mut grid_req_col_w = (font_sz * 3.8).max(58.0);
+            let grid_cols = ev.context.page_size.clamp(3, 9);
+            // 展开态单选固定单元宽度（不随候选文字长度或翻页抖动）；展开前保持自动宽度
+            let unit_col_w = echoime_core::wowtype_engine::expanded_grid_unit_width(
+                font_sz,
+                num_col_w,
+                cell_pad_x,
+            );
             let page_ind_measured = if is_expanded_multi {
                 let total_p = ev.context.total_pages.max(ev.context.page_no + 1);
                 let ind_str = format!("{}/{}", ev.context.page_no + 1, total_p);
@@ -504,15 +509,18 @@ mod win_impl {
                             None
                         };
                         let cw = comment.as_ref().map(|(w, _, _)| *w + 4.0).unwrap_or(0.0);
-                        let c_span = if cand.col_span > 0 { cand.col_span } else { 1 };
-                        let c_start = if cand.col_span > 0 {
+                        let raw_start = if cand.col_span > 0 {
                             cand.col_start
                         } else {
                             let s = fallback_col;
                             fallback_col += 1;
                             s
                         };
-                        grid_cols = grid_cols.max(c_start + c_span);
+                        if raw_start >= grid_cols {
+                            continue;
+                        }
+                        let c_start = raw_start;
+                        let c_span = cand.col_span.max(1).min(grid_cols - c_start);
 
                         let (lbl, lh, ll) = if is_active {
                             let lstr = row
@@ -532,7 +540,6 @@ mod win_impl {
                             (String::new(), 0.0, None)
                         };
                         let req_cell_w = cell_pad_x + num_col_w + tw + cw + cell_pad_x + 4.0;
-                        grid_req_col_w = grid_req_col_w.max(req_cell_w / (c_span as f32));
                         let pill_h = (th.max(lh) + 8.0).max(28.0);
                         items.push(MeasuredCand {
                             label: lbl,
@@ -607,7 +614,8 @@ mod win_impl {
 
             let show_scrollbar =
                 is_expanded_multi && ev.context.total_pages > measured_rows.len().max(1);
-            let scrollbar_gutter = if show_scrollbar { 10.0 } else { 0.0 };
+            // 展开态恒定预留右侧滚动条槽位，避免页数在 5 行上下切换时框宽跳动
+            let scrollbar_gutter = if is_expanded_multi { 10.0 } else { 0.0 };
             let grid_side_pad = 6.0f32;
             let pager_w = if show_pager { 52.0 } else { 0.0 };
             let header_min_w = if is_expanded_multi {
@@ -616,14 +624,20 @@ mod win_impl {
             } else {
                 pre_w
             };
+            let max_card_w = (((work.right - work.left) as f32 / scale) - SHADOW_PAD * 2.0 - 16.0)
+                .clamp(240.0, 920.0);
             let (cand_area_w, cand_area_h) = if !has_cands {
                 (0.0, 0.0)
             } else if is_expanded_multi {
-                let grid_w = grid_side_pad * 2.0
-                    + (grid_cols as f32) * grid_req_col_w
-                    + scrollbar_gutter;
+                let grid_w = echoime_core::wowtype_engine::expanded_grid_card_width(
+                    grid_cols,
+                    unit_col_w,
+                    grid_side_pad,
+                    scrollbar_gutter,
+                    max_card_w,
+                );
                 let rows_h: f32 = measured_rows.iter().map(|r| r.row_h).sum::<f32>();
-                (grid_w.max(220.0), rows_h + 8.0)
+                (grid_w, rows_h + 8.0)
             } else if horizontal {
                 let items_w: f32 = measured_cands.iter().map(|c| c.pill_w).sum::<f32>()
                     + (measured_cands.len().saturating_sub(1) as f32) * 4.0;
@@ -643,9 +657,12 @@ mod win_impl {
                 (max_w + 16.0, total_h + 12.0 + footer_h)
             };
 
-            let max_card_w = (((work.right - work.left) as f32 / scale) - SHADOW_PAD * 2.0 - 16.0)
-                .clamp(240.0, 920.0);
-            let card_w = header_min_w.max(cand_area_w).clamp(112.0, max_card_w);
+            // 展开态框宽严格固定为网格满列宽（不受预编辑长度撑宽）；展开前按内容自动适配宽度
+            let card_w = if is_expanded_multi {
+                cand_area_w
+            } else {
+                header_min_w.max(cand_area_w).clamp(112.0, max_card_w)
+            };
             let card_h = (pre_row_h + cand_area_h).max(36.0);
             let dip_w = card_w + SHADOW_PAD * 2.0;
             let dip_h = card_h + SHADOW_PAD * 2.0;
@@ -820,9 +837,9 @@ mod win_impl {
                 |rt, _dw| {
                     draw_card_with_shadow(rt, card_rect, theme.corner_radius_px as f32, &theme);
 
-                    // 1. 预编辑栏 + 品牌色竖光标（展开态同时在右上角显示页码与翻页箭头，预编辑超长时裁剪防重叠）
+                    // 1. 预编辑栏 + 品牌色竖光标（展开态同时在右上角显示页码与翻页箭头，预编辑超长时随光标横向卷动并裁剪防重叠）
                     if let Some((_, pre_h, ref pre_layout)) = pre_measured {
-                        let px = card_rect.left + 12.0;
+                        let base_px = card_rect.left + 12.0;
                         let py = card_rect.top + (pre_row_h - pre_h) * 0.5;
                         let pre_right_limit = if is_expanded_multi {
                             let ind_w = page_ind_measured
@@ -835,13 +852,28 @@ mod win_impl {
                         } else {
                             card_rect.right - 10.0
                         }
-                        .max(px + 20.0);
+                        .max(base_px + 20.0);
                         let pre_clip = D2D_RECT_F {
                             left: card_rect.left + 6.0,
                             top: card_rect.top,
                             right: pre_right_limit,
                             bottom: card_rect.top + pre_row_h,
                         };
+                        let mut cx = 0.0f32;
+                        let mut cy = 0.0f32;
+                        let mut htm = DWRITE_HIT_TEST_METRICS::default();
+                        let hit_ok = unsafe {
+                            pre_layout
+                                .HitTestTextPosition(caret_utf16, false, &mut cx, &mut cy, &mut htm)
+                                .is_ok()
+                        };
+                        let max_vis_w = (pre_right_limit - base_px - 4.0).max(16.0);
+                        let scroll_x = if hit_ok && cx > max_vis_w {
+                            cx - max_vis_w
+                        } else {
+                            0.0
+                        };
+                        let px = base_px - scroll_x;
                         unsafe {
                             rt.PushAxisAlignedClip(
                                 &pre_clip,
@@ -850,14 +882,8 @@ mod win_impl {
                         }
                         draw_layout(rt, px, py, pre_layout, theme.text_primary_argb);
 
-                        let mut cx = 0.0f32;
-                        let mut cy = 0.0f32;
-                        let mut htm = DWRITE_HIT_TEST_METRICS::default();
                         unsafe {
-                            if pre_layout
-                                .HitTestTextPosition(caret_utf16, false, &mut cx, &mut cy, &mut htm)
-                                .is_ok()
-                            {
+                            if hit_ok {
                                 if let Some(caret_b) = make_brush(rt, theme.accent_argb) {
                                     let lx = px + cx + 0.5;
                                     rt.DrawLine(

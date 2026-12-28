@@ -29,10 +29,15 @@ EchoIME（回响输入法）以 GNU General Public License v3.0（见根目录 `
 
 ## 2. 词库与同步协议参考
 
+- **rime-frost（白霜拼音）**
+  - 上游仓库：https://github.com/gaboolic/rime-frost
+  - 上游许可：GPL-3.0
+  - 使用方式：通过 `scripts/build-frost-lexicon.py`（由 `scripts/fetch-wowtype-data.sh` 自动调用）按需构建并作为 EchoIME 内置 `wowtype-core` 引擎的默认中文主词库 `lexicon.tsv`（不直接将大体积词库纳入 Git 版本控制）。
+
 - **rime-ice（雾凇拼音）**
   - 上游仓库：https://github.com/iDvel/rime-ice
   - 上游许可：GPL-3.0
-  - 使用方式：本仓库不直接存储大体积词库压缩包；构建时通过脚本按需获取并打包为内置初始词库。
+  - 使用方式：作为可选 Rime 引擎方案与分类词库更新上游源之一；构建时通过脚本按需获取。
 
 - **SyncClipboard 协议与参考实现**
   - 协议来源：https://github.com/Jeric-X/SyncClipboard（MIT）

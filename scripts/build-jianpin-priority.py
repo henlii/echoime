@@ -51,8 +51,8 @@ BLOCKED_KEYS: Set[str] = {
 
 # 2 字母简拼极简白名单（仅保留极少数无争议高频键且控制温和加成）
 ALLOWED_TWO_LETTER: Dict[str, Tuple[str, str, float]] = {
-    "wx": ("wei xin", "微信", 1.8),
-    "nh": ("ni hao", "你好", 1.0),
+    "wx": ("wei xin", "微信", 2.4),
+    "nh": ("ni hao", "你好", 3.0),
     "sm": ("shen me", "什么", 1.0),
     "xx": ("xie xie", "谢谢", 0.8),
     "dm": ("dai ma", "代码", 0.8),

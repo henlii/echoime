@@ -26,7 +26,7 @@ object RimeBootstrap {
     private const val ASSET_RIME_ICE_ZIP = "echoime/rime-ice.zip"
     private const val ASSET_WOWTYPE_DATA_ZIP = "echoime/wowtype-data.zip"
     private const val FILE_WOWTYPE_READY = ".wowtype_data_ready"
-    private const val WOWTYPE_DATA_MARKER = "v0.7.18-rime-ice-2026.12.04.8-daily1"
+    private const val WOWTYPE_DATA_MARKER = "v0.7.18-rime-frost-2026.12.28-daily1"
     private const val FILE_RIME_ICE_SCHEMA = "rime_ice.schema.yaml"
     private const val FILE_RIME_ICE_READY = ".rime_ice_ready"
     private const val FILE_DEFAULT_CUSTOM = "default.custom.yaml"

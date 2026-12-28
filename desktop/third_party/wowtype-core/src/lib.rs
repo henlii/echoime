@@ -17,6 +17,7 @@ pub mod emoji;
 pub mod ffi;
 pub mod fsutil;
 pub mod graph;
+pub mod jianpin_dict;
 pub mod learn;
 pub mod lexicon;
 mod lexstore;
@@ -1040,24 +1041,28 @@ impl Engine {
         }
     }
 
-    fn exact_word_in_lexicon(&self, word: &str, space_pinyin: &str) -> bool {
+    fn exact_word_freq_in_lexicon(&self, word: &str, space_pinyin: &str) -> Option<f64> {
         let mut queries = Vec::new();
         for s in space_pinyin.split_whitespace() {
-            let Some(syl) = crate::syllable::syllable_from_bytes(s.as_bytes()) else {
-                return false;
-            };
+            let syl = crate::syllable::syllable_from_bytes(s.as_bytes())?;
             queries.push(SyllableQuery::Full {
                 id: syl.id,
                 erhua: false,
             });
         }
         if queries.is_empty() {
-            return false;
+            return None;
         }
         self.lexicon
             .lookup_common(&queries)
-            .iter()
-            .any(|e| e.word == word)
+            .into_iter()
+            .filter(|e| e.word == word)
+            .map(|e| e.freq)
+            .reduce(f64::max)
+    }
+
+    fn exact_word_in_lexicon(&self, word: &str, space_pinyin: &str) -> bool {
+        self.exact_word_freq_in_lexicon(word, space_pinyin).is_some()
     }
 
     /// 单字另按读音记一次热度（[`learn::reading_key`]，#318）。[`Engine::record_selection_at`] 已经按字记过了。
@@ -3239,11 +3244,15 @@ impl Engine {
         completions_after_exact_words(&mut result);
         typos_after_typed(&mut result);
         fuzzy_after_exact_word(&mut result);
+        if shuangpin_graph.is_none() && !self.config.shuangpin {
+            self.apply_jianpin_priority(&normalized, at_ms, &mut result);
+        }
         promote_picked(&mut result);
         self.promote_key_picks(raw_display.unwrap_or(&normalized), at_ms, &mut result);
         self.apply_persistent_corrections(at_ms, &mut result);
         pin_single_initial(&normalized, &mut result);
         self.apply_backspace_demotions(raw_display.unwrap_or(&normalized), at_ms, &mut result);
+        result.truncate(self.config.max_candidates.max(1));
         self.promote_custom(&mut result);
         self.append_raw_candidate(raw_display.unwrap_or(display), at_ms, &mut result);
         let english_only = drop_forced_chinese(&mut result);
@@ -5756,6 +5765,118 @@ impl Engine {
         }
         if let Ok(mut slot) = self.last_query_snapshot.write() {
             *slot = Some((key, top, at_ms));
+        }
+    }
+
+    /// 应用独立高频简拼优先索引（`jianpin_priority.tsv`）：
+    /// - 仅对纯 2~4 字母非合法全拼简拼输入生效，绝不干扰合法全拼音节/全拼词；
+    /// - 仅对当前已加载词库里真实存在的词条生效，避免小词库单测凭空注入词条；
+    /// - 补回候选使用真实词频与单字母简拼读音串（与束搜索口径一致），不在本步提前截断以保留纠偏目标；
+    /// - 在 `promote_picked` / `promote_key_picks` / 纠偏 / 退格降权之前执行，用户学习永远优先。
+    fn apply_jianpin_priority(&self, normalized: &str, at_ms: u64, candidates: &mut Vec<Candidate>) {
+        if !(2..=4).contains(&normalized.len())
+            || !normalized.bytes().all(|b| b.is_ascii_lowercase())
+            || self.is_plain_pinyin(normalized)
+        {
+            return;
+        }
+        let has_exact_full = candidates.iter().any(|c| {
+            !is_raw_candidate(c)
+                && c.features.full_jianpin == 0.0
+                && c.features.typo_count == 0.0
+                && c.features.prefix_completion == 0.0
+                && !c.words.is_empty()
+                && c.words.iter().all(|w| w.known)
+        });
+        if has_exact_full {
+            return;
+        }
+        let entries = crate::jianpin_dict::JianpinPriority::global().lookup(normalized);
+        if entries.is_empty() {
+            return;
+        }
+        let floor_score = candidates
+            .iter()
+            .filter(|c| !is_raw_candidate(c))
+            .map(|c| c.score)
+            .fold(f64::INFINITY, f64::min);
+        if !floor_score.is_finite() {
+            return;
+        }
+        let jp_pinyin: String = normalized
+            .bytes()
+            .map(|b| (b as char).to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut ctx_cache: Option<String> = None;
+        let mut changed = false;
+        for entry in entries {
+            if let Some(cand) = candidates.iter_mut().find(|c| {
+                !is_raw_candidate(c) && c.features.typo_count == 0.0 && c.text == entry.word
+            }) {
+                let rb = cand.features.user_word_rollback_score as f64;
+                if rb <= 0.01 {
+                    // 带上下文时若原候选被负上下文分压低，叠加正向优先加成以维持合理竞争
+                    cand.score += entry.boost;
+                    changed = true;
+                }
+                continue;
+            }
+            // 未进入前 N 候选时，仅当当前词库确实收录该词才精准补回（取真实词频）
+            let Some(real_freq) = self.exact_word_freq_in_lexicon(entry.word, entry.pinyin) else {
+                continue;
+            };
+            let rb = self
+                .rollbacks
+                .read()
+                .ok()
+                .and_then(|m| m.get(entry.word).copied())
+                .map(|e| (1.0 + learn::decayed(e, at_ms)).ln())
+                .unwrap_or(0.0);
+            if rb > 0.01 {
+                continue;
+            }
+            let hist_heat = self.history_heat(entry.word, at_ms);
+            let hist_hot = (1.0 + hist_heat).ln();
+            let ctx_trimmed = ctx_cache
+                .get_or_insert_with(|| self.context().trim().to_string())
+                .as_str();
+            let ctx_score = if !ctx_trimmed.is_empty() && self.lm.knows_word(entry.word).is_some() {
+                f64::from(self.word_lm_context_score(ctx_trimmed, entry.word))
+            } else {
+                0.0
+            };
+            // 以当前候选末位为基准加 boost 与正向上下文/历史分，避免低频落榜词倒挂反超原前排高频词
+            let score = floor_score - 0.1 + entry.boost + 1.5 * ctx_score.max(0.0) + 3.0 * hist_hot;
+            candidates.push(Candidate {
+                text: entry.word.to_string(),
+                pinyin: jp_pinyin.clone(),
+                score,
+                features: Feature {
+                    coverage_score: 1.0,
+                    full_jianpin: 1.0,
+                    history_use_count: hist_heat as f32,
+                    history_hot_val: hist_hot as f32,
+                    with_context: if ctx_trimmed.is_empty() { 0.0 } else { 1.0 },
+                    context_bigram_score: ctx_score as f32,
+                    ..Feature::default()
+                },
+                words: vec![CandidateWord {
+                    text: entry.word.to_string(),
+                    pinyin: entry.pinyin.to_string(),
+                    freq: real_freq,
+                    known: true,
+                }],
+                consumed: normalized.len(),
+            });
+            changed = true;
+        }
+        if changed {
+            candidates.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.text.cmp(&b.text))
+            });
         }
     }
 
@@ -11316,7 +11437,7 @@ mod peer_learning {
         let mut e = make_engine(concat!(
             "xia zhou yi\t下周一\t900000\n",
             "xian zai you\t现在又\t800000\n",
-            "xian zhe yang\t先这样\t5000\n",
+            "xiang zhe yang\t像这样\t5000\n",
             "shi li\t实例\t900000\n",
             "shi li\t实力\t500000\n",
             "jin tian\t今天\t900000\n",
@@ -11340,14 +11461,14 @@ mod peer_learning {
         e.load_english_str("Ann\tann\nanswer\tanswer\nwent\twent\n");
         let t0 = now_ms().saturating_sub(1_000_000);
 
-        // 1. 简拼选词置顶（模拟真实 UI 传回简拼读音 "x z y"）+ history.tsv 持久化往返
+        // 1. 简拼选词置顶（模拟真实 UI 传回简拼读音 "x z y" 选非首位词「像这样」）+ history.tsv 持久化往返
         let before_xzy = e.input_at("xzy", t0);
-        assert_ne!(before_xzy[0].text, "先这样");
+        assert_ne!(before_xzy[0].text, "像这样");
         let chosen_xzy = before_xzy
             .iter()
-            .find(|c| c.text == "先这样")
+            .find(|c| c.text == "像这样")
             .cloned()
-            .expect("xzy 应召回先这样");
+            .expect("xzy 应召回像这样");
         e.record_selection_for_input_at(
             Some("xzy"),
             &chosen_xzy.text,
@@ -11355,9 +11476,9 @@ mod peer_learning {
             t0 + 500,
         );
         let after_xzy = e.input_at("xzy", t0 + 1000);
-        assert_eq!(after_xzy[0].text, "先这样", "简拼选过一次应直接置顶: {after_xzy:?}");
+        assert_eq!(after_xzy[0].text, "像这样", "简拼选过一次应直接置顶: {after_xzy:?}");
 
-        // 1b. 简拼词位于扩展词库且初次未进入前 max_candidates：选过一次后仍应召回并置顶
+        // 1b. 简拼词位于扩展词库且初次未进入前 max_candidates（非静态简拼优先词）：选过一次后仍应召回并置顶
         let mut e_extra = make_engine(concat!(
             "xia zhou yi\t下周一\t900000\n",
             "xian zai you\t现在又\t800000\n",
@@ -11365,17 +11486,17 @@ mod peer_learning {
             "xian zai yao\t现在要\t600000\n",
         ));
         e_extra.set_max_candidates(3);
-        e_extra.lexicon().set_extra_tsv("xian zhe yang\t先这样\t30000\n");
+        e_extra.lexicon().set_extra_tsv("xiao zhi yun\t小智云\t30000\n");
         let init_xzy = e_extra.input_at("xzy", t0);
         assert!(
-            !init_xzy.iter().any(|c| c.text == "先这样"),
+            !init_xzy.iter().any(|c| c.text == "小智云"),
             "初次应不在前 3: {init_xzy:?}"
         );
-        e_extra.record_selection_with_pinyin_at("先这样", Some("xian zhe yang"), t0 + 100);
+        e_extra.record_selection_with_pinyin_at("小智云", Some("xiao zhi yun"), t0 + 100);
         let pinned_xzy = e_extra.input_at("xzy", t0 + 200);
         assert_eq!(
             pinned_xzy.first().map(|c| c.text.as_str()),
-            Some("先这样"),
+            Some("小智云"),
             "扩展词库简拼词未入前 N 时选过一次也应召回置顶: {pinned_xzy:?}"
         );
 
@@ -11408,7 +11529,7 @@ mod peer_learning {
         let hist = dir.join("history.tsv");
         e.save_history(&hist).unwrap();
         let saved = std::fs::read_to_string(&hist).unwrap();
-        assert!(saved.contains("k\txzy\t先这样\t"), "应写出 k 行: {saved}");
+        assert!(saved.contains("k\txzy\t像这样\t"), "应写出 k 行: {saved}");
         assert!(saved.contains("r\t实例\t"), "应写出 r 行: {saved}");
         assert!(saved.contains("c\t实例\t实力\t"), "应写出 c 行: {saved}");
 
@@ -11416,14 +11537,14 @@ mod peer_learning {
         let mut e2 = make_engine(concat!(
             "xia zhou yi\t下周一\t900000\n",
             "xian zai you\t现在又\t800000\n",
-            "xian zhe yang\t先这样\t5000\n",
+            "xiang zhe yang\t像这样\t5000\n",
             "shi li\t实例\t900000\n",
             "shi li\t实力\t500000\n",
         ));
         e2.set_max_candidates(20);
         e2.load_history(&hist).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(e2.input_at("xzy", t0 + 600_000)[0].text, "先这样");
+        assert_eq!(e2.input_at("xzy", t0 + 600_000)[0].text, "像这样");
         assert_eq!(e2.input_at("shili", t0 + 600_000)[0].text, "实力");
 
         // 4. 连续跳过首位用户词 -> 累计 user_word_rollback_score 并让位

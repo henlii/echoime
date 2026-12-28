@@ -1,0 +1,763 @@
+# EchoIME 独立高频简拼优先表（由 scripts/build-jianpin-priority.py 生成）
+# 格式: 简拼键<TAB>词<TAB>全拼<TAB>权重加成
+# SPDX-License-Identifier: GPL-3.0-or-later
+alg	奥利给	ao li gei	1.70
+ansd	按你说的	an ni shuo de	1.90
+aphl	安排好了	an pai hao le	1.90
+aps	安排上	an pai shang	1.70
+atyx	艾特一下	ai te yi xia	1.90
+azb	安卓版	an zhuo ban	2.60
+azb	安装包	an zhuang bao	1.70
+bbkz	版本控制	ban ben kong zhi	2.60
+bbz	绷不住	beng bu zhu	1.70
+bbzl	绷不住了	beng bu zhu le	1.90
+bbzl	蚌埠住了	beng bu zhu le	1.90
+bcl	不吃辣	bu chi la	1.70
+bcl	报错了	bao cuo le	1.70
+bcyx	保存一下	bao cun yi xia	1.90
+bddt	百度地图	bai du di tu	1.90
+bdfh	标点符号	biao dian fu hao	1.90
+bfyx	备份一下	bei fen yi xia	1.90
+bgl	别管了	bie guan le	1.70
+bhb	不会吧	bu hui ba	1.70
+bhs	不好使	bu hao shi	1.70
+bhs	不好说	bu hao shuo	1.70
+bhys	不好意思	bu hao yi si	2.80
+bjbj	不急不急	bu ji bu ji	1.90
+bjq	编辑器	bian ji qi	2.60
+bjy	别介意	bie jie yi	1.70
+bkp	不靠谱	bu kao pu	1.70
+bkq	不客气	bu ke qi	2.60
+bkq	别客气	bie ke qi	2.00
+blbl	哔哩哔哩	bi li bi li	1.90
+bnl	别闹了	bie nao le	1.70
+bpl	白屏了	bai ping le	1.70
+bqbq	抱歉抱歉	bao qian bao qian	2.20
+bsb	不是吧	bu shi ba	1.70
+bsl	别说了	bie shuo le	1.70
+btl	别太累	bie tai lei	1.70
+btl	别提了	bie ti le	1.70
+bwhx	帮我核销	bang wo he xiao	1.90
+bwk	帮我看	bang wo kan	2.60
+bwkx	帮我看下	bang wo kan xia	1.90
+bwl	备忘录	bei wang lu	2.80
+bwl	别忘了	bie wang le	1.70
+bxwt	必现问题	bi xian wen ti	1.90
+byd	不一定	bu yi ding	1.70
+byl	不用了	bu yong le	2.60
+byq	编译器	bian yi qi	2.60
+byx	不用谢	bu yong xie	2.60
+byxc	不要香菜	bu yao xiang cai	1.90
+bzd	不知道	bu zhi dao	2.80
+bzj	不着急	bu zhao ji	1.70
+bzj	别着急	bie zhao ji	1.70
+bzl	别着凉	bie zhao liang	1.70
+bztl	别折腾了	bie zhe teng le	1.90
+bzy	别在意	bie zai yi	1.70
+cbd	差不多	cha bu duo	1.70
+cbdb	差不多吧	cha bu duo ba	1.90
+cdb	充电宝	chong dian bao	1.70
+cdz	充电桩	chong dian zhuang	2.80
+chg	吃火锅	chi huo guo	2.80
+chl	撤回了	che hui le	1.70
+ckgx	词库更新	ci ku geng xin	2.60
+ckr	吃烤肉	chi kao rou	1.70
+clm	吃了吗	chi le ma	1.70
+clyx	重连一下	chong lian yi xia	1.90
+cnyz	菜鸟驿站	cai niao yi zhan	1.90
+cqdn	重启电脑	chong qi dian nao	2.60
+cqss	重启试试	chong qi shi shi	1.90
+cqyx	重启一下	chong qi yi xia	1.90
+crl	吃日料	chi ri liao	1.70
+cshj	测试环境	ce shi huan jing	1.90
+csk	吃烧烤	chi shao kao	1.70
+csmh	吃什么好	chi shen me hao	1.90
+csyl	测试用例	ce shi yong li	2.80
+csyx	抄送一下	chao song yi xia	1.90
+ctbz	草台班子	cao tai ban zi	1.90
+cwj	传文件	chuan wen jian	2.60
+cxb	插线板	cha xian ban	1.70
+cxd	充下电	chong xia dian	1.70
+cxy	程序员	cheng xu yuan	2.80
+cyd	差一点	cha yi dian	1.70
+cyl	差远了	cha yuan le	1.70
+cylm	吃药了吗	chi yao le ma	1.90
+cyx	串一下	chuan yi xia	1.70
+cyx	吃夜宵	chi ye xiao	1.70
+cyx	测一下	ce yi xia	1.70
+czyx	重装一下	chong zhuang yi xia	1.90
+czz	吃自助	chi zi zhu	1.70
+dbd	对不对	dui bu dui	2.60
+dbdz	打包带走	da bao dai zou	1.90
+dbk	打不开	da bu kai	1.70
+dbk	点不开	dian bu kai	1.70
+dbs	登不上	deng bu shang	1.70
+dbsq	登不上去	deng bu shang qu	1.90
+dcbc	大差不差	da cha bu cha	1.90
+dcd	多穿点	duo chuan dian	1.70
+dcl	堵车了	du che le	1.70
+dcl	待处理	dai chu li	1.70
+dcq	打车去	da che qu	2.40
+dcyx	导出一下	dao chu yi xia	1.90
+ddcx	滴滴出行	di di chu xing	1.90
+ddh	打电话	da dian hua	2.80
+ddhy	钉钉会议	ding ding hui yi	1.90
+dfl	多放辣	duo fang la	1.70
+dgd	大概的	da gai de	2.60
+dgd	打工的	da gong de	2.40
+dgr	打工人	da gong ren	1.70
+dgz	点个赞	dian ge zan	1.70
+dhd	等红灯	deng hong deng	1.70
+dhe	待会儿	dai hui er	1.70
+dhe	等会儿	deng hui er	1.70
+dhfn	待会发你	dai hui fa ni	1.90
+dhj	待会见	dai hui jian	2.00
+dhk	对话框	dui hua kuang	2.60
+dhk	电话卡	dian hua ka	1.70
+dhl	导航栏	dao hang lan	2.60
+dhl	待会聊	dai hui liao	2.00
+dhrs	多喝热水	duo he re shui	2.20
+djdl	大吉大利	da ji da li	1.90
+djk	登机口	deng ji kou	1.70
+djlm	到家了吗	dao jia le ma	2.20
+djq	代金券	dai jin quan	1.70
+dkf	点咖啡	dian ka fei	1.70
+dky	都可以	dou ke yi	2.00
+dlb	得了吧	de le ba	1.70
+dlj	倒垃圾	dao la ji	1.70
+dljw	到了叫我	dao le jiao wo	2.20
+dlm	到了吗	dao le ma	2.00
+dls	到了说	dao le shuo	2.00
+dm	代码	dai ma	0.80
+dmsc	代码审查	dai ma shen cha	2.60
+dmx	大模型	da mo xing	3.00
+dnb	电脑版	dian nao ban	2.60
+dnb	电脑包	dian nao bao	1.70
+dnc	点奶茶	dian nai cha	1.70
+dqr	待确认	dai que ren	1.70
+dryx	导入一下	dao ru yi xia	1.90
+dshk	到时候看	dao shi hou kan	1.90
+dsj	大数据	da shu ju	3.20
+dsq	多少钱	duo shao qian	1.70
+dwak	端午安康	duan wu an kang	1.90
+dwl	断网了	duan wang le	1.70
+dwm	点外卖	dian wai mai	2.80
+dws	待完善	dai wan shan	1.70
+dwyx	等我一下	deng wo yi xia	1.90
+dxb	都行吧	dou xing ba	2.00
+dxdx	多谢多谢	duo xie duo xie	2.20
+dxfn	等下发你	deng xia fa ni	1.90
+dxl	等下聊	deng xia liao	2.00
+dxx	大小写	da xiao xie	1.70
+dxzs	等下再说	deng xia zai shuo	2.20
+dycs	单元测试	dan yuan ce shi	2.80
+dyx	等一下	deng yi xia	2.60
+dyx	对一下	dui yi xia	1.70
+dzt	肚子疼	du zi teng	2.60
+dzzc	电子榨菜	dian zi zha cai	1.90
+ewm	二维码	er wei ma	2.80
+fbcq	发不出去	fa bu chu qu	1.90
+fbfb	方不方便	fang bu fang bian	1.90
+fdz	饭搭子	fan da zi	1.70
+fgbg	发个表格	fa ge biao ge	1.90
+fgdw	发个定位	fa ge ding wei	1.90
+fghb	发个红包	fa ge hong bao	1.90
+fgjt	发个截图	fa ge jie tu	1.90
+fglj	发个链接	fa ge lian jie	1.90
+fgn	发给你	fa gei ni	2.80
+fgwd	发个文档	fa ge wen dang	1.90
+fgz	发工资	fa gong zi	1.70
+fhlm	发货了吗	fa huo le ma	1.90
+fmk	放门口	fang men kou	1.70
+fnl	发你了	fa ni le	1.70
+fpyq	发朋友圈	fa peng you quan	1.90
+fpyx	复盘一下	fu pan yi xia	1.90
+fql	发群里	fa qun li	1.70
+fshy	飞书会议	fei shu hui yi	1.90
+fwq	服务器	fu wu qi	2.80
+fwx	发微信	fa wei xin	2.80
+fwx	发我下	fa wo xia	1.70
+fwyx	发我一下	fa wo yi xia	1.90
+fxdl	反向代理	fan xiang dai li	2.60
+fxl	复现了	fu xian le	1.70
+fxx	发消息	fa xiao xi	2.60
+fyj	发邮件	fa you jian	2.60
+fyx	发一下	fa yi xia	1.70
+fzhb	分支合并	fen zhi he bing	2.60
+gaj	过安检	guo an jian	1.70
+gbh	搞不好	gao bu hao	1.70
+gcs	逛超市	guang chao shi	1.70
+gcw	刚吃完	gang chi wan	2.00
+gddt	高德地图	gao de di tu	1.90
+gdj	刚到家	gang dao jia	2.00
+gdl	搞定了	gao ding le	1.70
+gfa	改方案	gai fang an	1.70
+gfq	干饭去	gan fan qu	1.70
+ghl	刚回来	gang hui lai	2.00
+ghm	钢化膜	gang hua mo	1.70
+gjj	公积金	gong ji jin	2.80
+gjk	公交卡	gong jiao ka	1.70
+gjl	工具栏	gong ju lan	2.60
+gjyx	跟进一下	gen jin yi xia	1.90
+gkd	刚看到	gang kan dao	2.80
+gkj	刚看见	gang kan jian	2.00
+glgl	够了够了	gou le gou le	1.90
+gmn	干嘛呢	gan ma ne	1.70
+gmw	刚忙完	gang mang wan	2.00
+gnf	给你发	gei ni fa	2.60
+gqc	刚起床	gang qi chuang	2.00
+gqkl	国庆快乐	guo qing kuai le	1.90
+gql	搞起来	gao qi lai	1.70
+grsd	个人所得	ge ren suo de	2.40
+gsn	干啥呢	gan sha ne	1.70
+gtj	改天见	gai tian jian	2.00
+gtl	改天聊	gai tian liao	2.00
+gtyx	沟通一下	gou tong yi xia	1.90
+gtz	高铁站	gao tie zhan	2.80
+gtzy	改天再约	gai tian zai yue	2.20
+gwc	购物车	gou wu che	2.80
+gxb	刚下班	gang xia ban	2.00
+gxfc	恭喜发财	gong xi fa cai	1.90
+gxgx	感谢感谢	gan xie gan xie	2.20
+gxgx	恭喜恭喜	gong xi gong xi	1.90
+gxpm	共享屏幕	gong xiang ping mu	1.90
+gxwz	刚洗完澡	gang xi wan zao	2.20
+gxyx	更新一下	geng xin yi xia	1.90
+gyx	改一下	gai yi xia	1.70
+gyx	过一下	guo yi xia	1.70
+gzh	公众号	gong zhong hao	1.70
+gzsl	工作顺利	gong zuo shun li	1.90
+hbc	很不错	hen bu cuo	1.70
+hbh	好不好	hao bu hao	2.60
+hbry	好不容易	hao bu rong yi	1.90
+hcp	火车票	huo che piao	2.80
+hcs	候车室	hou che shi	1.70
+hdb	好的吧	hao de ba	2.00
+hdfb	灰度发布	hui du fa bu	1.90
+hdn	好的呢	hao de ne	2.60
+hdr	好多人	hao duo ren	1.70
+hds	喝点啥	he dian sha	1.70
+hds	好多事	hao duo shi	1.70
+hdsd	好的收到	hao de shou dao	2.20
+hdy	好的呀	hao de ya	2.00
+hdyx	核对一下	he dui yi xia	1.90
+hfa	好烦啊	hao fan a	1.70
+hhb	还好吧	hai hao ba	2.40
+hhh	哈哈哈	ha ha ha	2.00
+hhhh	哈哈哈哈	ha ha ha ha	2.20
+hhm	还好吗	hai hao ma	1.70
+hhxx	好好休息	hao hao xiu xi	2.20
+hjbj	好久不见	hao jiu bu jian	1.90
+hjbl	环境变量	huan jing bian liang	2.80
+hjh	好家伙	hao jia huo	1.70
+hjl	含金量	han jin liang	1.70
+hka	好卡啊	hao ka a	1.70
+hka	好困啊	hao kun a	1.70
+hkf	喝咖啡	he ka fei	2.80
+hkfm	喝咖啡吗	he ka fei ma	1.90
+hkx	好开心	hao kai xin	1.70
+hky	还可以	hai ke yi	1.70
+hla	好冷啊	hao leng a	1.70
+hla	好累啊	hao lei a	1.70
+hld	红绿灯	hong lv deng	2.60
+hlh	好厉害	hao li hai	1.70
+hmc	还没吃	hai mei chi	1.70
+hmd	还没到	hai mei dao	1.70
+hmf	好麻烦	hao ma fan	1.70
+hmh	还没好	hai mei hao	1.70
+hnc	喝奶茶	he nai cha	2.80
+hncm	喝奶茶吗	he nai cha ma	1.90
+hpfx	好评返现	hao ping fan xian	1.90
+hpl	黑屏了	hei ping le	1.70
+hra	好热啊	hao re a	1.70
+hrg	活人感	huo ren gan	1.70
+htj	后天见	hou tian jian	2.00
+htj	回头见	hui tou jian	2.00
+htl	回头聊	hui tou liao	2.00
+htzs	回头再说	hui tou zai shuo	2.20
+hwl	红温了	hong wen le	1.70
+hxb	还行吧	hai xing ba	1.70
+hxc	候选词	hou xuan ci	2.80
+hxyx	核销一下	he xiao yi xia	1.90
+hyb	喝一杯	he yi bei	1.70
+hym	还有吗	hai you ma	1.70
+hysm	还有事吗	hai you shi ma	1.90
+hzjb	还在加班	hai zai jia ban	1.90
+hzls	还在路上	hai zai lu shang	1.90
+hzm	还在忙	hai zai mang	1.70
+jbf	加班费	jia ban fei	1.70
+jbky	基本可以	ji ben ke yi	1.90
+jbq	进不去	jin bu qu	1.70
+jdds	记得带伞	ji de dai san	2.20
+jdl	几点了	ji dian le	1.70
+jdl	讲道理	jiang dao li	1.70
+jdm	救大命	jiu da ming	1.70
+jgc	叫个车	jiao ge che	1.70
+jgd	加个蛋	jia ge dan	1.70
+jgg	九宫格	jiu gong ge	2.80
+jghy	加个好友	jia ge hao you	1.90
+jgq	建个群	jian ge qun	1.70
+jgt	截个图	jie ge tu	1.70
+jgwx	加个微信	jia ge wei xin	1.90
+jjz	绝绝子	jue jue zi	1.70
+jkd	寄快递	ji kuai di	1.70
+jpk	检票口	jian piao kou	1.70
+jqyk	假期愉快	jia qi yu kuai	1.90
+jrkl	节日快乐	jie ri kuai le	1.90
+jsb	记事本	ji shi ben	2.60
+jsf	健身房	jian shen fang	2.80
+jsnh	精神内耗	jing shen nei hao	1.90
+jsq	计算器	ji suan qi	2.60
+jsz	驾驶证	jia shi zheng	1.70
+jtb	剪贴板	jian tie ban	3.20
+jtk	仅退款	jin tui kuan	1.70
+jtmm	今天忙吗	jin tian mang ma	1.90
+jtws	今天晚上	jin tian wan shang	2.60
+jtxw	今天下午	jin tian xia wu	2.40
+jxjp	机械键盘	ji xie jian pan	1.90
+jxz	进行中	jin xing zhong	1.70
+jyl	静音了	jing yin le	1.70
+jyw	局域网	ju yu wang	2.80
+jyyx	解压一下	jie ya yi xia	1.90
+jyz	加油站	jia you zhan	1.70
+jzd	讲真的	jiang zhen de	1.70
+jzej	降噪耳机	jiang zao er ji	1.90
+jzy	就这样	jiu zhe yang	2.60
+jzyb	就这样吧	jiu zhe yang ba	2.20
+kbky	可不可以	ke bu ke yi	2.80
+kbsm	可不是嘛	ke bu shi ma	1.90
+kbzd	可不咋的	ke bu za de	1.90
+kct	快充头	kuai chong tou	1.70
+kdg	快递柜	kuai di gui	2.80
+kdl	快到了	kuai dao le	2.00
+kdy	看电影	kan dian ying	2.60
+kfp	开发票	kai fa piao	1.70
+kfz	开发者	kai fa zhe	2.60
+kgh	开个会	kai ge hui	1.70
+kgrd	开个热点	kai ge re dian	1.90
+kjj	快捷键	kuai jie jian	2.80
+kkxx	开开心心	kai kai xin xin	1.90
+klkl	快了快了	kuai le kuai le	2.20
+kmdl	快没电了	kuai mei dian le	1.90
+knb	看你吧	kan ni ba	1.70
+kqk	看情况	kan qing kuang	1.70
+kqs	客气啥	ke qi sha	2.00
+ksj	看时间	kan shi jian	1.70
+ksl	卡死了	ka si le	1.70
+ksp	开视频	kai shi pin	2.40
+kss	可算是	ke suan shi	1.70
+kwx	开玩笑	kai wan xiao	1.70
+kyd	可以的	ke yi de	2.60
+kyky	可以可以	ke yi ke yi	2.20
+kyx	看一下	kan yi xia	2.60
+kyy	看一眼	kan yi yan	1.70
+kzb	看着办	kan zhe ban	1.70
+kzl	卡住了	ka zhu le	1.70
+kzw	扩展坞	kuo zhan wu	1.70
+lbj	来不及	lai bu ji	1.70
+lbjl	来不及了	lai bu ji le	1.90
+lbsw	连不上网	lian bu shang wang	1.90
+ldb	拉倒吧	la dao ba	1.70
+ldj	来得及	lai de ji	1.70
+ldp	离大谱	li da pu	1.70
+lgh	拉个会	la ge hui	1.70
+lgp	录个屏	lu ge ping	1.70
+lgq	拉个群	la ge qun	1.70
+lhl	厉害了	li hai le	2.00
+lhl	拉黑了	la hei le	1.70
+llk	流量卡	liu liang ka	1.70
+llq	浏览器	liu lan qi	2.80
+lpl	蓝屏了	lan ping le	1.70
+lqyx	拉齐一下	la qi yi xia	1.90
+lss	老实说	lao shi shuo	1.70
+lsxx	路上小心	lu shang xiao xin	2.20
+ltw	量体温	liang ti wen	1.70
+ltyk	旅途愉快	lv tu yu kuai	1.90
+lwjq	拉我进群	la wo jin qun	1.90
+lxwx	连下无线	lian xia wu xian	1.90
+lyb	来一杯	lai yi bei	1.70
+lydz	旅游搭子	lv you da zi	1.90
+lyej	蓝牙耳机	lan ya er ji	1.90
+lyq	路由器	lu you qi	1.70
+lyx	聊一下	liao yi xia	1.70
+lyxq	拉一下群	la yi xia qun	1.90
+mazt	明暗主题	ming an zhu ti	2.40
+mbc	蛮不错	man bu cuo	2.40
+mbf	没办法	mei ban fa	1.70
+mbm	忙不忙	mang bu mang	2.60
+mby	没必要	mei bi yao	1.70
+mdk	慢点开	man dian kai	2.00
+mdl	没电了	mei dian le	1.70
+mdr	免打扰	mian da rao	1.70
+mfl	麻烦了	ma fan le	2.00
+mfl	麻烦啦	ma fan la	2.00
+mfn	麻烦你	ma fan ni	2.60
+mfnl	麻烦你了	ma fan ni le	2.20
+mgx	没关系	mei guan xi	2.60
+mgxl	没关系啦	mei guan xi la	2.20
+mhd	蛮好的	man hao de	1.70
+mhxx	没回消息	mei hui xiao xi	1.90
+mkd	没看到	mei kan dao	1.70
+mkq	没看清	mei kan qing	1.70
+mlh	命令行	ming ling hang	2.80
+mmb	没毛病	mei mao bing	2.00
+mmgl	密码管理	mi ma guan li	2.60
+mml	慢慢来	man man lai	1.70
+msd	马上到	ma shang dao	2.00
+msgq	马上过去	ma shang guo qu	2.20
+msj	没时间	mei shi jian	2.60
+msjh	马上就好	ma shang jiu hao	2.20
+msl	马上来	ma shang lai	2.00
+msms	没事没事	mei shi mei shi	2.20
+mss	没啥事	mei sha shi	1.70
+mtj	明天见	ming tian jian	2.00
+mtq	没听清	mei ting qing	1.70
+mtsw	明天上午	ming tian shang wu	2.60
+mtxw	明天下午	ming tian xia wu	2.40
+mwl	忙完聊	mang wan liao	2.00
+mwl	没网了	mei wang le	1.70
+mwt	没问题	mei wen ti	2.60
+mwzs	忙完再说	mang wan zai shuo	2.20
+mxh	没信号	mei xin hao	1.70
+mzy	没注意	mei zhu yi	1.70
+nbn	能不能	neng bu neng	2.80
+ndb	你定吧	ni ding ba	1.70
+nh	你好	ni hao	1.00
+nhb	那好吧	na hao ba	2.00
+nhwd	内核稳定	nei he wen ding	1.90
+njdb	你决定吧	ni jue ding ba	1.90
+nkb	那可不	na ke bu	1.70
+nkd	拿快递	na kuai di	2.80
+nkk	你看看	ni kan kan	2.60
+nlm	哪里买	na li mai	1.70
+nlnl	哪里哪里	na li na li	2.20
+nnl	拿捏了	na nie le	1.70
+nss	你试试	ni shi shi	1.70
+nwct	内网穿透	nei wang chuan tou	2.80
+nxb	那行吧	na xing ba	2.00
+nxm	你先忙	ni xian mang	2.00
+nxzy	那先这样	na xian zhe yang	2.20
+nyds	哪有的事	na you de shi	1.90
+nzj	年终奖	nian zhong jiang	2.80
+nzw	闹着玩	nao zhe wan	1.70
+oxwt	偶现问题	ou xian wen ti	1.90
+paxl	平安喜乐	ping an xi le	1.90
+pcyx	排查一下	pai cha yi xia	1.90
+pdd	拼多多	pin duo duo	1.70
+pdg	配得感	pei de gan	1.70
+pfl	破防了	po fang le	1.70
+pgsj	苹果手机	ping guo shou ji	2.60
+pgyx	评估一下	ping gu yi xia	1.90
+ppaa	平平安安	ping ping an an	1.90
+pyd	便宜点	pian yi dian	1.70
+pyp	拍一拍	pai yi pai	1.70
+pyq	朋友圈	peng you quan	2.80
+pyx	碰一下	peng yi xia	1.70
+qbj	请病假	qing bing jia	1.70
+qbtj	请半天假	qing ban tian jia	1.90
+qbwt	去冰微糖	qu bing wei tang	1.90
+qcf	去吃饭	qu chi fan	1.70
+qcsj	前程似锦	qian cheng si jin	1.90
+qgj	请个假	qing ge jia	1.70
+qjp	全键盘	quan jian pan	2.60
+qjs	去健身	qu jian shen	1.70
+qkd	取快递	qu kuai di	2.80
+qls	群里说	qun li shuo	1.70
+qpb	去跑步	qu pao bu	1.70
+qryx	确认一下	que ren yi xia	1.90
+qsb	其实吧	qi shi ba	1.70
+qsj	请事假	qing shi jia	1.70
+qsl	去睡了	qu shui le	2.00
+qsms	浅色模式	qian se mo shi	2.60
+qxhc	清下缓存	qing xia huan cun	1.90
+qxjz	情绪价值	qing xu jia zhi	1.90
+qytj	请一天假	qing yi tian jia	1.90
+qywx	企业微信	qi ye wei xin	1.90
+rgzn	人工智能	ren gong zhi neng	2.80
+rxf	热修复	re xiu fu	1.70
+sbb	随便吧	sui bian ba	1.70
+sbcl	刷不出来	shua bu chu lai	1.90
+sbd	收不到	shou bu dao	1.70
+sbd	说不定	shuo bu ding	1.70
+sbkk	顺便看看	shun bian kan kan	1.90
+sbl	说白了	shuo bai le	1.70
+sbs	是不是	shi bu shi	2.80
+sbst	少冰少糖	shao bing shao tang	1.90
+sbz	说不准	shuo bu zhun	1.70
+scg	松弛感	song chi gan	1.70
+schj	生产环境	sheng chan huan jing	1.90
+sdd	说到底	shuo dao di	1.70
+sdl	收到了	shou dao le	2.60
+sdl	收到啦	shou dao la	2.00
+sdl	删掉了	shan diao le	1.70
+sdxx	收到谢谢	shou dao xie xie	2.20
+sdys	说的也是	shuo de ye shi	1.90
+sdyx	稍等一下	shao deng yi xia	1.90
+sfc	顺风车	shun feng che	1.70
+sfkm	扫付款码	sao fu kuan ma	1.90
+sfy	少放盐	shao fang yan	1.70
+sfz	身份证	shen fen zheng	2.80
+sgm	扫个码	sao ge ma	1.70
+shl	说好了	shuo hao le	1.70
+shsm	送货上门	song huo shang men	1.90
+sjb	手机版	shou ji ban	2.60
+sjh	手机号	shou ji hao	2.60
+sjk	数据库	shu ju ku	2.80
+sjk	手机壳	shou ji ke	1.70
+sjl	死机了	si ji le	1.70
+sjx	数据线	shu ju xian	1.70
+sjyx	升级一下	sheng ji yi xia	1.90
+slb	算了吧	suan le ba	1.70
+slm	睡了吗	shui le ma	1.70
+sm	什么	shen me	1.00
+smqc	扫码骑车	sao ma qi che	1.90
+smqk	什么情况	shen me qing kuang	2.80
+smsh	什么时候	shen me shi hou	1.90
+smys	什么意思	shen me yi si	1.90
+smzf	扫码支付	sao ma zhi fu	1.90
+snb	随你便	sui ni bian	1.70
+sph	视频号	shi pin hao	1.70
+sptg	审批通过	shen pi tong guo	1.90
+sqk	啥情况	sha qing kuang	2.60
+srf	输入法	shu ru fa	2.80
+srk	输入框	shu ru kuang	2.80
+srkl	生日快乐	sheng ri kuai le	1.90
+ssk	搜索框	sou suo kuang	2.60
+ssk	试试看	shi shi kan	1.70
+ssll	顺顺利利	shun shun li li	1.90
+ssms	深色模式	shen se mo shi	2.60
+ssp	刷视频	shua shi pin	2.60
+stjk	身体健康	shen ti jian kang	1.90
+stl	上头了	shang tou le	1.70
+stl	闪退了	shan tui le	1.70
+sxcz	神仙操作	shen xian cao zuo	1.90
+sxyx	刷新一下	shua xin yi xia	1.90
+sys	啥意思	sha yi si	1.70
+syx	说一下	shuo yi xia	2.40
+syx	扫一下	sao yi xia	1.70
+syx	试一下	shi yi xia	1.70
+szd	说真的	shuo zhen de	1.70
+tbl	太棒了	tai bang le	1.70
+tbyx	同步一下	tong bu yi xia	1.90
+tcc	停车场	ting che chang	2.80
+tcf	停车费	ting che fei	1.70
+tggl	太尴尬了	tai gan ga le	1.90
+tgq	团购券	tuan gou quan	1.70
+tgxl	太感谢了	tai gan xie le	2.20
+thb	天花板	tian hua ban	1.70
+thd	挺好的	ting hao de	2.60
+thh	退换货	tui huan huo	1.70
+thtk	退货退款	tui huo tui kuan	1.90
+thxl	太好笑了	tai hao xiao le	1.90
+tjl	太卷了	tai juan le	1.70
+tjyx	推进一下	tui jin yi xia	1.90
+tkal	太可爱了	tai ke ai le	1.90
+tkl	太酷了	tai ku le	1.70
+tkql	太客气了	tai ke qi le	2.20
+tkzl	太夸张了	tai kua zhang le	1.90
+tljy	天冷加衣	tian leng jia yi	2.20
+tlpl	太离谱了	tai li pu le	1.90
+tmd	透明度	tou ming du	2.40
+tml	太美了	tai mei le	1.70
+tnd	听你的	ting ni de	1.70
+tnl	太牛了	tai niu le	2.00
+tnl	太难了	tai nan le	1.70
+tpyd	挺便宜的	ting pian yi de	1.90
+tql	太强了	tai qiang le	2.00
+tqyb	天气预报	tian qi yu bao	2.80
+tsl	太帅了	tai shuai le	1.70
+tsp	提审批	ti shen pi	1.70
+ttd	妥妥的	tuo tuo de	1.70
+ttkx	天天开心	tian tian kai xin	1.90
+twd	听我的	ting wo de	1.70
+txhy	腾讯会议	teng xun hui yi	1.90
+txl	太香了	tai xiang le	1.70
+txrl	太吓人了	tai xia ren le	1.90
+tzb	特种兵	te zhong bing	1.70
+tzl	通知栏	tong zhi lan	2.60
+tzl	太赞了	tai zan le	1.70
+tzml	太折磨了	tai zhe mo le	1.90
+wbb	未必吧	wei bi ba	1.70
+wdfn	晚点发你	wan dian fa ni	1.90
+wdh	稳得很	wen de hen	1.70
+wdkl	忘打卡了	wang da ka le	1.90
+wdl	晚点聊	wan dian liao	2.00
+wdzs	晚点再说	wan dian zai shuo	2.20
+wffx	无法复现	wu fa fu xian	1.90
+wfgx	万分感谢	wan fen gan xie	2.20
+wgj	我感觉	wo gan jue	1.70
+wjcs	文件传输	wen jian chuan shu	2.80
+wjd	我觉得	wo jue de	2.80
+wjd	我记得	wo ji de	1.70
+wjj	文件夹	wen jian jia	1.70
+wkk	我看看	wo kan kan	2.60
+wmb	我明白	wo ming bai	2.60
+wmdl	外卖到了	wai mai dao le	1.90
+wscs	晚上吃啥	wan shang chi sha	1.90
+wshm	网速好慢	wang su hao man	1.90
+wsj	晚上见	wan shang jian	2.00
+wsm	为什么	wei shen me	2.80
+wsry	万事如意	wan shi ru yi	1.90
+wss	我试试	wo shi shi	1.70
+wsss	万事顺遂	wan shi shun sui	1.90
+wsw	无所谓	wu suo wei	1.70
+wtkl	网太卡了	wang tai ka le	1.90
+wx	微信	wei xin	1.80
+wxkk	我先看看	wo xian kan kan	1.90
+wxml	我先忙了	wo xian mang le	2.20
+wxsb	无线鼠标	wu xian shu biao	1.90
+wxx	我想想	wo xiang xiang	1.70
+wyc	网约车	wang yue che	1.70
+wysl	无语死了	wu yu si le	1.90
+wyw	我以为	wo yi wei	1.70
+wyx	玩游戏	wan you xi	2.60
+wyx	问一下	wen yi xia	2.60
+wzd	我知道	wo zhi dao	2.80
+xbh	下班后	xia ban hou	2.80
+xbhl	笑不活了	xiao bu huo le	1.90
+xbx	行不行	xing bu xing	2.60
+xcj	下次见	xia ci jian	2.00
+xcl	先撤了	xian che le	2.00
+xcx	小程序	xiao cheng xu	2.80
+xcyd	下次一定	xia ci yi ding	2.20
+xdbc	相当不错	xiang dang bu cuo	1.90
+xft	悬浮条	xuan fu tiao	2.60
+xhj	下回见	xia hui jian	2.00
+xhs	小红书	xiao hong shu	1.70
+xjb	性价比	xing jia bi	1.70
+xkl	辛苦了	xin ku le	2.60
+xkl	辛苦啦	xin ku la	2.00
+xlxl	行了行了	xing le xing le	1.90
+xmb	先忙吧	xian mang ba	2.00
+xnj	休年假	xiu nian jia	1.70
+xnkl	新年快乐	xin nian kuai le	1.90
+xny	新能源	xin neng yuan	2.60
+xqml	先去忙了	xian qu mang le	2.20
+xrb	写日报	xie ri bao	1.70
+xshj	线上环境	xian shang huan jing	1.90
+xsl	先睡了	xian shui le	2.00
+xsp	显示屏	xian shi ping	1.70
+xsq	小事情	xiao shi qing	2.00
+xsq	显示器	xian shi qi	1.70
+xswl	笑死我了	xiao si wo le	1.90
+xsyz	小事一桩	xiao shi yi zhuang	2.20
+xwd	写文档	xie wen dang	1.70
+xx	谢谢	xie xie	0.80
+xxn	谢谢你	xie xie ni	2.60
+xxsc	心想事成	xin xiang shi cheng	1.90
+xxy	谢谢呀	xie xie ya	2.00
+xyb	显眼包	xian yan bao	1.70
+xyk	信用卡	xin yong ka	1.70
+xyx	修一下	xiu yi xia	1.70
+xzb	写周报	xie zhou bao	1.70
+xzcz	卸载重装	xie zai chong zhuang	1.90
+xzl	先走了	xian zou le	2.00
+xzy	先这样	xian zhe yang	3.00
+xzyb	先这样吧	xian zhe yang ba	2.20
+xzyh	先这样哈	xian zhe yang ha	2.20
+ybk	医保卡	yi bao ka	1.70
+ybl	又崩了	you beng le	1.70
+yby	要不要	yao bu yao	2.60
+ydbh	已读不回	yi du bu hui	1.90
+ydk	有点卡	you dian ka	1.70
+ydkl	元旦快乐	yuan dan kuai le	1.90
+ydl	有道理	you dao li	1.70
+yfhj	预发环境	yu fa huan jing	1.90
+yfx	运费险	yun fei xian	1.70
+ygb	已关闭	yi guan bi	1.70
+ygd	应该的	ying gai de	2.00
+ygh	约个会	yue ge hui	1.70
+ygky	应该可以	ying gai ke yi	2.60
+yhe	一会儿	yi hui er	1.70
+yhfn	一会发你	yi hui fa ni	1.90
+yhj	一会见	yi hui jian	2.00
+yhk	银行卡	yin hang ka	2.80
+yhl	一会聊	yi hui liao	2.00
+yhq	优惠券	you hui quan	2.80
+yjcd	右键菜单	you jian cai dan	2.80
+yjj	已解决	yi jie jue	1.70
+ykl	有空聊	you kong liao	2.00
+ykm	有空吗	you kong ma	1.70
+ykzs	有空再说	you kong zai shuo	2.20
+ylpa	一路平安	yi lu ping an	1.90
+ylsf	一路顺风	yi lu shun feng	1.90
+ylyh	越来越好	yue lai yue hao	1.90
+ymy	有没有	you mei you	2.80
+yqah	一切安好	yi qie an hao	1.90
+yqsl	一切顺利	yi qie shun li	1.90
+ysd	已收到	yi shou dao	2.60
+ysj	有时间	you shi jian	2.60
+yss	有啥事	you sha shi	1.70
+ysx	已上线	yi shang xian	1.70
+ysyx	压缩一下	ya suo yi xia	1.90
+ytb	云同步	yun tong bu	2.60
+ywc	已完成	yi wan cheng	1.70
+yxdz	游戏搭子	you xi da zi	1.90
+yxf	已修复	yi xiu fu	1.70
+yylx	遥遥领先	yao yao ling xian	1.90
+yysr	语音输入	yu yin shu ru	2.80
+yysy	有一说一	you yi shuo yi	1.90
+yywd	一言为定	yi yan wei ding	1.90
+yzm	验证码	yan zheng ma	2.80
+yzwt	已知问题	yi zhi wen ti	1.90
+zbc	真不错	zhen bu cuo	2.60
+zbcm	准备出门	zhun bei chu men	2.20
+zbd	指不定	zhi bu ding	1.70
+zbmb	整不明白	zheng bu ming bai	1.90
+zbsl	准备睡了	zhun bei shui le	2.20
+zbxb	准备下班	zhun bei xia ban	2.20
+zdfl	真的服了	zhen de fu le	1.90
+zdgx	自动更新	zi dong geng xin	2.60
+zdjd	真的假的	zhen de jia de	1.90
+zdl	置顶了	zhi ding le	1.70
+zds	早点睡	zao dian shui	2.00
+zdt	坐地铁	zuo di tie	2.60
+zdtc	自动填充	zi dong tian chong	2.80
+zdxx	早点休息	zao dian xiu xi	2.20
+zeyz	总而言之	zong er yan zhi	1.90
+zfb	支付宝	zhi fu bao	2.80
+zfgn	转发给你	zhuan fa gei ni	1.90
+zgm	在干嘛	zai gan ma	1.70
+zgn	转给你	zhuan gei ni	1.70
+zgs	在干啥	zai gan sha	1.70
+zgt	坐高铁	zuo gao tie	1.70
+zgz	涨工资	zhang gong zi	1.70
+zhs	咋回事	za hui shi	1.70
+zhzh	祝贺祝贺	zhu he zhu he	1.90
+zjl	真绝了	zhen jue le	1.70
+zjzy	最近咋样	zui jin za yang	1.90
+zkb	再看吧	zai kan ba	1.70
+zlc	走流程	zou liu cheng	1.70
+zlp	真离谱	zhen li pu	1.70
+zls	在路上	zai lu shang	2.00
+zmb	怎么办	zen me ban	2.60
+zmb	桌面版	zhuo mian ban	2.60
+zmg	怎么搞	zen me gao	1.70
+zmgm	周末干嘛	zhou mo gan ma	1.90
+zmhs	怎么回事	zen me hui shi	2.80
+zml	怎么了	zen me le	1.70
+zmm	怎么买	zen me mai	1.70
+zmn	怎么弄	zen me nong	1.70
+zmq	怎么去	zen me qu	1.70
+zms	怎么说	zen me shuo	2.60
+zmy	怎么样	zen me yang	2.80
+zmy	怎么用	zen me yong	1.70
+zmyk	周末愉快	zhou mo yu kuai	1.90
+zmz	怎么走	zen me zou	1.70
+znl	在哪里	zai na li	1.70
+znn	在哪呢	zai na ne	1.70
+znwx	转你微信	zhuan ni wei xin	1.90
+zpl	长胖了	zhang pang le	1.70
+zqkl	中秋快乐	zhong qiu kuai le	1.90
+zrkf	早日康复	zao ri kang fu	1.90
+zscs	早上吃啥	zao shang chi sha	1.90
+zss	总算是	zong suan shi	1.70
+ztg	自提柜	zi ti gui	2.80
+ztl	状态栏	zhuang tai lan	2.60
+zwcs	中午吃啥	zhong wu chi sha	1.90
+zxdl	真香定律	zhen xiang ding lv	1.90
+zyaq	注意安全	zhu yi an quan	2.20
+zyg	整一个	zheng yi ge	1.70
+zyj	周一见	zhou yi jian	2.00
+zyxx	注意休息	zhu yi xiu xi	2.20
+zzlc	在这里吃	zai zhe li chi	1.90

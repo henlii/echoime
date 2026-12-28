@@ -71,28 +71,27 @@ fn eval_learn_cycle(data_dir: &Path) -> (usize, usize, Vec<String>) {
         .unwrap_or(1_700_000_000_000)
         .saturating_sub(1_000_000);
 
-    // 1. 简拼选词记忆：输入 xzy 明确选「先这样」（未学前不在前 5），再次打 xzy 应直接排第 1
+    // 1. 简拼选词记忆：输入 xzy 明确选非首位词「下着雨」（验证用户选择能覆盖静态简拼优先表），再次打 xzy 应直接排第 1
     {
         total += 1;
         let engine = load_runtime_engine(data_dir, true);
         let cands = engine.input_at("xzy", t0);
-        let target = cands.iter().find(|c| c.text == "先这样").cloned();
+        let target = cands.iter().find(|c| c.text == "下着雨").cloned();
         let ok = if let Some(c) = target {
             engine.record_selection_with_pinyin_at(&c.text, Some(&c.pinyin), t0);
             let after = engine.input_at("xzy", t0 + 1000);
             let top = after.first().map(|x| x.text.as_str()).unwrap_or("");
-            if top == "先这样" {
+            if top == "下着雨" {
                 true
             } else {
                 details.push(format!("FAIL learn.jianpin_pin: xzy -> top1={top}"));
                 false
             }
         } else {
-            // 即使初次不在前 20，通过显式传入输入键与词也应记住并下次召回置顶
-            engine.record_selection_with_pinyin_at("先这样", Some("xian zhe yang"), t0);
+            engine.record_selection_with_pinyin_at("下着雨", Some("xia zhe yu"), t0);
             let after = engine.input_at("xzy", t0 + 1000);
             let top = after.first().map(|x| x.text.as_str()).unwrap_or("");
-            if top == "先这样" {
+            if top == "下着雨" {
                 true
             } else {
                 details.push(format!("FAIL learn.jianpin_pin: xzy -> top1={top}"));

@@ -138,12 +138,12 @@ def fetch_text(url: str, timeout: int = 30, retries: int = 3) -> str:
     raise RuntimeError(f"拉取失败 {url}: {last_err}")
 
 
-def clamp_freq(raw_freq: float) -> int:
+def clamp_freq(raw_freq: float, max_freq: int = 100000) -> int:
     if raw_freq <= 0:
         return 3000
-    # THUOCL 词频可能高达数十万，映射到合理扩展词频区间 [500, 100000]
+    # 默认扩展词频上限保持 100000（避免 THUOCL 专业词压过日常通用词），口语/热词包可按源配置 maxFreq
     val = int(round(raw_freq))
-    return max(500, min(100000, val))
+    return max(500, min(max_freq, val))
 
 
 def parse_source_text(
@@ -151,6 +151,7 @@ def parse_source_text(
     fmt: str,
     default_freq: int,
     base_map: Dict[str, str],
+    max_freq: int = 100000,
 ) -> Dict[Tuple[str, str], int]:
     entries: Dict[Tuple[str, str], int] = {}
     in_yaml_body = fmt != "rime_yaml"
@@ -177,7 +178,7 @@ def parse_source_text(
             freq = default_freq
             if len(cols) >= 3 and cols[2]:
                 try:
-                    freq = clamp_freq(float(cols[2]))
+                    freq = clamp_freq(float(cols[2]), max_freq)
                 except ValueError:
                     freq = default_freq
         elif fmt == "rime_yaml":
@@ -192,7 +193,7 @@ def parse_source_text(
             freq = default_freq
             if len(cols) >= 3 and cols[2]:
                 try:
-                    freq = clamp_freq(float(cols[2].rstrip("%")))
+                    freq = clamp_freq(float(cols[2].rstrip("%")), max_freq)
                 except ValueError:
                     freq = default_freq
         elif fmt == "thuocl":
@@ -208,7 +209,7 @@ def parse_source_text(
             freq = default_freq
             if len(parts) >= 2:
                 try:
-                    freq = clamp_freq(float(parts[1]))
+                    freq = clamp_freq(float(parts[1]), max_freq)
                 except ValueError:
                     freq = default_freq
         else:
@@ -259,6 +260,7 @@ def curate_pack(
             fmt=parse_fmt,
             default_freq=int(src.get("defaultFreq", 3000)),
             base_map=base_map,
+            max_freq=int(src.get("maxFreq", 100000)),
         )
         for k, freq in parsed.items():
             if k not in merged or freq > merged[k]:

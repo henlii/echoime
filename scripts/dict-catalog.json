@@ -20,7 +20,8 @@
         {
           "format": "local_tsv",
           "path": "scripts/daily-colloquial.tsv",
-          "defaultFreq": 24000
+          "defaultFreq": 95000,
+          "maxFreq": 160000
         }
       ]
     },

@@ -827,7 +827,12 @@ fn abbrev_penalty(graph: &SyllableGraph, word: &BeamWord, config: &BeamConfig) -
         return 0.0;
     }
     let tail = if word.ends_abbrev && word.end == graph.len() {
-        config.tail_abbrev_cost
+        // 仅限前段全拼、末尾 1 个声母缩略的 3 音节以上已知整词，减轻尾声母惩罚且不干扰拼写纠错
+        if word.known && word.syllable_count >= 3 && word.abbrev == 1 {
+            0.5 * config.tail_abbrev_cost
+        } else {
+            config.tail_abbrev_cost
+        }
     } else {
         0.0
     };

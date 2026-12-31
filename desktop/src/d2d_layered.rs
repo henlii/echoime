@@ -310,10 +310,13 @@ pub mod win {
 
             let mut rendered = false;
             for attempt in 0..2 {
-                let end_res = unsafe {
-                    if d2d.dc_rt.BindDC(self.mem_dc, &bind_rc).is_err() {
-                        return false;
+                if unsafe { d2d.dc_rt.BindDC(self.mem_dc, &bind_rc) }.is_err() {
+                    if attempt == 0 && d2d.recreate_target().is_ok() {
+                        continue;
                     }
+                    return false;
+                }
+                let end_res = unsafe {
                     let xform = Matrix3x2 {
                         M11: scale,
                         M12: 0.0,

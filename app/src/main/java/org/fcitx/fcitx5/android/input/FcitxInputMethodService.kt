@@ -354,7 +354,13 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     private fun handleDeleteSurrounding(before: Int, after: Int) {
         val ic = currentInputConnection ?: return
         if (before > 0) {
-            selection.predictOffset(-before)
+            val latest = selection.latest
+            if (latest.start >= 0 && latest.end >= 0) {
+                selection.predict(
+                    (latest.start - before).coerceAtLeast(0),
+                    (latest.end - before).coerceAtLeast(0)
+                )
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             ic.deleteSurroundingTextInCodePoints(before, after)
@@ -415,6 +421,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     }
 
     private fun handleArrowKey(keyCode: Int) {
+        val ic = currentInputConnection ?: return
         val type = currentInputEditorInfo.inputType and InputType.TYPE_MASK_CLASS
         val variation = currentInputEditorInfo.inputType and InputType.TYPE_MASK_VARIATION
         if (type == InputType.TYPE_NULL ||
@@ -425,13 +432,18 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             return
         }
         val (start, end) = currentInputSelection
+        if (start < 0 || end < 0) {
+            sendDownUpKeyEvents(keyCode)
+            return
+        }
         val offset = if (start == end) 1 else 0
         val target = when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_LEFT -> start - offset
-            KeyEvent.KEYCODE_DPAD_RIGHT -> end + offset
+            KeyEvent.KEYCODE_DPAD_LEFT -> (start - offset).coerceAtLeast(0)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> (end + offset).coerceAtLeast(0)
             else -> return
         }
-        currentInputConnection.setSelection(target, target)
+        selection.predict(target)
+        ic.setSelection(target, target)
     }
 
     private fun shouldApplyAutoSpaceCnEn(): Boolean {
@@ -482,15 +494,24 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         }
         // when composing text equals commit content, finish composing text as-is
         if (composing.isNotEmpty() && composingText.toString() == effectiveText) {
-            val c = if (cursor == -1) effectiveText.length else cursor
-            val target = composing.start + c
+            val c = if (cursor == -1) effectiveText.length else cursor.coerceIn(0, effectiveText.length)
+            val compStart = composing.start
             resetComposingState()
-            ic.withBatchEdit {
-                if (selection.current.start != target) {
-                    selection.predict(target)
-                    ic.setSelection(target, target)
-                }
+            if (compStart < 0) {
                 ic.finishComposingText()
+                val moveLeft = effectiveText.codePointCount(c, effectiveText.length)
+                repeat(moveLeft) {
+                    sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
+                }
+            } else {
+                val target = (compStart + c).coerceAtLeast(0)
+                ic.withBatchEdit {
+                    if (selection.current.start != target) {
+                        selection.predict(target)
+                        ic.setSelection(target, target)
+                    }
+                    ic.finishComposingText()
+                }
             }
             return
         }
@@ -499,10 +520,20 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         val start = if (composing.isEmpty()) selection.latest.start else composing.start
         resetComposingState()
         if (cursor == -1) {
-            selection.predict(start + effectiveText.length)
+            if (start >= 0) {
+                selection.predict(start + effectiveText.length)
+            }
             ic.commitText(effectiveText, 1)
+        } else if (start < 0) {
+            ic.commitText(effectiveText, 1)
+            val safeCursor = cursor.coerceIn(0, effectiveText.length)
+            val moveLeft = effectiveText.codePointCount(safeCursor, effectiveText.length)
+            repeat(moveLeft) {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
+            }
         } else {
-            val target = start + cursor
+            val safeCursor = cursor.coerceIn(0, effectiveText.length)
+            val target = (start + safeCursor).coerceAtLeast(0)
             selection.predict(target)
             ic.withBatchEdit {
                 commitText(effectiveText, 1)

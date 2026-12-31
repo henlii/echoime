@@ -319,7 +319,7 @@ WowTypeEngine::~WowTypeEngine() {
     }
 }
 
-WowtypeSessionConfig WowTypeEngine::sessionConfig() const {
+WowtypeSessionConfig WowTypeEngine::sessionConfig(bool sensitive, bool forceHalfwidth) const {
     WowtypeSessionConfig cfg{};
     cfg.size = sizeof(WowtypeSessionConfig);
     cfg.page_size = 9;
@@ -330,7 +330,7 @@ WowtypeSessionConfig WowTypeEngine::sessionConfig() const {
     cfg.page_keys = WOWTYPE_PAGE_KEYS_MINUS;
     cfg.select_keys = WOWTYPE_SELECT_KEYS_OFF;
     cfg.pick_char = 1;
-    cfg.punct_style = 0; // 全角中文标点
+    cfg.punct_style = forceHalfwidth ? 1 : 0; // 密码框强制半角，正常会话全角中文标点
     cfg.auto_space = 0;
     cfg.shift_toggle = WOWTYPE_SHIFT_TOGGLE_OFF;
     cfg.shift_tap_ms = 500;
@@ -344,10 +344,51 @@ WowtypeSessionConfig WowTypeEngine::sessionConfig() const {
     cfg.wubi_hint = 1;
     cfg.translate_key = 0;
     cfg.association = 0;
-    cfg.auto_pair_punct = 0;
+    cfg.auto_pair_punct = sensitive ? 0 : (autoPairPunct_.load(std::memory_order_acquire) ? 1 : 0);
     cfg.shift_double_tap = 0;
     cfg.translate_one_shot = 0;
+    cfg.numeric_punct_halfwidth =
+            sensitive ? 0 : (autoConvertSymbol_.load(std::memory_order_acquire) ? 1 : 0);
     return cfg;
+}
+
+void WowTypeEngine::reloadPunctConfig() {
+    bool autoConvertSymbol = true;
+    bool autoPairPunct = true;
+    std::ifstream in(userDir_ + "/config.ini");
+    std::string line;
+    while (std::getline(in, line)) {
+        std::string t = trim(line);
+        if (t.empty() || t[0] == '#') continue;
+        auto eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = trim(t.substr(0, eq));
+        std::string v = trim(t.substr(eq + 1));
+        if (k == "auto_convert_symbol") {
+            autoConvertSymbol = (v == "1" || v == "true");
+        } else if (k == "auto_pair_punct") {
+            autoPairPunct = (v == "1" || v == "true");
+        }
+    }
+    autoConvertSymbol_.store(autoConvertSymbol, std::memory_order_release);
+    autoPairPunct_.store(autoPairPunct, std::memory_order_release);
+    reconfigureActiveSessions();
+}
+
+void WowTypeEngine::reconfigureActiveSessions() {
+    instance_->inputContextManager().foreach([this](InputContext *ic) {
+        if (auto *state = ic->propertyFor(&factory_)) {
+            if (state->session_) {
+                bool isPassword = ic->capabilityFlags().test(CapabilityFlag::Password);
+                bool isSensitive = isPassword || ic->capabilityFlags().test(CapabilityFlag::Sensitive);
+                auto cfg = sessionConfig(isSensitive, isPassword);
+                wowtype_session_configure(state->session_, &cfg);
+                state->sensitiveSuppressed_ = isSensitive;
+                state->passwordHalfwidth_ = isPassword;
+            }
+        }
+        return true;
+    });
 }
 
 void WowTypeEngine::loadEngineBackground() {
@@ -468,6 +509,8 @@ void WowTypeEngine::applyIniConfigLocked(WowtypeEngineHandle *eng) {
     unsigned int fuzzyMask = 0;
     bool typoCorrection = true;
     bool trad = traditional_.load(std::memory_order_acquire);
+    bool autoConvertSymbol = true;
+    bool autoPairPunct = true;
 
     std::ifstream in(userDir_ + "/config.ini");
     std::string line;
@@ -486,6 +529,10 @@ void WowTypeEngine::applyIniConfigLocked(WowtypeEngineHandle *eng) {
             typoCorrection = (v == "1" || v == "true");
         } else if (k == "traditional") {
             trad = (v == "1" || v == "true");
+        } else if (k == "auto_convert_symbol") {
+            autoConvertSymbol = (v == "1" || v == "true");
+        } else if (k == "auto_pair_punct") {
+            autoPairPunct = (v == "1" || v == "true");
         }
     }
 
@@ -515,6 +562,8 @@ void WowTypeEngine::applyIniConfigLocked(WowtypeEngineHandle *eng) {
     wowtype_engine_set_typo_correction(eng, typoCorrection ? 1 : 0);
     traditional_.store(trad, std::memory_order_release);
     wowtype_engine_set_traditional(eng, trad ? 1 : 0);
+    autoConvertSymbol_.store(autoConvertSymbol, std::memory_order_release);
+    autoPairPunct_.store(autoPairPunct, std::memory_order_release);
 }
 
 void WowTypeEngine::loadExtraDictsLocked(WowtypeEngineHandle *eng) {
@@ -588,7 +637,7 @@ void WowTypeEngine::importRimeUserdbOnceLocked(WowtypeEngineHandle *eng) {
 
 void WowTypeEngine::syncUserDataLocked(WowtypeEngineHandle *eng) {
     if (!eng) return;
-    wowtype_engine_save_wait(eng, -1);
+    wowtype_engine_save_wait(eng, 2000);
     std::string userTsv = userDir_ + "/user.tsv";
     std::string histTsv = userDir_ + "/history.tsv";
     wowtype_engine_save_user_dict(eng, userTsv.c_str());
@@ -677,6 +726,21 @@ static void appendUtf8Capped(std::string &dst, const char *delta, size_t maxChar
     }
 }
 
+static void truncateUtf8Prefix(std::string &s, size_t maxChars) {
+    if (s.empty()) return;
+    if (!utf8::validate(s)) {
+        s.clear();
+        return;
+    }
+    size_t total = utf8::length(s);
+    if (total > maxChars) {
+        auto cut = utf8::ncharByteLength(s.begin(), maxChars);
+        if (cut >= 0 && static_cast<size_t>(cut) <= s.size()) {
+            s.erase(static_cast<size_t>(cut));
+        }
+    }
+}
+
 static void popLastUtf8Char(std::string &s) {
     if (s.empty()) return;
     size_t i = s.size();
@@ -699,6 +763,23 @@ static uint32_t lastUtf8Codepoint(const std::string &s) {
     }
     utf8::getNextChar(it, s.end(), &cp);
     return utf8::isValidChar(cp) ? cp : 0;
+}
+
+static uint32_t firstUtf8Codepoint(const std::string &s) {
+    if (s.empty() || !utf8::validate(s)) return 0;
+    uint32_t cp = 0;
+    utf8::getNextChar(s.begin(), s.end(), &cp);
+    return utf8::isValidChar(cp) ? cp : 0;
+}
+
+static std::string popFirstUtf8Char(std::string &s) {
+    if (s.empty() || !utf8::validate(s)) return "";
+    auto next = utf8::nextChar(s.begin());
+    size_t len = static_cast<size_t>(std::distance(s.begin(), next));
+    if (len == 0 || len > s.size()) return "";
+    std::string head = s.substr(0, len);
+    s.erase(0, len);
+    return head;
 }
 
 void WowTypeEngine::maybePersistLearning(bool forgot, bool learned) {
@@ -725,13 +806,94 @@ void WowTypeEngine::maybePersistLearning(bool forgot, bool learned) {
     }
 }
 
+static size_t utf16UnitsForCodepoints(const std::string &s, size_t cpCount) {
+    size_t units = 0;
+    size_t idx = 0;
+    auto it = s.begin();
+    while (it != s.end() && idx < cpCount) {
+        uint32_t cp = 0;
+        it = utf8::getNextChar(it, s.end(), &cp);
+        units += (cp > 0xFFFF) ? 2 : 1;
+        idx++;
+    }
+    return units;
+}
+
 void WowTypeEngine::applyFrame(InputContext *ic, WowTypeState *state, const WowtypeFrame *frame) {
     if (!ic || !state || !frame) return;
-    if (frame->commit && frame->commit[0]) {
-        ic->commitString(frame->commit);
-        // 紧跟本地上屏即时推进已同步左文，避免异步 IO 尚未回写前被旧左文覆写
+    if (frame->delete_before > 0) {
+        int del = frame->delete_before;
+        ic->deleteSurroundingText(-del, static_cast<unsigned int>(del));
         if (hasSyncedContext_) {
-            appendUtf8Capped(syncedLeftContext_, frame->commit, 160);
+            for (int i = 0; i < del; ++i) {
+                popLastUtf8Char(syncedLeftContext_);
+            }
+        }
+    }
+    if (frame->commit && frame->commit[0]) {
+        std::string commitStr(frame->commit);
+        if (frame->cursor_delta < 0 && utf8::validate(commitStr)) {
+            size_t totalCp = utf8::length(commitStr);
+            size_t back = static_cast<size_t>(-frame->cursor_delta);
+            if (back <= totalCp) {
+                size_t keepCp = totalCp - back;
+                size_t cursorUnits = utf16UnitsForCodepoints(commitStr, keepCp);
+                ic->commitStringWithCursor(commitStr, cursorUnits);
+                if (hasSyncedContext_) {
+                    auto byteCut = utf8::ncharByteLength(commitStr.begin(), keepCp);
+                    std::string leftPart = commitStr.substr(0, static_cast<size_t>(byteCut));
+                    std::string rightPart = commitStr.substr(static_cast<size_t>(byteCut));
+                    appendUtf8Capped(syncedLeftContext_, leftPart.c_str(), 160);
+                    syncedRightContext_ = rightPart + syncedRightContext_;
+                    truncateUtf8Prefix(syncedRightContext_, 48);
+                }
+            } else {
+                ic->commitString(commitStr);
+                if (hasSyncedContext_) {
+                    appendUtf8Capped(syncedLeftContext_, commitStr.c_str(), 160);
+                }
+            }
+        } else {
+            ic->commitString(commitStr);
+            // 紧跟本地上屏即时推进已同步左文，避免异步 IO 尚未回写前被旧左文覆写
+            if (hasSyncedContext_) {
+                appendUtf8Capped(syncedLeftContext_, commitStr.c_str(), 160);
+            }
+            if (frame->cursor_delta > 0) {
+                for (int i = 0; i < frame->cursor_delta; ++i) {
+                    ic->forwardKey(Key(FcitxKey_Right, KeyState::Virtual));
+                    if (hasSyncedContext_) {
+                        std::string moved = popFirstUtf8Char(syncedRightContext_);
+                        if (!moved.empty()) {
+                            appendUtf8Capped(syncedLeftContext_, moved.c_str(), 160);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (frame->cursor_delta != 0) {
+        KeySym arrow = frame->cursor_delta > 0 ? FcitxKey_Right : FcitxKey_Left;
+        int steps = frame->cursor_delta > 0 ? frame->cursor_delta : -frame->cursor_delta;
+        for (int i = 0; i < steps; ++i) {
+            ic->forwardKey(Key(arrow, KeyState::Virtual));
+            if (hasSyncedContext_) {
+                if (frame->cursor_delta > 0) {
+                    std::string moved = popFirstUtf8Char(syncedRightContext_);
+                    if (!moved.empty()) {
+                        appendUtf8Capped(syncedLeftContext_, moved.c_str(), 160);
+                    }
+                } else {
+                    hasSyncedContext_ = false;
+                    syncedLeftContext_.clear();
+                    syncedRightContext_.clear();
+                }
+            }
+        }
+    }
+    if (frame->delete_next != 0) {
+        ic->deleteSurroundingText(0, 1);
+        if (hasSyncedContext_) {
+            popFirstUtf8Char(syncedRightContext_);
         }
     }
     auto &panel = ic->inputPanel();
@@ -798,10 +960,10 @@ void WowTypeEngine::reset(const InputMethodEntry &entry, InputContextEvent &even
 }
 
 void WowTypeEngine::save() {
-    std::unique_lock<std::shared_mutex> lk(engineMu_);
+    std::shared_lock<std::shared_mutex> lk(engineMu_);
     if (!engine_) return;
-    wowtype_engine_save_user_dict(engine_, (userDir_ + "/user.tsv").c_str());
-    wowtype_engine_save_history(engine_, (userDir_ + "/history.tsv").c_str());
+    wowtype_engine_save_user_dict_async(engine_, (userDir_ + "/user.tsv").c_str());
+    wowtype_engine_save_history_async(engine_, (userDir_ + "/history.tsv").c_str());
     learnedSinceSave_ = 0;
     lastSaveMs_ = monotonicMs();
 }
@@ -840,6 +1002,7 @@ void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &confi
         const auto *rightVal = config.valueByPath("Right");
         syncedLeftContext_ = leftVal ? *leftVal : "";
         syncedRightContext_ = rightVal ? *rightVal : "";
+        truncateUtf8Prefix(syncedRightContext_, 48);
         hasSyncedContext_ = true;
         return;
     }
@@ -904,31 +1067,43 @@ void WowTypeEngine::setSubConfig(const std::string &path, const RawConfig &confi
         }
         return;
     }
+    if (path == "reload_punct") {
+        reloadPunctConfig();
+        return;
+    }
+    if (path == "learn") {
+        WowtypeEngineHandle *eng = waitEngineReady(5000);
+        if (!eng) return;
+        const auto *leftVal = config.valueByPath("Left");
+        const auto *wordVal = config.valueByPath("Word");
+        bool didLearn = false;
+        {
+            std::shared_lock<std::shared_mutex> lk(engineMu_);
+            if (engine_ && wordVal && !wordVal->empty()) {
+                if (leftVal) {
+                    wowtype_engine_set_context(engine_, leftVal->c_str());
+                }
+                wowtype_engine_record_selection(engine_, wordVal->c_str());
+                didLearn = true;
+            }
+        }
+        if (didLearn) {
+            maybePersistLearning(false, true);
+        }
+        return;
+    }
     WowtypeEngineHandle *eng = waitEngineReady(5000);
     if (!eng) return;
     std::unique_lock<std::shared_mutex> lk(engineMu_);
     if (path == "sync") {
         syncUserDataLocked(eng);
-    } else if (path == "learn") {
-        const auto *leftVal = config.valueByPath("Left");
-        const auto *wordVal = config.valueByPath("Word");
-        bool didLearn = false;
-        if (wordVal && !wordVal->empty()) {
-            if (leftVal) {
-                wowtype_engine_set_context(eng, leftVal->c_str());
-            }
-            wowtype_engine_record_selection(eng, wordVal->c_str());
-            didLearn = true;
-        }
-        lk.unlock();
-        if (didLearn) {
-            maybePersistLearning(false, true);
-        }
-        return;
     } else if (path == "reload" || path == "deploy") {
         applyIniConfigLocked(eng);
         loadCustomPhrasesLocked(eng);
         loadExtraDictsLocked(eng);
+        lk.unlock();
+        reconfigureActiveSessions();
+        return;
     }
 }
 
@@ -1030,12 +1205,25 @@ void WowTypeEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
     auto *state = ic->propertyFor(&factory_);
     if (!state || !state->session_) return;
 
+    bool isPassword = ic->capabilityFlags().test(CapabilityFlag::Password);
+    bool isSensitive = isPassword || ic->capabilityFlags().test(CapabilityFlag::Sensitive);
+
     if (!state->engineAttached_) {
         WowtypeEngineHandle *eng = waitEngineReady(3000);
         if (eng) {
             wowtype_session_set_engine(state->session_, eng);
+            auto cfg = sessionConfig(isSensitive, isPassword);
+            wowtype_session_configure(state->session_, &cfg);
+            state->sensitiveSuppressed_ = isSensitive;
+            state->passwordHalfwidth_ = isPassword;
             state->engineAttached_ = true;
         }
+    }
+    if (state->sensitiveSuppressed_ != isSensitive || state->passwordHalfwidth_ != isPassword) {
+        auto cfg = sessionConfig(isSensitive, isPassword);
+        wowtype_session_configure(state->session_, &cfg);
+        state->sensitiveSuppressed_ = isSensitive;
+        state->passwordHalfwidth_ = isPassword;
     }
     wowtype_session_set_t9(state->session_, t9Mode_.load(std::memory_order_acquire) ? 1 : 0);
 
@@ -1045,8 +1233,6 @@ void WowTypeEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
     k.modifiers = mapFcitxStates(event.key().states());
     k.release = event.isRelease() ? 1u : 0u;
     k.time_ms = monotonicMs();
-    bool isSensitive = ic->capabilityFlags().test(CapabilityFlag::Password) ||
-                       ic->capabilityFlags().test(CapabilityFlag::Sensitive);
     if (isSensitive) {
         k.hints |= WOWTYPE_KEY_HINT_NO_LEARN | WOWTYPE_KEY_HINT_NO_AUTO_SPACE;
         syncedLeftContext_.clear();
@@ -1066,7 +1252,11 @@ void WowTypeEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
             if (cp != 0) {
                 k.prev_char = cp;
             }
-            k.hints |= WOWTYPE_KEY_HINT_SURROUNDING;
+            uint32_t nextCp = firstUtf8Codepoint(syncedRightContext_);
+            if (nextCp != 0) {
+                k.next_char = nextCp;
+            }
+            k.hints |= WOWTYPE_KEY_HINT_SURROUNDING | WOWTYPE_KEY_HINT_NEXT_CHAR;
         } else if (!isComposing &&
                    ic->capabilityFlags().test(CapabilityFlag::SurroundingText) &&
                    ic->surroundingText().isValid()) {
@@ -1098,7 +1288,11 @@ void WowTypeEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                         if (cp != 0) {
                             k.prev_char = cp;
                         }
-                        k.hints |= WOWTYPE_KEY_HINT_SURROUNDING;
+                        uint32_t nextCp = firstUtf8Codepoint(right);
+                        if (nextCp != 0) {
+                            k.next_char = nextCp;
+                        }
+                        k.hints |= WOWTYPE_KEY_HINT_SURROUNDING | WOWTYPE_KEY_HINT_NEXT_CHAR;
                     }
                 }
             }
@@ -1129,6 +1323,11 @@ void WowTypeEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
             } else if (!hasCtrlAlt && k.keysym >= 0x20 && k.keysym <= 0x7E) {
                 char ch[2] = {static_cast<char>(k.keysym), '\0'};
                 appendUtf8Capped(syncedLeftContext_, ch, 160);
+            } else if (!hasCtrlAlt && k.keysym >= FcitxKey_KP_0 && k.keysym <= FcitxKey_KP_9) {
+                char ch[2] = {static_cast<char>('0' + (k.keysym - FcitxKey_KP_0)), '\0'};
+                appendUtf8Capped(syncedLeftContext_, ch, 160);
+            } else if (!hasCtrlAlt && k.keysym == FcitxKey_KP_Decimal) {
+                appendUtf8Capped(syncedLeftContext_, ".", 160);
             } else if (hasCtrlAlt ||
                        k.keysym == FcitxKey_Return || k.keysym == FcitxKey_KP_Enter ||
                        k.keysym == FcitxKey_Escape || k.keysym == FcitxKey_Tab ||

@@ -377,6 +377,8 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "onboardingCompleted": cfg.onboarding_completed,
         "imeEmojiEnabled": cfg.ime_emoji_enabled,
         "imeAutoSpaceCnEn": cfg.ime_auto_space_cn_en,
+        "imeAutoConvertSymbol": cfg.ime_auto_convert_symbol,
+        "imeAutoPairPunct": cfg.ime_auto_pair_punct,
         "imeRememberAppMode": cfg.ime_remember_app_mode,
         "offlinePrivacyMode": cfg.offline_privacy_mode,
         "autoUpdate": cfg.auto_update,
@@ -414,54 +416,61 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "enableCorrection": wcfg.enable_correction,
     });
 
-    let (transfer_sessions_json, transfer_unread_json, transfer_total_unread) =
+    let (raw_sessions, transfer_unread_json, transfer_total_unread) =
         if let Ok(chat) = state.transfer_chat.lock() {
-            let mut sessions_map = serde_json::Map::new();
             let mut unread_map = serde_json::Map::new();
+            let mut cloned_sessions = Vec::new();
             for (peer_id, list) in chat.all_sessions() {
-                let items: Vec<Value> = list
-                    .iter()
-                    .map(|m| {
-                        let preview = if m.kind == "image" && !m.local_path.is_empty() {
-                            crate::transfer_chat::build_image_preview_data_url(
-                                std::path::Path::new(&m.local_path),
-                            )
-                            .unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        json!({
-                            "id": m.id,
-                            "peerNodeId": m.peer_node_id,
-                            "senderNodeId": m.sender_node_id,
-                            "senderName": m.sender_name,
-                            "direction": m.direction,
-                            "kind": m.kind,
-                            "text": m.text,
-                            "fileName": m.file_name,
-                            "fileSize": m.file_size,
-                            "fileSizeText": fmt_size(m.file_size as i64),
-                            "mimeType": m.mime_type,
-                            "localPath": m.local_path,
-                            "remotePath": m.remote_path,
-                            "transport": m.transport,
-                            "status": m.status,
-                            "timestampMs": m.timestamp_ms,
-                            "previewDataUrl": preview,
-                        })
-                    })
-                    .collect();
-                sessions_map.insert(peer_id.clone(), Value::Array(items));
+                cloned_sessions.push((peer_id.clone(), list.clone()));
                 unread_map.insert(peer_id.clone(), json!(chat.unread_count(peer_id)));
             }
-            (
-                Value::Object(sessions_map),
-                Value::Object(unread_map),
-                chat.total_unread(),
-            )
+            (cloned_sessions, Value::Object(unread_map), chat.total_unread())
         } else {
-            (json!({}), json!({}), 0)
+            (Vec::new(), json!({}), 0)
         };
+    let transfer_sessions_json = {
+        let mut sessions_map = serde_json::Map::new();
+        for (peer_id, list) in raw_sessions {
+            let items: Vec<Value> = list
+                .iter()
+                .map(|m| {
+                    let preview = if m.kind == "image" && !m.local_path.is_empty() {
+                        crate::transfer_chat::build_image_preview_data_url(std::path::Path::new(
+                            &m.local_path,
+                        ))
+                        .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    json!({
+                        "id": m.id,
+                        "peerNodeId": m.peer_node_id,
+                        "senderNodeId": m.sender_node_id,
+                        "senderName": m.sender_name,
+                        "direction": m.direction,
+                        "kind": m.kind,
+                        "text": m.text,
+                        "fileName": m.file_name,
+                        "fileSize": m.file_size,
+                        "fileSizeText": fmt_size(m.file_size as i64),
+                        "mimeType": m.mime_type,
+                        "localPath": m.local_path,
+                        "remotePath": m.remote_path,
+                        "transport": m.transport,
+                        "status": m.status,
+                        "timestampMs": m.timestamp_ms,
+                        "previewDataUrl": preview,
+                    })
+                })
+                .collect();
+            sessions_map.insert(peer_id, Value::Array(items));
+        }
+        Value::Object(sessions_map)
+    };
+    let ai_actions_json: Vec<Value> = crate::ai_client::BUILTIN_AI_ACTIONS
+        .iter()
+        .map(|a| json!({ "id": a.id, "label": a.label }))
+        .collect();
     let peer_states_json = serde_json::to_value(state.peer_states.read().unwrap().clone())
         .unwrap_or_else(|_| json!({}));
     let direct_ready = state.direct_server.read().unwrap().is_some();
@@ -506,6 +515,7 @@ pub fn build_snapshot_json(state: &AppState, kind: WindowKind) -> Value {
         "aiOutputText": state.ai_output_text.read().unwrap().clone(),
         "aiStatus": state.ai_status.read().unwrap().clone(),
         "aiBusy": state.ai_busy.load(Ordering::Relaxed),
+        "aiActions": ai_actions_json,
         "nodes": nodes,
         "queuedFiles": snap.queued_send_files,
         "incomingFiles": incoming,
@@ -767,7 +777,7 @@ pub fn handle_command(
             if let Some(v) = str_field(&payload, "punctToggleHotkey") {
                 wcfg.punct_toggle_hotkey = v;
             }
-            let (theme_id, horizontal, emoji_enabled) = {
+            let (theme_id, horizontal, emoji_enabled, auto_convert_symbol, auto_pair_punct) = {
                 let mut cfg = state.config.write().unwrap();
                 if let Some(v) = str_field(&payload, "imeThemeId") {
                     cfg.ime_theme_id = v;
@@ -791,6 +801,8 @@ pub fn handle_command(
                     cfg.ime_theme_id.clone(),
                     cfg.ime_horizontal,
                     cfg.ime_emoji_enabled,
+                    cfg.ime_auto_convert_symbol,
+                    cfg.ime_auto_pair_punct,
                 )
             };
             let wcfg_changed = wcfg.font_face != old_wcfg.font_face
@@ -809,10 +821,16 @@ pub fn handle_command(
                 || wcfg.trad_toggle_hotkey != old_wcfg.trad_toggle_hotkey
                 || wcfg.punct_toggle_hotkey != old_wcfg.punct_toggle_hotkey;
             if wcfg_changed {
-                let _ = save_weasel_config(&rime_dir, &wcfg);
+                save_weasel_config(&rime_dir, &wcfg)?;
             }
             if let Some(ref handle) = *state.builtin_ime.read().unwrap() {
-                handle.apply_weasel_settings(&wcfg, horizontal, emoji_enabled);
+                handle.apply_weasel_settings(
+                    &wcfg,
+                    horizontal,
+                    emoji_enabled,
+                    auto_convert_symbol,
+                    auto_pair_punct,
+                );
             }
             let _ = need_rime_deploy;
             crate::candidate_window::update_preferences(crate::ime_server::prefs_from_state(&state));
@@ -858,13 +876,29 @@ pub fn handle_command(
             if let Some(v) = bool_field(&payload, "enableCorrection") {
                 wcfg.enable_correction = v;
             }
-            let (emoji_on, auto_space, remember_app, offline_on, horizontal) = {
+            let (
+                emoji_on,
+                auto_space,
+                auto_convert_symbol,
+                auto_pair_punct,
+                remember_app,
+                prev_offline,
+                offline_on,
+                horizontal,
+            ) = {
                 let mut cfg = state.config.write().unwrap();
+                let prev_offline = cfg.offline_privacy_mode;
                 if let Some(v) = bool_field(&payload, "imeEmojiEnabled") {
                     cfg.ime_emoji_enabled = v;
                 }
                 if let Some(v) = bool_field(&payload, "imeAutoSpaceCnEn") {
                     cfg.ime_auto_space_cn_en = v;
+                }
+                if let Some(v) = bool_field(&payload, "imeAutoConvertSymbol") {
+                    cfg.ime_auto_convert_symbol = v;
+                }
+                if let Some(v) = bool_field(&payload, "imeAutoPairPunct") {
+                    cfg.ime_auto_pair_punct = v;
                 }
                 if let Some(v) = bool_field(&payload, "imeRememberAppMode") {
                     cfg.ime_remember_app_mode = v;
@@ -876,13 +910,19 @@ pub fn handle_command(
                 (
                     cfg.ime_emoji_enabled,
                     cfg.ime_auto_space_cn_en,
+                    cfg.ime_auto_convert_symbol,
+                    cfg.ime_auto_pair_punct,
                     cfg.ime_remember_app_mode,
+                    prev_offline,
                     cfg.offline_privacy_mode,
                     cfg.ime_horizontal,
                 )
             };
             if offline_on {
                 state.paused.store(true, Ordering::Relaxed);
+            } else if prev_offline {
+                state.paused.store(false, Ordering::Relaxed);
+                state.transfer_hub_reconnect.store(true, Ordering::Relaxed);
             }
             let need_save_wcfg = wcfg.input_schema != old_wcfg.input_schema
                 || wcfg.fuzzy_zh_ch_sh != old_wcfg.fuzzy_zh_ch_sh
@@ -900,7 +940,13 @@ pub fn handle_command(
             }
             if let Some(ref handle) = *state.builtin_ime.read().unwrap() {
                 handle.apply_input_behavior(emoji_on, auto_space, remember_app);
-                handle.apply_weasel_settings(&wcfg, horizontal, emoji_on);
+                handle.apply_weasel_settings(
+                    &wcfg,
+                    horizontal,
+                    emoji_on,
+                    auto_convert_symbol,
+                    auto_pair_punct,
+                );
             }
             push_toast("输入设置已保存并立即生效");
             push_snapshot(&state);
@@ -943,22 +989,28 @@ pub fn handle_command(
                 if let Some(v) = str_field(&payload, "asrMode") {
                     cfg.asr_mode = v;
                 }
+                let mut asr_touched = false;
                 if let Some(v) = str_field(&payload, "asrPrimaryUrl") {
                     cfg.asr_primary_url = v.trim().to_string();
+                    asr_touched = true;
                 }
                 if let Some(v) = str_field(&payload, "asrBackupUrl") {
                     cfg.asr_backup_url = v.trim().to_string();
+                    asr_touched = true;
                 }
                 if let Some(v) = str_field(&payload, "asrApiKey") {
                     if !v.trim().is_empty() {
                         cfg.asr_api_key = v.trim().to_string();
+                        asr_touched = true;
                     }
                 }
                 if let Some(v) = str_field(&payload, "asrModel") {
                     cfg.asr_model = v.trim().to_string();
+                    asr_touched = true;
                 }
                 if let Some(v) = str_field(&payload, "asrLanguage") {
                     cfg.asr_language = v;
+                    asr_touched = true;
                 }
                 if let Some(v) = str_field(&payload, "offlineAsrModelId") {
                     cfg.offline_asr_model_id = v.trim().to_string();
@@ -966,22 +1018,64 @@ pub fn handle_command(
                 if let Some(v) = bool_field(&payload, "llmPostProcessEnabled") {
                     cfg.llm_post_process_enabled = v;
                 }
+                let mut llm_touched = false;
                 if let Some(v) = str_field(&payload, "llmPrimaryUrl") {
                     cfg.llm_primary_url = v.trim().to_string();
+                    llm_touched = true;
                 }
                 if let Some(v) = str_field(&payload, "llmBackupUrl") {
                     cfg.llm_backup_url = v.trim().to_string();
+                    llm_touched = true;
                 }
                 if let Some(v) = str_field(&payload, "llmApiKey") {
                     if !v.trim().is_empty() {
                         cfg.llm_api_key = v.trim().to_string();
+                        llm_touched = true;
                     }
                 }
                 if let Some(v) = str_field(&payload, "llmModel") {
                     cfg.llm_model = v.trim().to_string();
+                    llm_touched = true;
                 }
                 if let Some(v) = str_field(&payload, "modelMirrorPrefix") {
                     cfg.model_mirror_prefix = v.trim().to_string();
+                }
+                // 将扁平字段同步写回当前选中的 configured_models 条目，避免 resolve_defaults() 立即回滚
+                if asr_touched && !cfg.selected_asr_model_id.trim().is_empty() {
+                    let sel = cfg.selected_asr_model_id.clone();
+                    let base_url = cfg.asr_primary_url.clone();
+                    let backup_url = cfg.asr_backup_url.clone();
+                    let api_key = cfg.asr_api_key.clone();
+                    let model = cfg.asr_model.clone();
+                    let language = cfg.asr_language.clone();
+                    if let Some(m) = cfg
+                        .configured_models
+                        .iter_mut()
+                        .find(|m| m.id == sel && m.kind == crate::ai_client::ModelKind::Asr)
+                    {
+                        m.base_url = base_url;
+                        m.backup_url = backup_url;
+                        m.api_key = api_key;
+                        m.model = model;
+                        m.language = language;
+                    }
+                }
+                if llm_touched && !cfg.selected_llm_model_id.trim().is_empty() {
+                    let sel = cfg.selected_llm_model_id.clone();
+                    let base_url = cfg.llm_primary_url.clone();
+                    let backup_url = cfg.llm_backup_url.clone();
+                    let api_key = cfg.llm_api_key.clone();
+                    let model = cfg.llm_model.clone();
+                    if let Some(m) = cfg
+                        .configured_models
+                        .iter_mut()
+                        .find(|m| m.id == sel && m.kind == crate::ai_client::ModelKind::Llm)
+                    {
+                        m.base_url = base_url;
+                        m.backup_url = backup_url;
+                        m.api_key = api_key;
+                        m.model = model;
+                    }
                 }
                 cfg.resolve_defaults();
                 cfg.save_atomic(&state.config_path)?;
@@ -1754,10 +1848,20 @@ pub fn handle_command(
                     if !profile.llm_system_prompt.trim().is_empty() {
                         cfg.llm_system_prompt = profile.llm_system_prompt;
                     }
-                    if !profile.model_mirror_prefix.trim().is_empty() {
-                        cfg.model_mirror_prefix = profile.model_mirror_prefix;
+                    if !profile.model_mirror_prefix.trim().is_empty()
+                        && is_valid_http_or_https_url(&profile.model_mirror_prefix)
+                    {
+                        cfg.model_mirror_prefix = profile.model_mirror_prefix.trim().to_string();
                     }
-                    for incoming in profile.configured_models {
+                    for mut incoming in profile.configured_models {
+                        if !is_valid_http_or_https_url(&incoming.base_url) {
+                            continue;
+                        }
+                        if !incoming.backup_url.trim().is_empty()
+                            && !is_valid_http_or_https_url(&incoming.backup_url)
+                        {
+                            incoming.backup_url.clear();
+                        }
                         if let Some(pos) = cfg.configured_models.iter().position(|m| {
                             m.id == incoming.id
                                 || (m.kind == incoming.kind
@@ -1794,11 +1898,19 @@ pub fn handle_command(
             let Some(spec) = find_ai_action(&action_id) else {
                 return Err("未知 AI 动作".to_string());
             };
+            if state
+                .ai_busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Err("AI 正在生成中，请先等待完成或点击停止".to_string());
+            }
+            let my_gen = state.ai_req_gen.fetch_add(1, Ordering::AcqRel) + 1;
             *state.ai_input_text.write().unwrap() = input_text.clone();
             *state.ai_output_text.write().unwrap() = String::new();
-            state.ai_busy.store(true, Ordering::Relaxed);
-            state.ai_cancel.store(false, Ordering::Relaxed);
+            state.ai_cancel.store(false, Ordering::Release);
             *state.ai_status.write().unwrap() = format!("正在执行「{}」…", spec.label);
+            push_snapshot(&state);
             let cfg = state.config.read().unwrap().clone();
             let bucket = match style.as_str() {
                 "work" => StyleBucket::Work,
@@ -1814,31 +1926,49 @@ pub fn handle_command(
             );
             let st = state.clone();
             thread::spawn(move || {
-                let mut acc = String::new();
+                struct AiBusyGuard {
+                    st: Arc<AppState>,
+                    req_gen: u64,
+                }
+                impl Drop for AiBusyGuard {
+                    fn drop(&mut self) {
+                        if self.st.ai_req_gen.load(Ordering::Acquire) == self.req_gen {
+                            self.st.ai_busy.store(false, Ordering::Release);
+                        }
+                    }
+                }
+                let _guard = AiBusyGuard {
+                    st: st.clone(),
+                    req_gen: my_gen,
+                };
                 let res = stream_chat_completion(
                     &cfg,
                     &sys_prompt,
                     &input_text,
                     &st.ai_cancel,
-                    |chunk| {
-                        acc.push_str(chunk);
-                        *st.ai_output_text.write().unwrap() = acc.clone();
-                        let ev = json!({ "type": "ai_chunk", "payload": acc });
+                    |accumulated| {
+                        if st.ai_req_gen.load(Ordering::Acquire) != my_gen {
+                            return;
+                        }
+                        *st.ai_output_text.write().unwrap() = accumulated.to_string();
+                        let ev = json!({ "type": "ai_chunk", "payload": accumulated });
                         webview_window::push_event_to(WindowKind::Settings, &ev.to_string());
                     },
                 );
-                st.ai_busy.store(false, Ordering::Relaxed);
-                match res {
-                    Ok(final_txt) => {
-                        *st.ai_output_text.write().unwrap() = final_txt;
-                        *st.ai_status.write().unwrap() = format!("{}完成", spec.label);
+                if st.ai_req_gen.load(Ordering::Acquire) == my_gen {
+                    st.ai_busy.store(false, Ordering::Release);
+                    match res {
+                        Ok(final_txt) => {
+                            *st.ai_output_text.write().unwrap() = final_txt;
+                            *st.ai_status.write().unwrap() = format!("{}完成", spec.label);
+                        }
+                        Err(e) => {
+                            *st.ai_status.write().unwrap() = format!("失败：{e}");
+                            push_toast(format!("AI 生成失败：{e}"));
+                        }
                     }
-                    Err(e) => {
-                        *st.ai_status.write().unwrap() = format!("失败：{e}");
-                        push_toast(format!("AI 生成失败：{e}"));
-                    }
+                    push_snapshot(&st);
                 }
-                push_snapshot(&st);
             });
             Ok(json!({}))
         }
@@ -1903,9 +2033,25 @@ pub fn handle_command(
                 if let Some(v) = str_field(&payload, "serverUsername") {
                     cfg.server_username = v.trim().to_string();
                 }
-                if let Some(v) = str_field(&payload, "serverPassword") {
+                if bool_field(&payload, "clearServerPassword").unwrap_or(false) {
+                    cfg.server_password.clear();
+                } else if let Some(v) = str_field(&payload, "serverPassword") {
                     if !v.is_empty() {
                         cfg.server_password = v;
+                    }
+                }
+                if bool_field(&payload, "clearScPassword").unwrap_or(false) {
+                    cfg.sc_password.clear();
+                } else if let Some(v) = str_field(&payload, "scPassword") {
+                    if !v.is_empty() {
+                        cfg.sc_password = v;
+                    }
+                }
+                if bool_field(&payload, "clearRimePassword").unwrap_or(false) {
+                    cfg.rime_password.clear();
+                } else if let Some(v) = str_field(&payload, "rimePassword") {
+                    if !v.is_empty() {
+                        cfg.rime_password = v;
                     }
                 }
                 if let Some(v) = bool_field(&payload, "scEnabled") {
@@ -1935,6 +2081,7 @@ pub fn handle_command(
                 cfg.resolve_defaults();
                 cfg.save_atomic(&state.config_path)?;
             }
+            state.transfer_hub_reconnect.store(true, Ordering::Relaxed);
             state.log("已通过设置中心保存同步配置");
             push_toast("同步配置已保存");
             push_snapshot(&state);
@@ -2396,14 +2543,23 @@ pub fn handle_command(
             thread::spawn(move || {
                 use base64::Engine as _;
                 let b64 = data_url.split("base64,").nth(1).unwrap_or("");
+                if b64.len() > 44 * 1024 * 1024 {
+                    push_toast("剪贴板图片超过 32 MB 上限");
+                    return;
+                }
                 let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
                     push_toast("解析剪贴板图片失败");
                     return;
                 };
-                let dl = PathBuf::from(&st.config.read().unwrap().downloads_dir);
-                let _ = fs::create_dir_all(&dl);
-                let path = dl.join(format!("paste_{}.png", now_ms()));
-                if fs::write(&path, bytes).is_ok() {
+                if bytes.len() > 32 * 1024 * 1024 {
+                    push_toast("剪贴板图片超过 32 MB 上限");
+                    return;
+                }
+                let outbox = st.transfer_outbox_dir();
+                let _ = fs::create_dir_all(&outbox);
+                prune_old_outbox_files(&outbox);
+                let path = outbox.join(format!("paste_{}.png", now_ms()));
+                if crate::config::write_bytes_atomic(&path, &bytes).is_ok() {
                     send_paths_to_peer(&st, &peer_id, vec![path.to_string_lossy().to_string()]);
                 }
             });
@@ -2411,11 +2567,30 @@ pub fn handle_command(
         }
         "transfer_open_file" => {
             if let Some(p) = str_field(&payload, "path") {
-                let path = PathBuf::from(&p);
-                if path.is_file() {
-                    platform::open_folder(&path);
-                } else {
+                let dl_dir = PathBuf::from(&state.config.read().unwrap().downloads_dir);
+                let Ok(canon_dl) = fs::canonicalize(&dl_dir) else {
+                    push_toast("文件接收目录无效");
+                    return Err("文件接收目录无效".to_string());
+                };
+                let Ok(canon_path) = fs::canonicalize(PathBuf::from(&p)) else {
                     push_toast("本地文件不存在");
+                    return Ok(json!({}));
+                };
+                if !canon_path.starts_with(&canon_dl) {
+                    push_toast("安全限制：仅允许打开接收目录内的文件");
+                    return Err("仅允许打开文件接收目录内的文件".to_string());
+                }
+                if !canon_path.is_file() {
+                    push_toast("本地文件不存在");
+                    return Ok(json!({}));
+                }
+                if is_dangerous_executable_path(&canon_path) {
+                    if let Some(parent) = canon_path.parent() {
+                        platform::open_folder(parent);
+                    }
+                    push_toast("出于安全考虑，可执行或脚本文件不会直接运行，已打开所在目录供手动确认");
+                } else {
+                    platform::open_folder(&canon_path);
                 }
             }
             Ok(json!({}))
@@ -2556,7 +2731,7 @@ pub fn handle_command(
                 if let Some(u) = str_field(&payload, "dictManifestUrl") {
                     c.dict_manifest_url = u.trim().to_string();
                 }
-                let _ = c.save_atomic(&state.config_path);
+                c.save_atomic(&state.config_path)?;
             }
             push_toast("分类词库设置已保存");
             push_snapshot(&state);
@@ -2602,18 +2777,19 @@ pub fn handle_command(
             push_toast("正在检查更新…");
             thread::spawn(move || {
                 let cfg = st.config.read().unwrap().clone();
-                let mut found_for_cache: Option<crate::updater::AvailableUpdate> = None;
+                let mut update_cache_result: Option<Option<crate::updater::AvailableUpdate>> = None;
                 let mut clear_skip = false;
                 match check_for_update(&cfg, true) {
                     Ok(Some(upd)) => {
                         let ver = upd.version.clone();
-                        found_for_cache = Some(upd.clone());
+                        update_cache_result = Some(Some(upd.clone()));
                         clear_skip = true;
                         *st.available_update.write().unwrap() = Some(upd);
                         *st.update_status.write().unwrap() = format!("发现新版本 v{ver}");
                         push_toast(format!("发现新版本 v{ver}"));
                     }
                     Ok(None) => {
+                        update_cache_result = Some(None);
                         *st.available_update.write().unwrap() = None;
                         *st.update_status.write().unwrap() =
                             format!("当前 v{} 已是最新版本", current_app_version());
@@ -2629,7 +2805,9 @@ pub fn handle_command(
                 if clear_skip {
                     cfg_w.skipped_update_version.clear();
                 }
-                cfg_w.cached_update = found_for_cache;
+                if let Some(next_cache) = update_cache_result {
+                    cfg_w.cached_update = next_cache;
+                }
                 let _ = cfg_w.save_atomic(&st.config_path);
                 drop(cfg_w);
                 push_snapshot(&st);
@@ -2754,17 +2932,23 @@ pub fn handle_command(
                             .unwrap_or(payload.size);
                         let dl = PathBuf::from(&st.config.read().unwrap().downloads_dir);
                         let _ = fs::create_dir_all(&dl);
-                        let _ = fs::copy(&local_file, dl.join(&name));
+                        let dest = unique_download_path(&dl, &name);
+                        let _ = fs::copy(&local_file, &dest);
+                        let saved_name = dest
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&name)
+                            .to_string();
                         *st.pending_large.write().unwrap() = None;
                         *st.cached_attachment.write().unwrap() = Some(CachedAttachment {
-                            file_name: name.clone(),
+                            file_name: saved_name.clone(),
                             local_path: local_file.to_string_lossy().to_string(),
                             size,
                             is_image: payload.is_image(),
                             hash,
                             updated_at_ms: now_ms(),
                         });
-                        push_toast(format!("已下载大文件：{name}"));
+                        push_toast(format!("已下载大文件：{saved_name}"));
                     }
                     Ok(_) => push_toast("远端暂无待下载大文件"),
                     Err(e) => push_toast(format!("下载失败：{e}")),
@@ -2779,6 +2963,80 @@ pub fn handle_command(
 
 const PEER_ONLINE_WINDOW_MS: u64 = 10 * 60 * 1000;
 const PEER_CONNECTION_TTL_MS: u64 = 30 * 60 * 1000;
+
+fn is_valid_http_or_https_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    matches!(u.scheme(), "http" | "https") && u.host().is_some()
+}
+
+fn is_dangerous_executable_path(path: &std::path::Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "exe"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "vbs"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "msi"
+            | "msp"
+            | "lnk"
+            | "scr"
+            | "com"
+            | "pif"
+            | "hta"
+            | "reg"
+    )
+}
+
+fn unique_download_path(dir: &std::path::Path, file_name: &str) -> PathBuf {
+    let safe = crate::sync_clipboard::sanitize_attachment_name(file_name);
+    let candidate = dir.join(&safe);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = match safe.rfind('.') {
+        Some(i) if i > 0 => (&safe[..i], &safe[i..]),
+        _ => (safe.as_str(), ""),
+    };
+    for idx in 1..1000 {
+        let p = dir.join(format!("{stem}_{idx}{ext}"));
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{stem}_{}{ext}", now_ms()))
+}
+
+fn prune_old_outbox_files(dir: &std::path::Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = std::time::Duration::from_secs(24 * 60 * 60);
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&p) {
+            if let Ok(modified) = meta.modified() {
+                if modified.elapsed().map(|d| d > cutoff).unwrap_or(false) {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
 
 fn ensure_peer_connected(
     state: &Arc<AppState>,

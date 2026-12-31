@@ -313,7 +313,9 @@ mod win_impl {
     static ACTION_TX: OnceLock<Mutex<Option<Sender<OverlayAction>>>> = OnceLock::new();
     static PENDING_MENU: OnceLock<Mutex<Option<ModernMenuSnapshot>>> = OnceLock::new();
     static PENDING_VOICE: OnceLock<Mutex<Option<VoiceWavePhase>>> = OnceLock::new();
-    static PENDING_AI: OnceLock<Mutex<Option<MiniAiSnapshot>>> = OnceLock::new();
+    static PENDING_AI_SHOW: OnceLock<Mutex<Option<(u64, MiniAiSnapshot)>>> = OnceLock::new();
+    static PENDING_AI_UPDATE: OnceLock<Mutex<Option<(u64, MiniAiSnapshot)>>> = OnceLock::new();
+    static AI_SHOW_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static PENDING_CLIP_SHOW: OnceLock<Mutex<Option<ClipboardPopupSnapshot>>> = OnceLock::new();
     static PENDING_CLIP_ITEMS: OnceLock<Mutex<Option<Vec<ClipboardHistoryItem>>>> = OnceLock::new();
     static PENDING_THEME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -328,8 +330,11 @@ mod win_impl {
     fn pending_voice() -> &'static Mutex<Option<VoiceWavePhase>> {
         PENDING_VOICE.get_or_init(|| Mutex::new(None))
     }
-    fn pending_ai() -> &'static Mutex<Option<MiniAiSnapshot>> {
-        PENDING_AI.get_or_init(|| Mutex::new(None))
+    fn pending_ai_show() -> &'static Mutex<Option<(u64, MiniAiSnapshot)>> {
+        PENDING_AI_SHOW.get_or_init(|| Mutex::new(None))
+    }
+    fn pending_ai_update() -> &'static Mutex<Option<(u64, MiniAiSnapshot)>> {
+        PENDING_AI_UPDATE.get_or_init(|| Mutex::new(None))
     }
     fn pending_clip_show() -> &'static Mutex<Option<ClipboardPopupSnapshot>> {
         PENDING_CLIP_SHOW.get_or_init(|| Mutex::new(None))
@@ -389,6 +394,57 @@ mod win_impl {
         ClearUnpinned,
     }
 
+    enum OvWinOp {
+        ShowTopmost { hwnd: HWND, activate: bool },
+        ShowTopmostNoActivate(HWND),
+        Hide(HWND),
+    }
+
+    fn apply_ov_win_ops(ops: Vec<OvWinOp>) {
+        for op in ops {
+            unsafe {
+                match op {
+                    OvWinOp::ShowTopmost { hwnd, activate } => {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | if activate {
+                                    Default::default()
+                                } else {
+                                    SWP_NOACTIVATE
+                                },
+                        );
+                        if activate {
+                            let _ = ShowWindow(hwnd, SW_SHOW);
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                    }
+                    OvWinOp::ShowTopmostNoActivate(hwnd) => {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    OvWinOp::Hide(hwnd) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
+            }
+        }
+    }
+
     struct OverlayState {
         d2d: D2dContext,
         theme_id: String,
@@ -435,15 +491,60 @@ mod win_impl {
         clip_hits: Vec<(ClipHit, D2D_RECT_F)>,
         clip_hover: ClipHit,
         clip_tracking: bool,
+
+        // 延迟到释放 RefCell 借用后再执行的 Win32 窗口操作，防止 WM_ACTIVATE 等同步重入导致 RefCell panic
+        pending_win_ops: Vec<OvWinOp>,
     }
 
     thread_local! {
         static OV_STATE: RefCell<Option<OverlayState>> = const { RefCell::new(None) };
     }
 
+    fn with_ov_state<R>(f: impl FnOnce(&mut OverlayState) -> R) -> Option<R> {
+        let mut ops = Vec::new();
+        let res = OV_STATE.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(ref mut st) = *b {
+                    let r = f(st);
+                    ops = std::mem::take(&mut st.pending_win_ops);
+                    return Some(r);
+                }
+            }
+            None
+        });
+        apply_ov_win_ops(ops);
+        res
+    }
+
+    fn with_ov_state_ref<R>(f: impl FnOnce(&OverlayState) -> R) -> Option<R> {
+        OV_STATE.with(|c| {
+            if let Ok(b) = c.try_borrow() {
+                if let Some(ref st) = *b {
+                    return Some(f(st));
+                }
+            }
+            None
+        })
+    }
+
     impl OverlayState {
         fn theme(&self) -> ThemeTokens {
             resolve_theme(&self.theme_id, self.system_dark)
+        }
+
+        fn redraw_visible_overlays(&mut self) {
+            if self.menu_snap.is_some() {
+                self.render_menu(false);
+            }
+            if !matches!(self.voice_phase, VoiceWavePhase::Hidden) {
+                self.render_voice_wave();
+            }
+            if self.ai_snap.is_some() {
+                self.render_mini_ai(false);
+            }
+            if self.clip_snap.is_some() {
+                self.render_clip(false);
+            }
         }
 
         // =================== 1. 现代自绘右键菜单 ===================
@@ -456,9 +557,7 @@ mod win_impl {
         fn hide_menu(&mut self) {
             self.menu_snap = None;
             self.menu_hover = None;
-            unsafe {
-                let _ = ShowWindow(self.menu_hwnd, SW_HIDE);
-            }
+            self.pending_win_ops.push(OvWinOp::Hide(self.menu_hwnd));
         }
 
         fn render_menu(&mut self, activate: bool) {
@@ -669,21 +768,10 @@ mod win_impl {
             );
 
             if ok {
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.menu_hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | if activate { Default::default() } else { SWP_NOACTIVATE },
-                    );
-                    if activate {
-                        let _ = ShowWindow(self.menu_hwnd, SW_SHOW);
-                        let _ = SetForegroundWindow(self.menu_hwnd);
-                    }
-                }
+                self.pending_win_ops.push(OvWinOp::ShowTopmost {
+                    hwnd: self.menu_hwnd,
+                    activate,
+                });
             }
         }
 
@@ -696,8 +784,8 @@ mod win_impl {
                 VoiceWavePhase::Hidden => {
                     unsafe {
                         let _ = KillTimer(Some(self.voice_hwnd), TIMER_VOICE_TICK);
-                        let _ = ShowWindow(self.voice_hwnd, SW_HIDE);
                     }
+                    self.pending_win_ops.push(OvWinOp::Hide(self.voice_hwnd));
                 }
                 VoiceWavePhase::Recording => {
                     if !was_recording {
@@ -726,8 +814,8 @@ mod win_impl {
                 VoiceWavePhase::Hidden => {
                     unsafe {
                         let _ = KillTimer(Some(self.voice_hwnd), TIMER_VOICE_TICK);
-                        let _ = ShowWindow(self.voice_hwnd, SW_HIDE);
                     }
+                    self.pending_win_ops.push(OvWinOp::Hide(self.voice_hwnd));
                 }
                 VoiceWavePhase::Recording => {
                     let lv = platform::current_voice_level().max(0.08);
@@ -951,18 +1039,8 @@ mod win_impl {
             );
 
             if ok {
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.voice_hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                    let _ = ShowWindow(self.voice_hwnd, SW_SHOWNOACTIVATE);
-                }
+                self.pending_win_ops
+                    .push(OvWinOp::ShowTopmostNoActivate(self.voice_hwnd));
             }
         }
 
@@ -977,9 +1055,7 @@ mod win_impl {
 
         fn hide_mini_ai(&mut self, notify_closed: bool) {
             if self.ai_snap.take().is_some() {
-                unsafe {
-                    let _ = ShowWindow(self.ai_hwnd, SW_HIDE);
-                }
+                self.pending_win_ops.push(OvWinOp::Hide(self.ai_hwnd));
                 if notify_closed {
                     send_action(OverlayAction::MiniAiClosed);
                 }
@@ -1276,21 +1352,10 @@ mod win_impl {
             );
 
             if ok {
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.ai_hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | if activate { Default::default() } else { SWP_NOACTIVATE },
-                    );
-                    if activate {
-                        let _ = ShowWindow(self.ai_hwnd, SW_SHOW);
-                        let _ = SetForegroundWindow(self.ai_hwnd);
-                    }
-                }
+                self.pending_win_ops.push(OvWinOp::ShowTopmost {
+                    hwnd: self.ai_hwnd,
+                    activate,
+                });
             }
         }
 
@@ -1319,9 +1384,7 @@ mod win_impl {
         fn hide_clip(&mut self) {
             self.clip_snap = None;
             self.clip_hover = ClipHit::None;
-            unsafe {
-                let _ = ShowWindow(self.clip_hwnd, SW_HIDE);
-            }
+            self.pending_win_ops.push(OvWinOp::Hide(self.clip_hwnd));
         }
 
         fn render_clip(&mut self, activate: bool) {
@@ -1570,21 +1633,10 @@ mod win_impl {
             );
 
             if ok {
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.clip_hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | if activate { Default::default() } else { SWP_NOACTIVATE },
-                    );
-                    if activate {
-                        let _ = ShowWindow(self.clip_hwnd, SW_SHOW);
-                        let _ = SetForegroundWindow(self.clip_hwnd);
-                    }
-                }
+                self.pending_win_ops.push(OvWinOp::ShowTopmost {
+                    hwnd: self.clip_hwnd,
+                    activate,
+                });
             }
         }
     }
@@ -1596,123 +1648,128 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            menu_wnd_proc_inner(hwnd, msg, wparam, lparam)
+        }))
+        .unwrap_or(LRESULT(0))
+    }
+
+    unsafe fn menu_wnd_proc_inner(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         match msg {
             WM_SETTINGCHANGE => {
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        st.system_dark = is_system_dark_mode();
+                with_ov_state(|st| {
+                    let dark = is_system_dark_mode();
+                    if dark != st.system_dark {
+                        st.system_dark = dark;
+                        st.redraw_visible_overlays();
                     }
                 });
                 LRESULT(0)
             }
             WM_OV_THEME => {
                 if let Some(id) = pending_theme().lock().ok().and_then(|mut g| g.take()) {
-                    OV_STATE.with(|c| {
-                        if let Some(ref mut st) = *c.borrow_mut() {
-                            st.theme_id = id;
-                        }
+                    with_ov_state(|st| {
+                        st.theme_id = id;
+                        st.redraw_visible_overlays();
                     });
                 }
                 LRESULT(0)
             }
             WM_OV_MENU => {
                 if let Some(snap) = pending_menu().lock().ok().and_then(|mut g| g.take()) {
-                    OV_STATE.with(|c| {
-                        if let Some(ref mut st) = *c.borrow_mut() {
-                            st.show_menu(snap);
-                        }
+                    with_ov_state(|st| {
+                        st.show_menu(snap);
                     });
                 }
                 LRESULT(0)
             }
             WM_OV_VOICE => {
                 if let Some(phase) = pending_voice().lock().ok().and_then(|mut g| g.take()) {
-                    OV_STATE.with(|c| {
-                        if let Some(ref mut st) = *c.borrow_mut() {
-                            st.set_voice_phase(phase);
-                        }
+                    with_ov_state(|st| {
+                        st.set_voice_phase(phase);
                     });
                 }
                 LRESULT(0)
             }
             WM_OV_AI_SHOW => {
-                if let Some(snap) = pending_ai().lock().ok().and_then(|mut g| g.take()) {
-                    OV_STATE.with(|c| {
-                        if let Some(ref mut st) = *c.borrow_mut() {
+                if let Some((gen, snap)) = pending_ai_show().lock().ok().and_then(|mut g| g.take()) {
+                    if gen == AI_SHOW_GEN.load(Ordering::Acquire) {
+                        with_ov_state(|st| {
                             st.show_mini_ai(snap, true);
-                        }
-                    });
+                        });
+                    }
                 }
                 LRESULT(0)
             }
             WM_OV_AI_UPDATE => {
-                if let Some(mut snap) = pending_ai().lock().ok().and_then(|mut g| g.take()) {
-                    OV_STATE.with(|c| {
-                        if let Some(ref mut st) = *c.borrow_mut() {
+                if let Some((gen, mut snap)) =
+                    pending_ai_update().lock().ok().and_then(|mut g| g.take())
+                {
+                    if gen == AI_SHOW_GEN.load(Ordering::Acquire) {
+                        with_ov_state(|st| {
                             if let Some(ref existing) = st.ai_snap {
                                 snap.anchor_x = existing.anchor_x;
                                 snap.anchor_y = existing.anchor_y;
                                 st.show_mini_ai(snap, false);
                             }
-                        }
-                    });
+                        });
+                    }
                 }
                 LRESULT(0)
             }
             WM_OV_AI_HIDE => {
                 let notify = wparam.0 != 0;
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        st.hide_mini_ai(notify);
-                    }
+                with_ov_state(|st| {
+                    st.hide_mini_ai(notify);
                 });
                 LRESULT(0)
             }
             WM_OV_MENU_HIDE => {
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        st.hide_menu();
-                    }
+                with_ov_state(|st| {
+                    st.hide_menu();
                 });
                 LRESULT(0)
             }
             WM_OV_CLIP_SHOW => {
                 if let Some(snap) = pending_clip_show().lock().ok().and_then(|mut g| g.take()) {
-                    OV_STATE.with(|c| {
-                        if let Some(ref mut st) = *c.borrow_mut() {
-                            st.show_clip(snap);
-                        }
+                    with_ov_state(|st| {
+                        st.show_clip(snap);
                     });
                 }
                 LRESULT(0)
             }
             WM_OV_CLIP_UPDATE => {
                 if let Some(items) = pending_clip_items().lock().ok().and_then(|mut g| g.take()) {
-                    OV_STATE.with(|c| {
-                        if let Some(ref mut st) = *c.borrow_mut() {
-                            st.update_clip_items(items);
-                        }
+                    with_ov_state(|st| {
+                        st.update_clip_items(items);
                     });
                 }
                 LRESULT(0)
             }
             WM_OV_CLIP_HIDE => {
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        st.hide_clip();
-                    }
+                with_ov_state(|st| {
+                    st.hide_clip();
                 });
                 LRESULT(0)
             }
             WM_OV_QUIT => {
-                OV_STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().take() {
-                        let _ = DestroyWindow(st.clip_hwnd);
-                        let _ = DestroyWindow(st.ai_hwnd);
-                        let _ = DestroyWindow(st.voice_hwnd);
-                        let _ = DestroyWindow(st.menu_hwnd);
-                    }
+                let hwnds = OV_STATE.with(|c| {
+                    c.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut b| b.take())
+                        .map(|st| (st.clip_hwnd, st.ai_hwnd, st.voice_hwnd, st.menu_hwnd))
                 });
+                if let Some((clip, ai, voice, menu)) = hwnds {
+                    let _ = DestroyWindow(clip);
+                    let _ = DestroyWindow(ai);
+                    let _ = DestroyWindow(voice);
+                    let _ = DestroyWindow(menu);
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -1725,47 +1782,43 @@ mod win_impl {
             WM_MOUSEMOVE => {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        if !st.menu_tracking {
-                            let mut tme = TRACKMOUSEEVENT {
-                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                                dwFlags: TME_LEAVE,
-                                hwndTrack: hwnd,
-                                dwHoverTime: 0,
-                            };
-                            let _ = TrackMouseEvent(&mut tme);
-                            st.menu_tracking = true;
-                        }
-                        let dx = px / st.menu_scale;
-                        let dy = py / st.menu_scale;
-                        let hit = st
-                            .menu_item_rects
-                            .iter()
-                            .find(|(_, r)| pt_in(dx, dy, *r))
-                            .map(|(i, _)| *i);
-                        if hit != st.menu_hover {
-                            st.menu_hover = hit;
-                            st.render_menu(false);
-                        }
+                with_ov_state(|st| {
+                    if !st.menu_tracking {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        st.menu_tracking = true;
+                    }
+                    let dx = px / st.menu_scale;
+                    let dy = py / st.menu_scale;
+                    let hit = st
+                        .menu_item_rects
+                        .iter()
+                        .find(|(_, r)| pt_in(dx, dy, *r))
+                        .map(|(i, _)| *i);
+                    if hit != st.menu_hover {
+                        st.menu_hover = hit;
+                        st.render_menu(false);
                     }
                 });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        st.menu_tracking = false;
-                        if st.menu_hover.is_some() {
-                            st.menu_hover = None;
-                            st.render_menu(false);
-                        }
+                with_ov_state(|st| {
+                    st.menu_tracking = false;
+                    if st.menu_hover.is_some() {
+                        st.menu_hover = None;
+                        st.render_menu(false);
                     }
                 });
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                let hand = OV_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.menu_hover).is_some());
+                let hand = with_ov_state_ref(|s| s.menu_hover.is_some()).unwrap_or(false);
                 if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
                     SetCursor(Some(cur));
                 }
@@ -1774,16 +1827,15 @@ mod win_impl {
             WM_LBUTTONUP => {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let clicked_id = OV_STATE.with(|c| {
-                    let mut b = c.borrow_mut();
-                    let st = b.as_mut()?;
+                let clicked_id = with_ov_state(|st| {
                     let dx = px / st.menu_scale;
                     let dy = py / st.menu_scale;
                     let idx = st.menu_item_rects.iter().find(|(_, r)| pt_in(dx, dy, *r)).map(|(i, _)| *i)?;
                     let id = st.menu_snap.as_ref()?.items.get(idx)?.id.clone();
                     st.hide_menu();
                     Some(id)
-                });
+                })
+                .flatten();
                 if let Some(id) = clicked_id {
                     send_action(OverlayAction::MenuClicked { id });
                 }
@@ -1792,29 +1844,24 @@ mod win_impl {
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
                 if vk == VK_ESCAPE.0 {
-                    OV_STATE.with(|c| {
-                        if let Some(ref mut st) = *c.borrow_mut() {
-                            st.hide_menu();
-                        }
+                    with_ov_state(|st| {
+                        st.hide_menu();
                     });
                 } else if vk == VK_UP.0 || vk == VK_DOWN.0 {
-                    OV_STATE.with(|c| {
-                        if let Some(ref mut st) = *c.borrow_mut() {
-                            if let Some(ref snap) = st.menu_snap {
-                                st.menu_hover = step_menu_selection(&snap.items, st.menu_hover, vk == VK_DOWN.0);
-                                st.render_menu(false);
-                            }
+                    with_ov_state(|st| {
+                        if let Some(ref snap) = st.menu_snap {
+                            st.menu_hover = step_menu_selection(&snap.items, st.menu_hover, vk == VK_DOWN.0);
+                            st.render_menu(false);
                         }
                     });
                 } else if vk == VK_RETURN.0 {
-                    let id = OV_STATE.with(|c| {
-                        let mut b = c.borrow_mut();
-                        let st = b.as_mut()?;
+                    let id = with_ov_state(|st| {
                         let idx = st.menu_hover?;
                         let id = st.menu_snap.as_ref()?.items.get(idx)?.id.clone();
                         st.hide_menu();
                         Some(id)
-                    });
+                    })
+                    .flatten();
                     if let Some(id) = id {
                         send_action(OverlayAction::MenuClicked { id });
                     }
@@ -1833,71 +1880,72 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            voice_wnd_proc_inner(hwnd, msg, wparam, lparam)
+        }))
+        .unwrap_or(LRESULT(0))
+    }
+
+    unsafe fn voice_wnd_proc_inner(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER if wparam.0 == TIMER_VOICE_TICK => {
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        st.tick_voice_wave();
-                    }
+                with_ov_state(|st| {
+                    st.tick_voice_wave();
                 });
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        if !st.voice_tracking {
-                            let mut tme = TRACKMOUSEEVENT {
-                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                                dwFlags: TME_LEAVE,
-                                hwndTrack: hwnd,
-                                dwHoverTime: 0,
-                            };
-                            let _ = TrackMouseEvent(&mut tme);
-                            st.voice_tracking = true;
-                        }
-                        let dx = px / st.voice_scale;
-                        let dy = py / st.voice_scale;
-                        let hit = if matches!(st.voice_phase, VoiceWavePhase::Recording) {
-                            if pt_in(dx, dy, st.voice_done_rect) {
-                                VoiceBtn::Done
-                            } else if pt_in(dx, dy, st.voice_cancel_rect) {
-                                VoiceBtn::Cancel
-                            } else {
-                                VoiceBtn::None
-                            }
+                with_ov_state(|st| {
+                    if !st.voice_tracking {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        st.voice_tracking = true;
+                    }
+                    let dx = px / st.voice_scale;
+                    let dy = py / st.voice_scale;
+                    let hit = if matches!(st.voice_phase, VoiceWavePhase::Recording) {
+                        if pt_in(dx, dy, st.voice_done_rect) {
+                            VoiceBtn::Done
+                        } else if pt_in(dx, dy, st.voice_cancel_rect) {
+                            VoiceBtn::Cancel
                         } else {
                             VoiceBtn::None
-                        };
-                        if hit != st.voice_hover {
-                            st.voice_hover = hit;
-                            st.render_voice_wave();
                         }
+                    } else {
+                        VoiceBtn::None
+                    };
+                    if hit != st.voice_hover {
+                        st.voice_hover = hit;
+                        st.render_voice_wave();
                     }
                 });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        st.voice_tracking = false;
-                        if st.voice_hover != VoiceBtn::None {
-                            st.voice_hover = VoiceBtn::None;
-                            st.render_voice_wave();
-                        }
+                with_ov_state(|st| {
+                    st.voice_tracking = false;
+                    if st.voice_hover != VoiceBtn::None {
+                        st.voice_hover = VoiceBtn::None;
+                        st.render_voice_wave();
                     }
                 });
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                let hand = OV_STATE.with(|c| {
-                    c.borrow()
-                        .as_ref()
-                        .map(|s| s.voice_hover != VoiceBtn::None)
-                        .unwrap_or(false)
-                });
+                let hand = with_ov_state_ref(|s| s.voice_hover != VoiceBtn::None).unwrap_or(false);
                 if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
                     SetCursor(Some(cur));
                 }
@@ -1906,9 +1954,7 @@ mod win_impl {
             WM_LBUTTONUP => {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let act = OV_STATE.with(|c| {
-                    let b = c.borrow();
-                    let st = b.as_ref()?;
+                let act = with_ov_state_ref(|st| {
                     if !matches!(st.voice_phase, VoiceWavePhase::Recording) {
                         return None;
                     }
@@ -1921,7 +1967,8 @@ mod win_impl {
                     } else {
                         None
                     }
-                });
+                })
+                .flatten();
                 if let Some(a) = act {
                     send_action(a);
                 }
@@ -1933,6 +1980,18 @@ mod win_impl {
 
     // =================== 窗口过程：迷你 AI 浮窗 ===================
     unsafe extern "system" fn ai_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ai_wnd_proc_inner(hwnd, msg, wparam, lparam)
+        }))
+        .unwrap_or(LRESULT(0))
+    }
+
+    unsafe fn ai_wnd_proc_inner(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
@@ -1954,63 +2013,52 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        st.hide_mini_ai(true);
-                    }
+                with_ov_state(|st| {
+                    st.hide_mini_ai(true);
                 });
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        if !st.ai_tracking {
-                            let mut tme = TRACKMOUSEEVENT {
-                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                                dwFlags: TME_LEAVE,
-                                hwndTrack: hwnd,
-                                dwHoverTime: 0,
-                            };
-                            let _ = TrackMouseEvent(&mut tme);
-                            st.ai_tracking = true;
-                        }
-                        let dx = px / st.ai_scale;
-                        let dy = py / st.ai_scale;
-                        let hit = st
-                            .ai_hits
-                            .iter()
-                            .find(|(_, r)| pt_in(dx, dy, *r))
-                            .map(|(h, _)| h.clone())
-                            .unwrap_or(AiHit::None);
-                        if hit != st.ai_hover {
-                            st.ai_hover = hit;
-                            st.render_mini_ai(false);
-                        }
+                with_ov_state(|st| {
+                    if !st.ai_tracking {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        st.ai_tracking = true;
+                    }
+                    let dx = px / st.ai_scale;
+                    let dy = py / st.ai_scale;
+                    let hit = st
+                        .ai_hits
+                        .iter()
+                        .find(|(_, r)| pt_in(dx, dy, *r))
+                        .map(|(h, _)| h.clone())
+                        .unwrap_or(AiHit::None);
+                    if hit != st.ai_hover {
+                        st.ai_hover = hit;
+                        st.render_mini_ai(false);
                     }
                 });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        st.ai_tracking = false;
-                        if st.ai_hover != AiHit::None {
-                            st.ai_hover = AiHit::None;
-                            st.render_mini_ai(false);
-                        }
+                with_ov_state(|st| {
+                    st.ai_tracking = false;
+                    if st.ai_hover != AiHit::None {
+                        st.ai_hover = AiHit::None;
+                        st.render_mini_ai(false);
                     }
                 });
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                let hand = OV_STATE.with(|c| {
-                    c.borrow()
-                        .as_ref()
-                        .map(|s| s.ai_hover != AiHit::None)
-                        .unwrap_or(false)
-                });
+                let hand = with_ov_state_ref(|s| s.ai_hover != AiHit::None).unwrap_or(false);
                 if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
                     SetCursor(Some(cur));
                 }
@@ -2019,27 +2067,22 @@ mod win_impl {
             WM_LBUTTONUP => {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let hit = OV_STATE.with(|c| {
-                    let b = c.borrow();
-                    let st = b.as_ref()?;
+                let hit = with_ov_state_ref(|st| {
                     let dx = px / st.ai_scale;
                     let dy = py / st.ai_scale;
                     st.ai_hits.iter().find(|(_, r)| pt_in(dx, dy, *r)).map(|(h, _)| h.clone())
-                });
+                })
+                .flatten();
                 if let Some(h) = hit {
                     match h {
                         AiHit::Close => {
-                            OV_STATE.with(|c| {
-                                if let Some(ref mut st) = *c.borrow_mut() {
-                                    st.hide_mini_ai(true);
-                                }
+                            with_ov_state(|st| {
+                                st.hide_mini_ai(true);
                             });
                         }
                         AiHit::FullPanel => {
-                            OV_STATE.with(|c| {
-                                if let Some(ref mut st) = *c.borrow_mut() {
-                                    st.hide_mini_ai(false);
-                                }
+                            with_ov_state(|st| {
+                                st.hide_mini_ai(false);
                             });
                             send_action(OverlayAction::MiniAiOpenFullPanel);
                         }
@@ -2048,18 +2091,14 @@ mod win_impl {
                         }
                         AiHit::Stop => send_action(OverlayAction::MiniAiStop),
                         AiHit::Paste => {
-                            OV_STATE.with(|c| {
-                                if let Some(ref mut st) = *c.borrow_mut() {
-                                    st.hide_mini_ai(false);
-                                }
+                            with_ov_state(|st| {
+                                st.hide_mini_ai(false);
                             });
                             send_action(OverlayAction::MiniAiPaste);
                         }
                         AiHit::Copy => {
-                            OV_STATE.with(|c| {
-                                if let Some(ref mut st) = *c.borrow_mut() {
-                                    st.hide_mini_ai(false);
-                                }
+                            with_ov_state(|st| {
+                                st.hide_mini_ai(false);
                             });
                             send_action(OverlayAction::MiniAiCopy);
                         }
@@ -2079,6 +2118,18 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            clip_wnd_proc_inner(hwnd, msg, wparam, lparam)
+        }))
+        .unwrap_or(LRESULT(0))
+    }
+
+    unsafe fn clip_wnd_proc_inner(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         match msg {
             WM_ACTIVATE => {
                 if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
@@ -2089,53 +2140,44 @@ mod win_impl {
             WM_MOUSEMOVE => {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        if !st.clip_tracking {
-                            let mut tme = TRACKMOUSEEVENT {
-                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                                dwFlags: TME_LEAVE,
-                                hwndTrack: hwnd,
-                                dwHoverTime: 0,
-                            };
-                            let _ = TrackMouseEvent(&mut tme);
-                            st.clip_tracking = true;
-                        }
-                        let dx = px / st.clip_scale;
-                        let dy = py / st.clip_scale;
-                        let hit = st
-                            .clip_hits
-                            .iter()
-                            .find(|(_, r)| pt_in(dx, dy, *r))
-                            .map(|(h, _)| h.clone())
-                            .unwrap_or(ClipHit::None);
-                        if hit != st.clip_hover {
-                            st.clip_hover = hit;
-                            st.render_clip(false);
-                        }
+                with_ov_state(|st| {
+                    if !st.clip_tracking {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        st.clip_tracking = true;
+                    }
+                    let dx = px / st.clip_scale;
+                    let dy = py / st.clip_scale;
+                    let hit = st
+                        .clip_hits
+                        .iter()
+                        .find(|(_, r)| pt_in(dx, dy, *r))
+                        .map(|(h, _)| h.clone())
+                        .unwrap_or(ClipHit::None);
+                    if hit != st.clip_hover {
+                        st.clip_hover = hit;
+                        st.render_clip(false);
                     }
                 });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        st.clip_tracking = false;
-                        if st.clip_hover != ClipHit::None {
-                            st.clip_hover = ClipHit::None;
-                            st.render_clip(false);
-                        }
+                with_ov_state(|st| {
+                    st.clip_tracking = false;
+                    if st.clip_hover != ClipHit::None {
+                        st.clip_hover = ClipHit::None;
+                        st.render_clip(false);
                     }
                 });
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                let hand = OV_STATE.with(|c| {
-                    c.borrow()
-                        .as_ref()
-                        .map(|s| s.clip_hover != ClipHit::None)
-                        .unwrap_or(false)
-                });
+                let hand = with_ov_state_ref(|s| s.clip_hover != ClipHit::None).unwrap_or(false);
                 if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
                     SetCursor(Some(cur));
                 }
@@ -2143,18 +2185,16 @@ mod win_impl {
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                OV_STATE.with(|c| {
-                    if let Some(ref mut st) = *c.borrow_mut() {
-                        if let Some(ref snap) = st.clip_snap {
-                            let next = if delta > 0 {
-                                st.clip_scroll.saturating_sub(1)
-                            } else {
-                                clamp_scroll_offset(snap.items.len(), 8, st.clip_scroll + 1)
-                            };
-                            if next != st.clip_scroll {
-                                st.clip_scroll = next;
-                                st.render_clip(false);
-                            }
+                with_ov_state(|st| {
+                    if let Some(ref snap) = st.clip_snap {
+                        let next = if delta > 0 {
+                            st.clip_scroll.saturating_sub(1)
+                        } else {
+                            clamp_scroll_offset(snap.items.len(), 8, st.clip_scroll + 1)
+                        };
+                        if next != st.clip_scroll {
+                            st.clip_scroll = next;
+                            st.render_clip(false);
                         }
                     }
                 });
@@ -2163,9 +2203,7 @@ mod win_impl {
             WM_LBUTTONUP => {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let act = OV_STATE.with(|c| {
-                    let mut b = c.borrow_mut();
-                    let st = b.as_mut()?;
+                let act = with_ov_state(|st| {
                     let dx = px / st.clip_scale;
                     let dy = py / st.clip_scale;
                     let hit = st.clip_hits.iter().find(|(_, r)| pt_in(dx, dy, *r)).map(|(h, _)| h.clone())?;
@@ -2186,7 +2224,8 @@ mod win_impl {
                         }
                         ClipHit::None => None,
                     }
-                });
+                })
+                .flatten();
                 if let Some(a) = act {
                     send_action(a);
                 }
@@ -2195,54 +2234,48 @@ mod win_impl {
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
                 if vk == VK_ESCAPE.0 {
-                    OV_STATE.with(|c| {
-                        if let Some(ref mut st) = *c.borrow_mut() {
-                            st.hide_clip();
-                        }
+                    with_ov_state(|st| {
+                        st.hide_clip();
                     });
                 } else if vk == VK_UP.0 || vk == VK_DOWN.0 {
-                    OV_STATE.with(|c| {
-                        if let Some(ref mut st) = *c.borrow_mut() {
-                            if let Some(ref snap) = st.clip_snap {
-                                if !snap.items.is_empty() {
-                                    if vk == VK_UP.0 {
-                                        st.clip_selected = st.clip_selected.saturating_sub(1);
-                                        if st.clip_selected < st.clip_scroll {
-                                            st.clip_scroll = st.clip_selected;
-                                        }
-                                    } else {
-                                        st.clip_selected = (st.clip_selected + 1).min(snap.items.len() - 1);
-                                        if st.clip_selected >= st.clip_scroll + 8 {
-                                            st.clip_scroll = st.clip_selected - 7;
-                                        }
+                    with_ov_state(|st| {
+                        if let Some(ref snap) = st.clip_snap {
+                            if !snap.items.is_empty() {
+                                if vk == VK_UP.0 {
+                                    st.clip_selected = st.clip_selected.saturating_sub(1);
+                                    if st.clip_selected < st.clip_scroll {
+                                        st.clip_scroll = st.clip_selected;
                                     }
-                                    st.render_clip(false);
+                                } else {
+                                    st.clip_selected = (st.clip_selected + 1).min(snap.items.len() - 1);
+                                    if st.clip_selected >= st.clip_scroll + 8 {
+                                        st.clip_scroll = st.clip_selected - 7;
+                                    }
                                 }
+                                st.render_clip(false);
                             }
                         }
                     });
                 } else if vk == VK_RETURN.0 {
-                    let act = OV_STATE.with(|c| {
-                        let mut b = c.borrow_mut();
-                        let st = b.as_mut()?;
+                    let act = with_ov_state(|st| {
                         let id = st.clip_snap.as_ref()?.items.get(st.clip_selected)?.id.clone();
                         st.hide_clip();
                         Some(OverlayAction::ClipboardPaste { id })
-                    });
+                    })
+                    .flatten();
                     if let Some(a) = act {
                         send_action(a);
                     }
                 } else if (0x31..=0x38).contains(&vk) {
                     let slot = (vk - 0x31) as usize;
-                    let act = OV_STATE.with(|c| {
-                        let mut b = c.borrow_mut();
-                        let st = b.as_mut()?;
+                    let act = with_ov_state(|st| {
                         let total = st.clip_snap.as_ref()?.items.len();
                         let idx = visible_slot_to_item_index(total, st.clip_scroll, slot)?;
                         let id = st.clip_snap.as_ref()?.items.get(idx)?.id.clone();
                         st.hide_clip();
                         Some(OverlayAction::ClipboardPaste { id })
-                    });
+                    })
+                    .flatten();
                     if let Some(a) = act {
                         send_action(a);
                     }
@@ -2259,7 +2292,8 @@ mod win_impl {
         }
         let _ = pending_menu();
         let _ = pending_voice();
-        let _ = pending_ai();
+        let _ = pending_ai_show();
+        let _ = pending_ai_update();
         let _ = pending_clip_show();
         let _ = pending_clip_items();
         let _ = pending_theme();
@@ -2400,6 +2434,7 @@ mod win_impl {
                 clip_hits: Vec::new(),
                 clip_hover: ClipHit::None,
                 clip_tracking: false,
+                pending_win_ops: Vec::new(),
             };
 
             HOST_HWND_RAW.store(menu_hwnd.0 as isize, Ordering::SeqCst);
@@ -2408,7 +2443,7 @@ mod win_impl {
             });
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -2438,20 +2473,32 @@ mod win_impl {
     }
 
     pub fn show_mini_ai(snap: MiniAiSnapshot) {
-        if let Ok(mut g) = pending_ai().lock() {
-            *g = Some(snap);
+        let gen = AI_SHOW_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut g) = pending_ai_update().lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = pending_ai_show().lock() {
+            *g = Some((gen, snap));
         }
         post_host(WM_OV_AI_SHOW);
     }
 
     pub fn update_mini_ai(snap: MiniAiSnapshot) {
-        if let Ok(mut g) = pending_ai().lock() {
-            *g = Some(snap);
+        let gen = AI_SHOW_GEN.load(Ordering::Acquire);
+        if let Ok(mut g) = pending_ai_update().lock() {
+            *g = Some((gen, snap));
         }
         post_host(WM_OV_AI_UPDATE);
     }
 
     pub fn hide_mini_ai() {
+        AI_SHOW_GEN.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut g) = pending_ai_show().lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = pending_ai_update().lock() {
+            *g = None;
+        }
         post_host(WM_OV_AI_HIDE);
     }
 

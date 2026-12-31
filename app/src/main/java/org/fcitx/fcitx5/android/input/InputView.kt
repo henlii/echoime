@@ -400,6 +400,7 @@ class InputView(
     }
 
     override fun onDetachedFromWindow() {
+        kawaiiBar.release()
         echoVoice.release()
         echoPrediction.release()
         advancedPrefs.unregisterOnChangeListener(onKeyboardSizeChangeListener)

@@ -10,6 +10,16 @@
 #include <olectl.h>
 #include <msctf.h>
 #include <ctfutb.h>
+#include <inputscope.h>
+
+#ifndef TF_E_SYNCHRONOUS
+#define TF_E_SYNCHRONOUS MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x0208)
+#endif
+
+static const GUID kEchoPropInputScope = {
+    0x1713dd5a, 0x68e7, 0x4a5b, {0x9a, 0xf6, 0x59, 0x2a, 0x59, 0x5c, 0x77, 0x8d}};
+static const IID kEchoIidTfInputScope = {
+    0xfde1eaee, 0x6924, 0x4cdf, {0x91, 0xe7, 0xda, 0x38, 0xcf, 0xf5, 0x55, 0x9d}};
 
 #ifndef TF_CLIENTID_NULL
 #define TF_CLIENTID_NULL ((TfClientId)0)

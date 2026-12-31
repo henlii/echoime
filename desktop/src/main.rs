@@ -233,7 +233,7 @@ fn main() {
             cfg_init.device_id.clone(),
             cfg_init.display_name.clone(),
             dl_dir,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            st.shutdown.clone(),
             move |ev| match ev {
                 direct_transfer::DirectIncomingEvent::PeerConnected(payload) => {
                     let now = crate::sync_clipboard::now_ms();
@@ -796,12 +796,12 @@ fn record_local_clipboard_history(state: &AppState, content: &ClipboardContent) 
             let mut hasher = Sha256::new();
             hasher.update(png_bytes);
             let h = format!("{:x}", hasher.finalize());
-            let cache_dir = state.sc_cache_dir();
+            let cache_dir = state.clipboard_history_images_dir();
             let _ = fs::create_dir_all(&cache_dir);
             let file_name = format!("clip_{}.png", &h[..h.len().min(12)]);
             let saved = cache_dir.join(&file_name);
             if !saved.is_file() {
-                let _ = fs::write(&saved, png_bytes);
+                let _ = crate::config::write_bytes_atomic(&saved, png_bytes);
             }
             state.record_clipboard_item(ClipboardHistoryItem {
                 id: h,
@@ -1282,8 +1282,17 @@ fn push_local_clipboard(state: &Arc<AppState>, content: ClipboardContent, max_b:
             if state.should_skip_push_hash(&h) {
                 return;
             }
-            let tmp = state.sc_cache_dir().join(format!(".push_{}.png", now_ms()));
-            let _ = fs::create_dir_all(state.sc_cache_dir());
+            static PUSH_TMP_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let upload_dir = state.sc_upload_tmp_dir();
+            let _ = fs::create_dir_all(&upload_dir);
+            let seq = PUSH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = upload_dir.join(format!(
+                ".push_{}_{}_{}.png",
+                std::process::id(),
+                seq,
+                now_ms()
+            ));
             if fs::write(&tmp, &png_bytes).is_ok() {
                 let res = execute_push_with_retry(
                     PUSH_RETRY_DELAYS_MS,
@@ -1607,23 +1616,71 @@ fn sse_event_loop(state: Arc<AppState>) {
                                         }
                                     }
                                 } else if current_event == "transfer" && !state.paused.load(Ordering::Relaxed) {
-                                    let self_id = state.config.read().unwrap().device_id.clone();
-                                    let dav_ep = state.webdav_endpoint();
-                                    if dav_ep.is_configured() {
-                                        if let Ok(list) = TransferEngine::list_incoming(&dav_ep, &self_id) {
-                                            let mut seen = state.notified_inbox_paths.lock().unwrap();
-                                            for item in &list {
-                                                if item.bucket == "inbox" && !seen.contains(&item.remote_path) {
-                                                    seen.insert(item.remote_path.clone());
-                                                    platform::show_balloon(
-                                                        "EchoIME 收到新文件",
-                                                        &format!("{}（点击托盘打开接收）", item.name),
-                                                    );
-                                                    state.log(format!("收到发给本机的新文件：{}", item.name));
+                                    static INBOX_PULL_IN_FLIGHT: std::sync::atomic::AtomicBool =
+                                        std::sync::atomic::AtomicBool::new(false);
+                                    static INBOX_PULL_PENDING: std::sync::atomic::AtomicBool =
+                                        std::sync::atomic::AtomicBool::new(false);
+                                    INBOX_PULL_PENDING.store(true, Ordering::SeqCst);
+                                    if INBOX_PULL_IN_FLIGHT
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        )
+                                        .is_ok()
+                                    {
+                                        let st = state.clone();
+                                        thread::spawn(move || loop {
+                                            INBOX_PULL_PENDING.store(false, Ordering::SeqCst);
+                                            let self_id =
+                                                st.config.read().unwrap().device_id.clone();
+                                            let dav_ep = st.webdav_endpoint();
+                                            if dav_ep.is_configured() {
+                                                if let Ok(list) =
+                                                    TransferEngine::list_incoming(&dav_ep, &self_id)
+                                                {
+                                                    let mut seen =
+                                                        st.notified_inbox_paths.lock().unwrap();
+                                                    for item in &list {
+                                                        if item.bucket == "inbox"
+                                                            && !seen.contains(&item.remote_path)
+                                                        {
+                                                            seen.insert(item.remote_path.clone());
+                                                            platform::show_balloon(
+                                                                "EchoIME 收到新文件",
+                                                                &format!(
+                                                                    "{}（点击托盘打开接收）",
+                                                                    item.name
+                                                                ),
+                                                            );
+                                                            st.log(format!(
+                                                                "收到发给本机的新文件：{}",
+                                                                item.name
+                                                            ));
+                                                        }
+                                                    }
+                                                    *st.incoming.write().unwrap() = list;
                                                 }
                                             }
-                                            *state.incoming.write().unwrap() = list;
-                                        }
+                                            if !INBOX_PULL_PENDING.load(Ordering::SeqCst) {
+                                                INBOX_PULL_IN_FLIGHT
+                                                    .store(false, Ordering::SeqCst);
+                                                if INBOX_PULL_PENDING.load(Ordering::SeqCst)
+                                                    && INBOX_PULL_IN_FLIGHT
+                                                        .compare_exchange(
+                                                            false,
+                                                            true,
+                                                            Ordering::SeqCst,
+                                                            Ordering::SeqCst,
+                                                        )
+                                                        .is_ok()
+                                                {
+                                                    continue;
+                                                }
+                                                break;
+                                            }
+                                        });
                                     }
                                     let _ = data;
                                 }

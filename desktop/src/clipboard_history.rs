@@ -51,17 +51,9 @@ impl ClipboardHistoryStore {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建剪贴板历史目录失败：{e}"))?;
-        }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| format!("序列化剪贴板历史失败：{e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, body.as_bytes()).map_err(|e| format!("写入剪贴板临时文件失败：{e}"))?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path).map_err(|e| format!("替换剪贴板历史文件失败：{e}"))
+        crate::config::write_bytes_atomic(path, body.as_bytes())
     }
 
     /// 写入新条目：同哈希不重复入库，保留原置顶状态并刷新时间戳，按时间倒序排列。

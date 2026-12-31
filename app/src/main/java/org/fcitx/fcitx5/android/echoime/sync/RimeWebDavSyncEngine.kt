@@ -17,6 +17,7 @@ import org.fcitx.fcitx5.android.echoime.rime.RimeBootstrap
 import org.fcitx.fcitx5.android.echoime.rime.RimeSyncController
 import timber.log.Timber
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -36,6 +37,8 @@ object RimeWebDavSyncEngine {
     private const val EXPORT_WAIT_TIMEOUT_MS = 8_000L
     private const val EXPORT_NO_CHANGE_SETTLE_MS = 1_500L
     private const val MERGE_SETTLE_DELAY_MS = 1_000L
+    private const val MAX_RIME_SYNC_FILE_BYTES = 64L * 1024L * 1024L
+    private const val MIN_FREE_SPACE_BUFFER_BYTES = 32L * 1024L * 1024L
 
     private val syncMutex = Mutex()
     @Volatile
@@ -201,7 +204,19 @@ object RimeWebDavSyncEngine {
                     waitForLocalExportStable(selfSyncDir, beforeSnapshot)
                     val localCustomPhrase = File(RimeBootstrap.rimeUserDir(extDataDir), "custom_phrase.txt")
                     if (localCustomPhrase.isFile) {
-                        runCatching { localCustomPhrase.copyTo(File(selfSyncDir, "custom_phrase.txt"), overwrite = true) }
+                        val destCp = File(selfSyncDir, "custom_phrase.txt")
+                        val tmpCp = File(selfSyncDir, "custom_phrase.txt.tmp")
+                        runCatching {
+                            if (!selfSyncDir.exists()) selfSyncDir.mkdirs()
+                            localCustomPhrase.copyTo(tmpCp, overwrite = true)
+                            if (!tmpCp.renameTo(destCp)) {
+                                if (destCp.exists()) destCp.delete()
+                                if (!tmpCp.renameTo(destCp)) {
+                                    tmpCp.copyTo(destCp, overwrite = true)
+                                    tmpCp.delete()
+                                }
+                            }
+                        }.onFailure { tmpCp.delete() }
                     }
 
                     // 第 2 步：确保远端 <selfId>/ 目录存在并仅上传本机目录文件
@@ -209,12 +224,16 @@ object RimeWebDavSyncEngine {
                     var lastEndpoint = mkcolMeta.endpoint
                     var lastUsedBackup = mkcolMeta.usedBackup
 
-                    val remoteSelfEntries = client.propfind(selfId, depth = "1")
-                        .getOrNull()
-                        ?.entries
-                        ?.filter { !it.isDirectory }
-                        ?.associateBy { it.name }
-                        ?: emptyMap()
+                    val selfPropfind = client.propfind(selfId, depth = "1").getOrThrow()
+                    lastEndpoint = selfPropfind.endpoint
+                    lastUsedBackup = selfPropfind.usedBackup
+                    val remoteSelfEntries = if (selfPropfind.httpCode == 404) {
+                        emptyMap()
+                    } else {
+                        selfPropfind.entries
+                            .filter { !it.isDirectory }
+                            .associateBy { it.name }
+                    }
 
                     var uploadedFiles = 0
                     var skippedUploads = 0
@@ -290,7 +309,19 @@ object RimeWebDavSyncEngine {
                                 continue
                             }
 
-                            val getMeta = client.getFile("$otherId/$fileName", localTarget).getOrThrow()
+                            if (fileEntry.contentLength > MAX_RIME_SYNC_FILE_BYTES) {
+                                throw NonRetryableSyncException("远端词库文件超过大小上限（$fileName）")
+                            }
+                            val expectedSize = fileEntry.contentLength.coerceAtLeast(0L)
+                            if (localOtherDir.usableSpace < expectedSize + MIN_FREE_SPACE_BUFFER_BYTES) {
+                                throw IOException("设备可用存储空间不足，无法拉取词库文件（$fileName）")
+                            }
+
+                            val getMeta = client.getFile(
+                                relativePath = "$otherId/$fileName",
+                                targetFile = localTarget,
+                                maxBytes = MAX_RIME_SYNC_FILE_BYTES
+                            ).getOrThrow()
                             if (fileName.equals("custom_phrase.txt", ignoreCase = true)) {
                                 val targetCp = File(RimeBootstrap.rimeUserDir(extDataDir), "custom_phrase.txt")
                                 if (mergeCustomPhraseFile(targetCp, localTarget)) {

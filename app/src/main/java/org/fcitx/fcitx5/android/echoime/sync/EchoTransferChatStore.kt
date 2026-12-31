@@ -202,7 +202,7 @@ object EchoTransferChatStore {
         synchronized(lock) {
             if (data.consumedWebDavIds.add(msgId)) {
                 if (data.consumedWebDavIds.size > 2000) {
-                    val keep = data.consumedWebDavIds.take(1000).toMutableSet()
+                    val keep = data.consumedWebDavIds.toList().takeLast(1000).toMutableSet()
                     data.consumedWebDavIds.clear()
                     data.consumedWebDavIds.addAll(keep)
                 }

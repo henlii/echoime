@@ -11,7 +11,7 @@ use std::os::raw::{c_char, c_int};
 use std::panic;
 use std::ptr;
 
-use crate::ffi::{set_last_error, WowtypeEngineHandle};
+use crate::ffi::{ffi_catch, set_last_error, WowtypeEngineHandle};
 use crate::symbols::PunctStyle;
 use crate::session::{
     ArrowKeys, Candidate, CandidateKind, Config, Frame, Key, KeyAction, Mode, Panel, SelectKeys,
@@ -250,6 +250,8 @@ pub struct WowtypeSessionConfig {
     /// 1.17 起：互译只翻一句（#191），默认 0：双击 Shift（要开着 `shift_double_tap`）、互译键进的「译」翻完一句
     /// 回到进来前的模式，单按 Shift 只在中 ↔ 英之间切。翻完回去可能在 tick 的 frame 里（按过回车、译好了才上屏）。
     pub translate_one_shot: c_int,
+    /// 1.23 起：符号自动转换（数字间部分中文标点自动替换为英文半角，如 `12：00` → `12:00`），默认 1。
+    pub numeric_punct_halfwidth: c_int,
 }
 
 impl Default for WowtypeSessionConfig {
@@ -294,6 +296,7 @@ impl Default for WowtypeSessionConfig {
             auto_pair_punct: c_int::from(config.auto_pair_punct),
             shift_double_tap: c_int::from(config.shift_double_tap),
             translate_one_shot: c_int::from(config.translate_one_shot),
+            numeric_punct_halfwidth: c_int::from(config.numeric_punct_halfwidth),
         }
     }
 }
@@ -351,6 +354,7 @@ impl WowtypeSessionConfig {
             auto_pair_punct: self.auto_pair_punct != 0,
             shift_double_tap: self.shift_double_tap != 0,
             translate_one_shot: self.translate_one_shot != 0,
+            numeric_punct_halfwidth: self.numeric_punct_halfwidth != 0,
         }
     }
 }
@@ -473,6 +477,8 @@ pub struct WowtypeFrame {
     pub choice_index: usize,
     /// 1.18 起：显示的第一个候选在全部候选里的序号（显示的第 i 个是 `cand_start + i`，右键忘词用）。
     pub cand_start: usize,
+    /// 1.23 起：提交 commit 之前先删除光标前的字符数（数字间符号自动转换用）。
+    pub delete_before: c_int,
 }
 
 impl Default for WowtypeFrame {
@@ -504,6 +510,7 @@ impl Default for WowtypeFrame {
             delete_next: 0,
             choice_index: 0,
             cand_start: 0,
+            delete_before: 0,
         }
     }
 }
@@ -628,6 +635,7 @@ impl WowtypeSession {
         }
         self.frame.cursor_delta = frame.cursor_delta as c_int;
         self.frame.delete_next = c_int::from(frame.delete_next);
+        self.frame.delete_before = frame.delete_before as c_int;
         &self.frame
     }
 
@@ -707,27 +715,29 @@ pub unsafe extern "C" fn wowtype_session_new(
     engine: *mut WowtypeEngineHandle,
     config: *const WowtypeSessionConfig,
 ) -> *mut WowtypeSession {
-    let mut session = Session::new();
-    session.set_engine(unsafe { engine_ref(engine) });
-    if !config.is_null() {
-        session.configure(unsafe { read_sized(config, (*config).size) }.to_config());
-    }
-    let mut handle = Box::new(WowtypeSession {
-        session,
-        c_candidates: Vec::new(),
-        c_generation: 0,
-        frame: WowtypeFrame::default(),
-        commit: None,
-        preedit: CString::default(),
-        shown_start: 0,
-        last_choice: None,
-        text: CString::default(),
-        translate: Default::default(),
-        aux: CString::default(),
-        backend: None,
-    });
-    handle.current(false);
-    Box::into_raw(handle)
+    ffi_catch("wowtype_session_new", ptr::null_mut(), || {
+        let mut session = Session::new();
+        session.set_engine(unsafe { engine_ref(engine) });
+        if !config.is_null() {
+            session.configure(unsafe { read_sized(config, (*config).size) }.to_config());
+        }
+        let mut handle = Box::new(WowtypeSession {
+            session,
+            c_candidates: Vec::new(),
+            c_generation: 0,
+            frame: WowtypeFrame::default(),
+            commit: None,
+            preedit: CString::default(),
+            shown_start: 0,
+            last_choice: None,
+            text: CString::default(),
+            translate: Default::default(),
+            aux: CString::default(),
+            backend: None,
+        });
+        handle.current(false);
+        Box::into_raw(handle)
+    })
 }
 
 /// 换引擎（词库在后台载入好了），可以传 NULL。
@@ -736,9 +746,11 @@ pub unsafe extern "C" fn wowtype_session_set_engine(
     session: *mut WowtypeSession,
     engine: *mut WowtypeEngineHandle,
 ) {
-    if let Some(handle) = unsafe { session.as_mut() } {
-        handle.session.set_engine(unsafe { engine_ref(engine) });
-    }
+    ffi_catch("wowtype_session_set_engine", (), || {
+        if let Some(handle) = unsafe { session.as_mut() } {
+            handle.session.set_engine(unsafe { engine_ref(engine) });
+        }
+    });
 }
 
 /// 同步宿主输入框的光标前文（左文）到会话。
@@ -747,15 +759,17 @@ pub unsafe extern "C" fn wowtype_session_set_context(
     session: *mut WowtypeSession,
     text: *const c_char,
 ) {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return;
-    };
-    let s = if text.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
-    };
-    handle.session.set_context(s);
+    ffi_catch("wowtype_session_set_context", (), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return;
+        };
+        let s = if text.is_null() {
+            ""
+        } else {
+            unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
+        };
+        handle.session.set_context(s);
+    });
 }
 
 /// 同步宿主输入框的光标后文（右文）到会话。
@@ -764,24 +778,28 @@ pub unsafe extern "C" fn wowtype_session_set_right_context(
     session: *mut WowtypeSession,
     text: *const c_char,
 ) {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return;
-    };
-    let s = if text.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
-    };
-    handle.session.set_right_context(s);
+    ffi_catch("wowtype_session_set_right_context", (), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return;
+        };
+        let s = if text.is_null() {
+            ""
+        } else {
+            unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
+        };
+        handle.session.set_right_context(s);
+    });
 }
 
 /// 开关九宫格（T9）拼音输入模式。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_set_t9(session: *mut WowtypeSession, on: c_int) {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return;
-    };
-    handle.session.set_t9(on != 0);
+    ffi_catch("wowtype_session_set_t9", (), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return;
+        };
+        handle.session.set_t9(on != 0);
+    });
 }
 
 /// 设置下一个按键的手机触屏空间邻键备选（如 `"r:1450,w:4200"`）；NULL 或空串表示清空。
@@ -790,16 +808,18 @@ pub unsafe extern "C" fn wowtype_session_set_next_spatial(
     session: *mut WowtypeSession,
     spec: *const c_char,
 ) -> c_int {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return -1;
-    };
-    let text = if spec.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(spec) }.to_str().unwrap_or("")
-    };
-    handle.session.set_next_spatial(text);
-    0
+    ffi_catch("wowtype_session_set_next_spatial", -1, || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return -1;
+        };
+        let text = if spec.is_null() {
+            ""
+        } else {
+            unsafe { CStr::from_ptr(spec) }.to_str().unwrap_or("")
+        };
+        handle.session.set_next_spatial(text);
+        0
+    })
 }
 
 /// 返回当前 T9 首个未锁定数字段的候选音节列表（`\n` 分隔）。
@@ -807,11 +827,13 @@ pub unsafe extern "C" fn wowtype_session_set_next_spatial(
 pub unsafe extern "C" fn wowtype_session_t9_syllables(
     session: *mut WowtypeSession,
 ) -> *const c_char {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return EMPTY.as_ptr();
-    };
-    let joined = handle.session.t9_syllables().join("\n");
-    handle.text(&joined)
+    ffi_catch("wowtype_session_t9_syllables", EMPTY.as_ptr(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return EMPTY.as_ptr();
+        };
+        let joined = handle.session.t9_syllables().join("\n");
+        handle.text(&joined)
+    })
 }
 
 /// 在 T9 左侧音节栏点选一个音节，锁定对应前缀并刷新候选帧。
@@ -820,11 +842,13 @@ pub unsafe extern "C" fn wowtype_session_t9_pick_syllable(
     session: *mut WowtypeSession,
     syllable: *const c_char,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    let syl = unsafe { arg(syllable) };
-    handle.run("t9_pick_syllable", |s| s.t9_pick_syllable(&syl))
+    ffi_catch("wowtype_session_t9_pick_syllable", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        let syl = unsafe { arg(syllable) };
+        handle.run("t9_pick_syllable", |s| s.t9_pick_syllable(&syl))
+    })
 }
 
 /// 改设置。config 为 NULL 时全用默认。
@@ -833,15 +857,17 @@ pub unsafe extern "C" fn wowtype_session_configure(
     session: *mut WowtypeSession,
     config: *const WowtypeSessionConfig,
 ) {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return;
-    };
-    let config = if config.is_null() {
-        Config::default()
-    } else {
-        unsafe { read_sized(config, (*config).size) }.to_config()
-    };
-    handle.session.configure(config);
+    ffi_catch("wowtype_session_configure", (), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return;
+        };
+        let config = if config.is_null() {
+            Config::default()
+        } else {
+            unsafe { read_sized(config, (*config).size) }.to_config()
+        };
+        handle.session.configure(config);
+    });
 }
 
 /// 现在的编辑区（不处理按键，handled 为 0）。session 为 NULL 时返回 NULL。
@@ -849,17 +875,21 @@ pub unsafe extern "C" fn wowtype_session_configure(
 pub unsafe extern "C" fn wowtype_session_frame(
     session: *mut WowtypeSession,
 ) -> *const WowtypeFrame {
-    match unsafe { session.as_mut() } {
-        Some(handle) => handle.current(false),
-        None => ptr::null(),
-    }
+    ffi_catch("wowtype_session_frame", ptr::null(), || {
+        match unsafe { session.as_mut() } {
+            Some(handle) => handle.current(false),
+            None => ptr::null(),
+        }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_free(session: *mut WowtypeSession) {
-    if !session.is_null() {
-        drop(unsafe { Box::from_raw(session) });
-    }
+    ffi_catch("wowtype_session_free", (), || {
+        if !session.is_null() {
+            drop(unsafe { Box::from_raw(session) });
+        }
+    });
 }
 
 /// 处理一次按键。session 或 key 为 NULL 时返回 NULL。
@@ -868,27 +898,29 @@ pub unsafe extern "C" fn wowtype_session_key(
     session: *mut WowtypeSession,
     key: *const WowtypeKey,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    if key.is_null() {
-        set_last_error("key is null");
-        return ptr::null();
-    }
-    let raw = unsafe { read_sized(key, (*key).size) };
-    let key = Key {
-        keysym: raw.keysym,
-        modifiers: raw.modifiers,
-        release: raw.release != 0,
-        prev_char: char::from_u32(raw.prev_char).filter(|&c| c != '\0'),
-        action: key_action(raw.action),
-        hints: raw.hints,
-        code: raw.code,
-        repeat: raw.repeat != 0,
-        time_ms: raw.time_ms,
-        next_char: char::from_u32(raw.next_char).filter(|&c| c != '\0'),
-    };
-    handle.run("key", |session| session.key(&key))
+    ffi_catch("wowtype_session_key", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        if key.is_null() {
+            set_last_error("key is null");
+            return ptr::null();
+        }
+        let raw = unsafe { read_sized(key, (*key).size) };
+        let key = Key {
+            keysym: raw.keysym,
+            modifiers: raw.modifiers,
+            release: raw.release != 0,
+            prev_char: char::from_u32(raw.prev_char).filter(|&c| c != '\0'),
+            action: key_action(raw.action),
+            hints: raw.hints,
+            code: raw.code,
+            repeat: raw.repeat != 0,
+            time_ms: raw.time_ms,
+            next_char: char::from_u32(raw.next_char).filter(|&c| c != '\0'),
+        };
+        handle.run("key", |session| session.key(&key))
+    })
 }
 
 /// 选候选框里显示的第 index 个（一页，或展开面板的一屏；鼠标点候选）。序号不对时 handled 为 0。
@@ -897,10 +929,12 @@ pub unsafe extern "C" fn wowtype_session_select(
     session: *mut WowtypeSession,
     index: usize,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    handle.run("select", |session| session.select(index))
+    ffi_catch("wowtype_session_select", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        handle.run("select", |session| session.select(index))
+    })
 }
 
 /// 上一次返回的 frame 里显示的第 index 个候选（0 起，小于 cand_count）。越界或 NULL 返回 NULL。
@@ -909,7 +943,9 @@ pub unsafe extern "C" fn wowtype_session_candidate(
     session: *mut WowtypeSession,
     index: usize,
 ) -> *const c_char {
-    unsafe { shown_candidate(session, index) }.map_or(ptr::null(), |c| c.text.as_ptr())
+    ffi_catch("wowtype_session_candidate", ptr::null(), || {
+        unsafe { shown_candidate(session, index) }.map_or(ptr::null(), |c| c.text.as_ptr())
+    })
 }
 
 /// 上一次返回的 frame 里显示的第 index 个候选后面的小字（1.10，五笔的编码提示），没有是空串。
@@ -919,7 +955,9 @@ pub unsafe extern "C" fn wowtype_session_candidate_comment(
     session: *mut WowtypeSession,
     index: usize,
 ) -> *const c_char {
-    unsafe { shown_candidate(session, index) }.map_or(ptr::null(), |c| c.comment.as_ptr())
+    ffi_catch("wowtype_session_candidate_comment", ptr::null(), || {
+        unsafe { shown_candidate(session, index) }.map_or(ptr::null(), |c| c.comment.as_ptr())
+    })
 }
 
 /// 上一次的 frame 里显示的第 index 个候选。
@@ -928,7 +966,7 @@ unsafe fn shown_candidate<'a>(session: *mut WowtypeSession, index: usize) -> Opt
     if index >= handle.frame.cand_count {
         return None;
     }
-    let at = handle.shown_start + index;
+    let at = handle.shown_start.checked_add(index)?;
     handle.c_candidates().get(at)
 }
 
@@ -938,10 +976,12 @@ pub unsafe extern "C" fn wowtype_session_reset(
     session: *mut WowtypeSession,
     commit_pending: c_int,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    handle.run("reset", |session| session.reset(commit_pending != 0))
+    ffi_catch("wowtype_session_reset", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        handle.run("reset", |session| session.reset(commit_pending != 0))
+    })
 }
 
 /// 切换输入模式（`WOWTYPE_MODE_*`，外部命令、默认模式、外壳全局的模式用）。切到英文时打到一半的放进
@@ -951,16 +991,22 @@ pub unsafe extern "C" fn wowtype_session_set_mode(
     session: *mut WowtypeSession,
     mode: c_int,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    handle.run("set_mode", |session| session.set_mode(mode_from_c(mode)))
+    ffi_catch("wowtype_session_set_mode", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        handle.run("set_mode", |session| session.set_mode(mode_from_c(mode)))
+    })
 }
 
 /// 现在的输入模式，`WOWTYPE_MODE_*`；session 为 NULL 时是中文。（1.10 起）
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_mode(session: *const WowtypeSession) -> c_int {
-    unsafe { session.as_ref() }.map_or(WOWTYPE_MODE_CHINESE, |handle| mode_to_c(handle.session.mode()))
+    ffi_catch("wowtype_session_mode", WOWTYPE_MODE_CHINESE, || {
+        unsafe { session.as_ref() }.map_or(WOWTYPE_MODE_CHINESE, |handle| {
+            mode_to_c(handle.session.mode())
+        })
+    })
 }
 
 /// 互译用核心的翻译器（Linux 外壳）；NULL 表示没有翻译器。翻译器要比会话活得久，
@@ -970,17 +1016,19 @@ pub unsafe extern "C" fn wowtype_session_set_translator(
     session: *mut WowtypeSession,
     translator: *mut crate::translate_ffi::WowtypeTranslator,
 ) {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return;
-    };
-    // 生命周期由外壳保证（和引擎一样）
-    let backend: Option<&'static dyn crate::session::TranslateBackend> =
-        unsafe { translator.as_ref() }.map(|t| {
-            let inner: &dyn crate::session::TranslateBackend = &t.translator;
-            unsafe { &*(inner as *const dyn crate::session::TranslateBackend) }
-        });
-    handle.session.set_translator(backend);
-    handle.backend = None;
+    ffi_catch("wowtype_session_set_translator", (), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return;
+        };
+        // 生命周期由外壳保证（和引擎一样）
+        let backend: Option<&'static dyn crate::session::TranslateBackend> =
+            unsafe { translator.as_ref() }.map(|t| {
+                let inner: &dyn crate::session::TranslateBackend = &t.translator;
+                unsafe { &*(inner as *const dyn crate::session::TranslateBackend) }
+            });
+        handle.session.set_translator(backend);
+        handle.backend = None;
+    });
 }
 
 /// 互译用外壳自己的翻译器（函数表，macOS 外壳）；NULL 表示没有翻译器。表里的 user 要比会话活得久，
@@ -990,21 +1038,23 @@ pub unsafe extern "C" fn wowtype_session_set_translate_backend(
     session: *mut WowtypeSession,
     backend: *const WowtypeTranslateBackend,
 ) {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return;
-    };
-    let boxed: Option<Box<dyn crate::session::TranslateBackend>> = if backend.is_null() {
-        None
-    } else {
-        let raw = unsafe { read_sized(backend, (*backend).size) };
-        Some(Box::new(CBackend(raw)))
-    };
-    // 会话借用盒子里的翻译器：盒子放进 handle 以后地址不变；先换会话的，再放掉旧盒子
-    let borrowed: Option<&'static dyn crate::session::TranslateBackend> = boxed
-        .as_deref()
-        .map(|b| unsafe { &*(b as *const dyn crate::session::TranslateBackend) });
-    handle.session.set_translator(borrowed);
-    handle.backend = boxed;
+    ffi_catch("wowtype_session_set_translate_backend", (), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return;
+        };
+        let boxed: Option<Box<dyn crate::session::TranslateBackend>> = if backend.is_null() {
+            None
+        } else {
+            let raw = unsafe { read_sized(backend, (*backend).size) };
+            Some(Box::new(CBackend(raw)))
+        };
+        // 会话借用盒子里的翻译器：盒子放进 handle 以后地址不变；先换会话的，再放掉旧盒子
+        let borrowed: Option<&'static dyn crate::session::TranslateBackend> = boxed
+            .as_deref()
+            .map(|b| unsafe { &*(b as *const dyn crate::session::TranslateBackend) });
+        handle.session.set_translator(borrowed);
+        handle.backend = boxed;
+    });
 }
 
 /// 定时器到了（frame->wake_after_ms 排的）：该发翻译请求的发，按过回车且译好了的放进 frame->commit。
@@ -1014,10 +1064,12 @@ pub unsafe extern "C" fn wowtype_session_tick(
     session: *mut WowtypeSession,
     now_ms: u64,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    handle.run("tick", |session| session.tick(now_ms))
+    ffi_catch("wowtype_session_tick", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        handle.run("tick", |session| session.tick(now_ms))
+    })
 }
 
 /// 外壳要上屏一段与拼音无关的字（工具栏、表情面板、语音识别结果）：互译时进原文，否则补好空格放进
@@ -1028,12 +1080,14 @@ pub unsafe extern "C" fn wowtype_session_commit_text(
     text: *const c_char,
     prev_char: u32,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    let text = unsafe { arg(text) };
-    let prev = char::from_u32(prev_char).filter(|&c| c != '\0');
-    handle.run("commit_text", |session| session.commit_text(&text, prev))
+    ffi_catch("wowtype_session_commit_text", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        let text = unsafe { arg(text) };
+        let prev = char::from_u32(prev_char).filter(|&c| c != '\0');
+        handle.run("commit_text", |session| session.commit_text(&text, prev))
+    })
 }
 
 /// 表情面板快捷键（外壳按自己的设置认出来）：开着就关上；打了一半的拼音拿来当搜索词。（1.10 起）
@@ -1041,10 +1095,12 @@ pub unsafe extern "C" fn wowtype_session_commit_text(
 pub unsafe extern "C" fn wowtype_session_toggle_emoji_panel(
     session: *mut WowtypeSession,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    handle.run("toggle_emoji_panel", |session| session.toggle_emoji_panel())
+    ffi_catch("wowtype_session_toggle_emoji_panel", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        handle.run("toggle_emoji_panel", |session| session.toggle_emoji_panel())
+    })
 }
 
 /// 打开工具栏的一页或表情面板（`WOWTYPE_TOOL_*`，外壳的菜单、按钮用；v + 空格会话自己开）。
@@ -1054,69 +1110,81 @@ pub unsafe extern "C" fn wowtype_session_open_tool(
     session: *mut WowtypeSession,
     tool: c_int,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    let tool = match tool {
-        WOWTYPE_TOOL_MENU => Some(Tool::Menu),
-        WOWTYPE_TOOL_CLIPBOARD => Some(Tool::Clipboard),
-        WOWTYPE_TOOL_PHRASES => Some(Tool::Phrases),
-        WOWTYPE_TOOL_SYMBOLS => Some(Tool::Emoji { symbols: true }),
-        WOWTYPE_TOOL_EMOJI => Some(Tool::Emoji { symbols: false }),
-        _ => None,
-    };
-    handle.run("open_tool", |session| match tool {
-        Some(tool) => session.open_tool(tool),
-        None => session.close_panel(),
+    ffi_catch("wowtype_session_open_tool", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        let tool = match tool {
+            WOWTYPE_TOOL_MENU => Some(Tool::Menu),
+            WOWTYPE_TOOL_CLIPBOARD => Some(Tool::Clipboard),
+            WOWTYPE_TOOL_PHRASES => Some(Tool::Phrases),
+            WOWTYPE_TOOL_SYMBOLS => Some(Tool::Emoji { symbols: true }),
+            WOWTYPE_TOOL_EMOJI => Some(Tool::Emoji { symbols: false }),
+            _ => None,
+        };
+        handle.run("open_tool", |session| match tool {
+            Some(tool) => session.open_tool(tool),
+            None => session.close_panel(),
+        })
     })
 }
 
 /// 开着的面板，`WOWTYPE_TOOL_*`（没开是 NONE）。（1.10 起）
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_open_panel(session: *const WowtypeSession) -> c_int {
-    let Some(handle) = (unsafe { session.as_ref() }) else {
-        return WOWTYPE_TOOL_NONE;
-    };
-    match handle.session.open_panel() {
-        None => WOWTYPE_TOOL_NONE,
-        Some(Tool::Menu) => WOWTYPE_TOOL_MENU,
-        Some(Tool::Clipboard) => WOWTYPE_TOOL_CLIPBOARD,
-        Some(Tool::Phrases) => WOWTYPE_TOOL_PHRASES,
-        Some(Tool::Emoji { symbols: true }) => WOWTYPE_TOOL_SYMBOLS,
-        Some(Tool::Emoji { symbols: false }) => WOWTYPE_TOOL_EMOJI,
-    }
+    ffi_catch("wowtype_session_open_panel", WOWTYPE_TOOL_NONE, || {
+        let Some(handle) = (unsafe { session.as_ref() }) else {
+            return WOWTYPE_TOOL_NONE;
+        };
+        match handle.session.open_panel() {
+            None => WOWTYPE_TOOL_NONE,
+            Some(Tool::Menu) => WOWTYPE_TOOL_MENU,
+            Some(Tool::Clipboard) => WOWTYPE_TOOL_CLIPBOARD,
+            Some(Tool::Phrases) => WOWTYPE_TOOL_PHRASES,
+            Some(Tool::Emoji { symbols: true }) => WOWTYPE_TOOL_SYMBOLS,
+            Some(Tool::Emoji { symbols: false }) => WOWTYPE_TOOL_EMOJI,
+        }
+    })
 }
 
 /// 联想开着（上屏以后的联想行，`WOWTYPE_PANEL_ASSOCIATION`）返回 1，没有是 0。不改会话，
 /// 之前拿到的 frame 照样有效。（1.11 起）
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_association(session: *const WowtypeSession) -> c_int {
-    unsafe { session.as_ref() }.map_or(0, |handle| c_int::from(handle.session.association_open()))
+    ffi_catch("wowtype_session_association", 0, || {
+        unsafe { session.as_ref() }.map_or(0, |handle| c_int::from(handle.session.association_open()))
+    })
 }
 
 /// 最近用过的 emoji 存在这个文件（一行一个，进程内所有会话共用；读进已有的）。
 /// NULL 或空串：只记在内存里，并清空。（1.10 起）
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_recent_emoji_path(path: *const c_char) {
-    crate::recent_emoji::set_path(&unsafe { arg(path) });
+    ffi_catch("wowtype_recent_emoji_path", (), || {
+        crate::recent_emoji::set_path(&unsafe { arg(path) });
+    });
 }
 
 /// 最近用过的 emoji，最近的在前；用 wowtype_candidates_* 读取并释放。（1.10 起）
 #[no_mangle]
 pub extern "C" fn wowtype_recent_emoji_list() -> *mut crate::ffi::WowtypeCandidates {
-    let texts: Vec<CString> = crate::recent_emoji::list().iter().map(|t| to_c(t)).collect();
-    let scores = vec![0.0; texts.len()];
-    Box::into_raw(Box::new(crate::ffi::WowtypeCandidates::plain(texts, scores)))
+    ffi_catch("wowtype_recent_emoji_list", ptr::null_mut(), || {
+        let texts: Vec<CString> = crate::recent_emoji::list().iter().map(|t| to_c(t)).collect();
+        let scores = vec![0.0; texts.len()];
+        Box::into_raw(Box::new(crate::ffi::WowtypeCandidates::plain(texts, scores)))
+    })
 }
 
 /// 攒着的原文（互译），没有是空串。在同一个会话下一次调用前有效。（1.10 起）
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_translate_source(session: *mut WowtypeSession) -> *const c_char {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return EMPTY.as_ptr();
-    };
-    let source = handle.session.translate_source().to_owned();
-    handle.text(&source)
+    ffi_catch("wowtype_session_translate_source", EMPTY.as_ptr(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return EMPTY.as_ptr();
+        };
+        let source = handle.session.translate_source().to_owned();
+        handle.text(&source)
+    })
 }
 
 /// 丢掉互译攒着的原文、取消这个会话的翻译请求（输入框失去焦点）。（1.10 起）
@@ -1124,12 +1192,14 @@ pub unsafe extern "C" fn wowtype_session_translate_source(session: *mut WowtypeS
 pub unsafe extern "C" fn wowtype_session_translate_clear(
     session: *mut WowtypeSession,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    handle.run("translate_clear", |session| {
-        session.clear_translation();
-        session.frame(true)
+    ffi_catch("wowtype_session_translate_clear", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        handle.run("translate_clear", |session| {
+            session.clear_translation();
+            session.frame(true)
+        })
     })
 }
 
@@ -1138,21 +1208,25 @@ pub unsafe extern "C" fn wowtype_session_translate_clear(
 /// 全部原始输入（含已选词用掉的部分）。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_input(session: *mut WowtypeSession) -> *const c_char {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    let text = handle.session.input().to_owned();
-    handle.text(&text)
+    ffi_catch("wowtype_session_input", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        let text = handle.session.input().to_owned();
+        handle.text(&text)
+    })
 }
 
 /// 还没选词的那部分原始输入。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_remaining(session: *mut WowtypeSession) -> *const c_char {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    let text = handle.session.remaining().to_owned();
-    handle.text(&text)
+    ffi_catch("wowtype_session_remaining", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        let text = handle.session.remaining().to_owned();
+        handle.text(&text)
+    })
 }
 
 /// 已选的词连起来。
@@ -1160,11 +1234,13 @@ pub unsafe extern "C" fn wowtype_session_remaining(session: *mut WowtypeSession)
 pub unsafe extern "C" fn wowtype_session_selected_text(
     session: *mut WowtypeSession,
 ) -> *const c_char {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    let text = handle.session.selected_text();
-    handle.text(&text)
+    ffi_catch("wowtype_session_selected_text", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        let text = handle.session.selected_text();
+        handle.text(&text)
+    })
 }
 
 /// 选第 index 个候选（全部候选里的序号，不分页）：句首词进已选栈，其余上屏并记选词，
@@ -1174,10 +1250,12 @@ pub unsafe extern "C" fn wowtype_session_choose(
     session: *mut WowtypeSession,
     index: usize,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    handle.run("choose", |session| session.choose(index))
+    ffi_catch("wowtype_session_choose", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        handle.run("choose", |session| session.choose(index))
+    })
 }
 
 /// 全部候选里第 index 个（不分页）能不能忘掉：学过的词返回 1，别的（没学过、自定义词、emoji、计算结果、
@@ -1185,17 +1263,12 @@ pub unsafe extern "C" fn wowtype_session_choose(
 /// 之前拿到的 frame 和候选的字照样有效。外壳的右键菜单据此给不给「忘掉这个词」。（1.18 起）
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_can_forget(session: *mut WowtypeSession, index: usize) -> c_int {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return 0;
-    };
-    let inner = &mut handle.session;
-    match panic::catch_unwind(panic::AssertUnwindSafe(|| inner.can_forget(index))) {
-        Ok(can) => c_int::from(can),
-        Err(_) => {
-            set_last_error("session can_forget panicked");
-            0
-        }
-    }
+    ffi_catch("wowtype_session_can_forget", 0, || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return 0;
+        };
+        c_int::from(handle.session.can_forget(index))
+    })
 }
 
 /// 忘掉全部候选里第 index 个（不分页；右键菜单的「忘掉这个词」），和光标在它上面按 Ctrl+Delete 一样：
@@ -1205,10 +1278,12 @@ pub unsafe extern "C" fn wowtype_session_forget(
     session: *mut WowtypeSession,
     index: usize,
 ) -> *const WowtypeFrame {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return ptr::null();
-    };
-    handle.run("forget", |session| session.forget(index))
+    ffi_catch("wowtype_session_forget", ptr::null(), || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return ptr::null();
+        };
+        handle.run("forget", |session| session.forget(index))
+    })
 }
 
 /// 候选框的状态写进 out（按 out->size 写）。返回 0 成功，-1 参数为 NULL。
@@ -1217,30 +1292,30 @@ pub unsafe extern "C" fn wowtype_session_view(
     session: *mut WowtypeSession,
     out: *mut WowtypeSessionView,
 ) -> c_int {
-    let (Some(handle), false) = (unsafe { session.as_mut() }, out.is_null()) else {
-        return -1;
-    };
-    let inner = &mut handle.session;
-    let Ok(view) = panic::catch_unwind(panic::AssertUnwindSafe(|| inner.view())) else {
-        set_last_error("session view panicked");
-        return -1;
-    };
-    let value = WowtypeSessionView {
-        size: 0,
-        page: view.page,
-        cursor: view.cursor,
-        expanded: c_int::from(view.expanded),
-        grid_cursor: view.grid_cursor,
-        generation: handle.session.generation(),
-    };
-    unsafe { write_sized(out, value) };
-    0
+    ffi_catch("wowtype_session_view", -1, || {
+        let (Some(handle), false) = (unsafe { session.as_mut() }, out.is_null()) else {
+            return -1;
+        };
+        let view = handle.session.view();
+        let value = WowtypeSessionView {
+            size: 0,
+            page: view.page,
+            cursor: view.cursor,
+            expanded: c_int::from(view.expanded),
+            grid_cursor: view.grid_cursor,
+            generation: handle.session.generation(),
+        };
+        unsafe { write_sized(out, value) };
+        0
+    })
 }
 
 /// 全部候选的个数（不分页）。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_session_candidate_total(session: *mut WowtypeSession) -> usize {
-    unsafe { session.as_mut() }.map_or(0, |handle| handle.c_candidates().len())
+    ffi_catch("wowtype_session_candidate_total", 0, || {
+        unsafe { session.as_mut() }.map_or(0, |handle| handle.c_candidates().len())
+    })
 }
 
 /// 第 index 个候选（不分页）写进 out（按 out->size 写）。返回 0 成功，-1 越界或参数为 NULL。
@@ -1251,17 +1326,19 @@ pub unsafe extern "C" fn wowtype_session_candidate_info(
     index: usize,
     out: *mut WowtypeCandidateInfo,
 ) -> c_int {
-    let Some(handle) = (unsafe { session.as_mut() }) else {
-        return -1;
-    };
-    if out.is_null() {
-        return -1;
-    }
-    let Some(c) = handle.c_candidates().get(index) else {
-        return -1;
-    };
-    unsafe { write_sized(out, c.info()) };
-    0
+    ffi_catch("wowtype_session_candidate_info", -1, || {
+        let Some(handle) = (unsafe { session.as_mut() }) else {
+            return -1;
+        };
+        if out.is_null() {
+            return -1;
+        }
+        let Some(c) = handle.c_candidates().get(index) else {
+            return -1;
+        };
+        unsafe { write_sized(out, c.info()) };
+        0
+    })
 }
 
 #[cfg(test)]

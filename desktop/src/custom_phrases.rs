@@ -123,12 +123,7 @@ pub fn sync_custom_phrases_to_rime(
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("txt.tmp");
-    fs::write(&tmp, data).map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path).map_err(|e| format!("替换 {} 失败：{e}", path.display()))
+    crate::config::write_bytes_atomic(path, data)
 }
 
 #[cfg(test)]

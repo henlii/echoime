@@ -139,6 +139,12 @@ impl WordLm {
         if starts.last().copied() != Some(m as u32) || starts.windows(2).any(|w| w[0] > w[1]) {
             bail!("二元组索引坏了");
         }
+        if curs.iter().any(|&c| c as usize >= n) {
+            bail!("二元组词编号越界");
+        }
+        if backoff.iter().any(|v| !v.is_finite()) || scores.iter().any(|v| !v.is_finite()) {
+            bail!("二元组分数或回退值非法");
+        }
         let (tri_keys, tri_curs, tri_scores) = if version == VERSION_TRIGRAM {
             let t = read_u32(r)? as usize;
             let keys = read_u64s(r, t)?;
@@ -799,7 +805,11 @@ fn build_inner(
             continue;
         }
         let pu = p_uni(q);
-        let prob = (c as f64 - config.discount).max(0.0) / history[p] as f64 + lambda[p] * pu;
+        let prob = if history[p] > 0 {
+            (c as f64 - config.discount).max(0.0) / history[p] as f64 + lambda[p] * pu
+        } else {
+            lambda[p] * pu
+        };
         let score = (prob / pu).ln().min(config.max_score);
         rows[remap[p] as usize].push((remap[q], score as f32));
     }
@@ -1097,5 +1107,42 @@ mod tests {
         let mut oob_bytes = bytes.clone();
         oob_bytes[len - 8..len - 4].copy_from_slice(&999u32.to_le_bytes());
         assert!(WordLm::from_bytes(&oob_bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_v1_bigram_and_handles_zero_history() {
+        let words: Vec<String> = ["<s>", "甲", "乙"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let key = |a: u64, b: u64| a << 32 | b;
+        // history[1] == 0 但存在 (1, 2) 二元组：不得除零产出 NaN/Inf
+        let zero_hist_counts = Counts {
+            words: words.clone(),
+            unigram: vec![10, 10, 10],
+            history: vec![10, 0, 0],
+            bigram: vec![(key(1, 2), 6)],
+        };
+        let (zero_bytes, n, m) = build(&zero_hist_counts, BuildConfig::default()).unwrap();
+        assert_eq!((n, m), (3, 1));
+        let lm_zero = WordLm::from_bytes(&zero_bytes).unwrap();
+        assert!(lm_zero.score(Some("甲"), "乙").is_finite());
+
+        // 篡改二元 score 为 NaN -> 拒绝
+        let mut nan_score = zero_bytes.clone();
+        let len = nan_score.len();
+        nan_score[len - 4..len].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(WordLm::from_bytes(&nan_score).is_err());
+
+        // 篡改二元 cur 越界 -> 拒绝
+        let mut oob_cur = zero_bytes.clone();
+        oob_cur[len - 8..len - 4].copy_from_slice(&99u32.to_le_bytes());
+        assert!(WordLm::from_bytes(&oob_cur).is_err());
+
+        // 篡改 backoff 为 Inf -> 拒绝（位于 starts 之前，长度为 n*4）
+        let backoff_end = len - 8 - (n + 1) * 4;
+        let mut inf_backoff = zero_bytes;
+        inf_backoff[backoff_end - 4..backoff_end].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(WordLm::from_bytes(&inf_backoff).is_err());
     }
 }

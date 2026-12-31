@@ -15,4 +15,13 @@
     <exclude
         domain="file"
         path="echoime/models" />
+    <exclude
+        domain="sharedpref"
+        path="." />
+    <exclude
+        domain="file"
+        path="echoime_transfer_chat.json" />
+    <exclude
+        domain="database"
+        path="echo_prediction_history.db" />
 </full-backup-content>

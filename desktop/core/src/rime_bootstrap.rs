@@ -27,6 +27,22 @@ pub struct BootstrapReport {
     pub created_installation_yaml: bool,
 }
 
+fn escape_yaml_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// 引导独立 EchoIME Rime 目录：
 /// 1. 若尚未存在 `rime_ice.schema.yaml` 且提供 `rime_ice_zip`，带路径穿越校验安全解压；
 /// 2. 若无 `default.custom.yaml`，写入最小雾凇默认配置；
@@ -72,11 +88,11 @@ patch:
     let installation_yaml = user_dir.join("installation.yaml");
     if !installation_yaml.is_file() {
         let safe_id = if device_id.trim().is_empty() {
-            "echoime-desktop"
+            "echoime-desktop".to_string()
         } else {
-            device_id.trim()
+            escape_yaml_double_quoted(device_id.trim())
         };
-        let sync_dir_str = sync_dir.to_string_lossy().replace('\\', "/");
+        let sync_dir_str = escape_yaml_double_quoted(&sync_dir.to_string_lossy().replace('\\', "/"));
         let yaml = format!(
             "distribution_code_name: EchoIME\n\
              distribution_name: \"EchoIME\"\n\
@@ -159,16 +175,43 @@ pub fn ensure_echoime_meta_lua(user_dir: &Path) -> Result<(), String> {
                 let t = l.trim().trim_start_matches(['"', '\'']);
                 t.starts_with("engine/filters/+:") || t.starts_with("engine/filters/+\":") || t.starts_with("engine/filters/+':")
             }) {
-                lines.insert(f_idx + 1, "    - lua_filter@*echoime_meta".to_string());
+                let line = &lines[f_idx];
+                if let Some(colon_pos) = line.find(':') {
+                    let after_colon = &line[colon_pos + 1..];
+                    let trimmed_after = after_colon.trim();
+                    if trimmed_after.is_empty() || trimmed_after.starts_with('#') {
+                        let base_indent = line.len() - line.trim_start().len();
+                        let item_indent = " ".repeat(base_indent + 2);
+                        lines.insert(f_idx + 1, format!("{item_indent}- lua_filter@*echoime_meta"));
+                        changed = true;
+                    } else if let (Some(lb), Some(rb)) =
+                        (after_colon.find('['), after_colon.rfind(']'))
+                    {
+                        if lb < rb {
+                            let inner = after_colon[lb + 1..rb].trim();
+                            let prefix = &line[..colon_pos + 1 + lb + 1];
+                            let suffix = &after_colon[rb..];
+                            let new_line = if inner.is_empty() {
+                                format!("{prefix}lua_filter@*echoime_meta{suffix}")
+                            } else {
+                                format!("{prefix}{inner}, lua_filter@*echoime_meta{suffix}")
+                            };
+                            lines[f_idx] = new_line;
+                            changed = true;
+                        }
+                    }
+                    // 若为多行行内数组或非常规标量，跳过写入以避免破坏 YAML 语法
+                }
             } else if let Some(idx) = find_patch(&lines) {
                 lines.insert(idx + 1, "    - lua_filter@*echoime_meta".to_string());
                 lines.insert(idx + 1, "  \"engine/filters/+\":".to_string());
+                changed = true;
             } else {
                 lines.push("patch:".to_string());
                 lines.push("  \"engine/filters/+\":".to_string());
                 lines.push("    - lua_filter@*echoime_meta".to_string());
+                changed = true;
             }
-            changed = true;
         }
         if changed {
             let updated = format!("{}\n", lines.join("\n").trim_end());

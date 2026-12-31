@@ -209,6 +209,40 @@ pub trait Lexicon: Send + Sync {
     /// 把模糊音查询要用的索引先建好（载入词库的后台线程里调，免得第一次按键时现建）。默认什么都不做。
     fn prepare_fuzzy(&self) {}
 
+    /// 是否存在比 query 更长、且按模糊音匹配以 query 开头的词；不确定时返回 true。
+    fn has_longer_fuzzy(&self, _query: &[SyllableQuery], _groups: u32) -> bool {
+        true
+    }
+
+    /// 零分配模糊音遍历：依次把模糊音命中的 `(词, 频次, 用到的模糊音处数)` 交给 `f`。
+    /// `common` 为 true 时跳过生僻字；默认实现回退到 `lookup_fuzzy`。
+    fn visit_fuzzy(
+        &self,
+        query: &[SyllableQuery],
+        groups: u32,
+        common: bool,
+        f: &mut dyn FnMut(&str, f64, u32),
+    ) {
+        for entry in self.lookup_fuzzy(query, groups) {
+            if common && entry.is_rare() {
+                continue;
+            }
+            let used: u32 = entry
+                .keys
+                .iter()
+                .zip(query)
+                .map(|(k, q)| match q {
+                    SyllableQuery::Full { id, .. } => {
+                        crate::syllable::fuzzy_groups_between(*id, k.id)
+                            .map_or(0, u32::count_ones)
+                    }
+                    SyllableQuery::Jianpin { .. } => 0,
+                })
+                .sum();
+            f(&entry.word, entry.freq, used);
+        }
+    }
+
     /// 是否存在比 query 更长、且以 query 开头的词。
     ///
     /// 束搜索靠它剪掉不可能成词的音节串；不确定时返回 true（只影响速度，不影响结果）。
@@ -365,6 +399,8 @@ struct FuzzyIndex {
     rep: Arr<u32>,
     post: Postings,
     table: IdTable,
+    /// 模糊音归并键的所有真前缀哈希，供 `FuzzyLexicon::has_longer` 剪枝（惰性构建，不写入快照）。
+    prefixes: OnceLock<FpSet>,
 }
 
 /// TSV 解析出来、还没建索引的词条。
@@ -808,6 +844,9 @@ impl MemoryLexicon {
             return None;
         }
         let total_freq = f64::from_bits(u64_at(24)?);
+        if !total_freq.is_finite() || total_freq < 0.0 {
+            return None;
+        }
         let count = u32_at(32)? as usize;
         if count != CACHE_SECTIONS {
             return None;
@@ -859,9 +898,12 @@ impl MemoryLexicon {
         fuzzy.post.ids = arr!(u32);
         let fz_slots: Arr<u32> = arr!(u32);
 
-        // 词条：字的偏移单调，每个词不空、是合法 UTF-8；读音组号在范围内
+        // 词条：字的偏移单调，每个词不空、是合法 UTF-8；频次全部非负有限；读音组号在范围内
         let n = freqs.len();
-        if word_end.len() != n || group.len() != n {
+        if word_end.len() != n
+            || group.len() != n
+            || freqs.iter().any(|f| !f.is_finite() || *f < 0.0)
+        {
             return None;
         }
         // 整块是合法 UTF-8、每个词的结尾都落在字的边界上，每个词就都是合法 UTF-8
@@ -1100,11 +1142,34 @@ impl MemoryLexicon {
                 extra: HashMap::new(),
             },
             table,
+            prefixes: OnceLock::new(),
         }
     }
 
     fn fuzzy(&self) -> &FuzzyIndex {
         self.fuzzy_index.get_or_init(|| self.build_fuzzy_index())
+    }
+
+    fn fuzzy_prefixes<'a>(&self, index: &'a FuzzyIndex) -> &'a FpSet {
+        index.prefixes.get_or_init(|| {
+            let mut set = FpSet::default();
+            for &g in index.rep.iter() {
+                let key = self.full.key(g);
+                if key.len() < 2 {
+                    continue;
+                }
+                let mut hash = KEY_HASH_SEED;
+                for &raw in &key[..key.len() - 1] {
+                    let Some(k) = crate::syllable::fuzzy_key(raw & 0x7fff) else {
+                        break;
+                    };
+                    hash = (hash ^ u64::from(k)).wrapping_mul(0x1000_0000_01b3);
+                    set.insert(hash);
+                }
+            }
+            set.compact();
+            set
+        })
     }
 
     /// 加载时被跳过的行数。
@@ -1357,6 +1422,110 @@ impl Lexicon for MemoryLexicon {
         self.fuzzy();
     }
 
+    fn has_longer_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> bool {
+        if self.is_empty() || query.is_empty() || groups == 0 {
+            return false;
+        }
+        let mut hash = KEY_HASH_SEED;
+        for q in query {
+            match q {
+                SyllableQuery::Full { id, erhua } if !*erhua => {
+                    let Some(k) = crate::syllable::fuzzy_key(*id) else {
+                        return false;
+                    };
+                    hash = (hash ^ u64::from(k)).wrapping_mul(0x1000_0000_01b3);
+                }
+                _ => return false,
+            }
+        }
+        let index = self.fuzzy();
+        self.fuzzy_prefixes(index).contains(hash)
+    }
+
+    fn visit_fuzzy(
+        &self,
+        query: &[SyllableQuery],
+        groups: u32,
+        common: bool,
+        f: &mut dyn FnMut(&str, f64, u32),
+    ) {
+        if self.is_empty() || query.is_empty() || groups == 0 {
+            return;
+        }
+        let mut ids_buf = [0u16; 16];
+        let mut key_buf = [0u32; 16];
+        let ids_vec: Vec<u16>;
+        let key_vec: Vec<u32>;
+        let (ids, key): (&[u16], &[u32]) = if query.len() <= 16 {
+            for (idx, q) in query.iter().enumerate() {
+                match q {
+                    SyllableQuery::Full { id, erhua } if !*erhua => {
+                        let Some(canon) = crate::syllable::fuzzy_key(*id) else {
+                            return;
+                        };
+                        ids_buf[idx] = *id;
+                        key_buf[idx] = canon;
+                    }
+                    _ => return,
+                }
+            }
+            (&ids_buf[..query.len()], &key_buf[..query.len()])
+        } else {
+            let mut iv = Vec::with_capacity(query.len());
+            let mut kv = Vec::with_capacity(query.len());
+            for q in query {
+                match q {
+                    SyllableQuery::Full { id, erhua } if !*erhua => {
+                        let Some(canon) = crate::syllable::fuzzy_key(*id) else {
+                            return;
+                        };
+                        iv.push(*id);
+                        kv.push(canon);
+                    }
+                    _ => return,
+                }
+            }
+            ids_vec = iv;
+            key_vec = kv;
+            (&ids_vec, &key_vec)
+        };
+        let index = self.fuzzy();
+        let found = index.table.find(fuzzy_hash(key.iter().copied()), |fi| {
+            let rep = self.full.key(index.rep[fi as usize]);
+            rep.len() == key.len()
+                && rep
+                    .iter()
+                    .zip(key)
+                    .all(|(&raw, &k)| crate::syllable::fuzzy_key(raw & 0x7fff) == Some(k))
+        });
+        let Some(fi) = found else {
+            return;
+        };
+        for &i in index.post.frozen(fi) {
+            if common && self.is_rare_at(i) {
+                continue;
+            }
+            let keys = self.keys_at(i);
+            if keys.len() != ids.len() {
+                continue;
+            }
+            let mut used = 0u32;
+            let mut ok = true;
+            for (&raw, &q) in keys.iter().zip(ids) {
+                match crate::syllable::fuzzy_groups_between(q, raw & 0x7fff) {
+                    Some(need) if need & !groups == 0 => used += need.count_ones(),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                f(self.word(i), self.freq(i), used);
+            }
+        }
+    }
+
     fn lookup_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> Vec<LexEntry> {
         if query.is_empty() || groups == 0 {
             return Vec::new();
@@ -1486,6 +1655,35 @@ impl Lexicon for FuzzyLexicon<'_> {
         self.inner.lookup_fuzzy(query, groups)
     }
 
+    fn has_longer(&self, query: &[SyllableQuery]) -> bool {
+        self.inner.has_longer(query) || self.inner.has_longer_fuzzy(query, self.groups)
+    }
+
+    fn has_longer_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> bool {
+        self.inner.has_longer_fuzzy(query, groups)
+    }
+
+    fn visit(&self, query: &[SyllableQuery], common: bool, f: &mut dyn FnMut(&str, f64)) {
+        self.inner.visit(query, common, f);
+        let penalty = self.penalty.max(0.0);
+        self.inner
+            .visit_fuzzy(query, self.groups, common, &mut |word, freq, used| {
+                if used > 0 {
+                    f(word, freq * (-penalty * f64::from(used)).exp());
+                }
+            });
+    }
+
+    fn visit_fuzzy(
+        &self,
+        query: &[SyllableQuery],
+        groups: u32,
+        common: bool,
+        f: &mut dyn FnMut(&str, f64, u32),
+    ) {
+        self.inner.visit_fuzzy(query, groups, common, f);
+    }
+
     fn total_freq(&self) -> f64 {
         self.inner.total_freq()
     }
@@ -1580,33 +1778,49 @@ fn storable(pinyin: &str, word: &str) -> bool {
     !pinyin.contains(['\t', '\n']) && !word.contains(['\t', '\n'])
 }
 
+/// 自定义词（设置里添加的，存在 custom.tsv）：词条列表、自定义编码、常用语顺序与词典放在同一把锁里，
+/// 整体替换时保证所有视图原子一致，不出现中间撕裂态。
+#[derive(Default)]
+struct CustomWords {
+    words: Vec<(String, String, f64)>,
+    codes: Vec<(String, String)>,
+    phrases: Vec<(String, String)>,
+    lexicon: MemoryLexicon,
+}
+
 /// 用户词库：在基础词库之上叠加用户自己添加的词。
 ///
 /// 用户词以 (拼音, 词, 频次) 保存，另外给它们建一份小的 MemoryLexicon。几千条用户词从头建
 /// 一遍要几毫秒，所以能不重建就不重建：从文件载入是全部读完建一次；加新词接在最后；
 /// 已有的词只是频次变了（学过的词每上屏一次就来一回，在按键的线程上）就地改。
 /// 删词、改拼音才从头建。自定义词单独一份词典，换自定义词不用动用户词的。
+///
+/// 单字词库边界：`user.tsv` 持久化（[`user_dict_text`] 与 [`UserLexicon::load_tsv`]）仅保留
+/// 多字词（`word.chars().count() >= 2`），单字排序由 `history.tsv` 选字热度负责；
+/// 内存接口 [`UserLexicon::add`] 仍允许显式注入单字（供测试与手动调用）。
 pub struct UserLexicon {
     base: Arc<dyn Lexicon>,
     user: RwLock<UserWords>,
-    /// 自定义词（设置里添加的，存在 custom.tsv）：只读，整份替换，不写回用户词库。
-    custom: RwLock<Vec<(String, String, f64)>>,
-    /// 自定义词里编码不是拼音的（mail -> 邮箱地址）：只在整个输入正好等于编码时给出。
-    codes: RwLock<Vec<(String, String)>>,
-    /// 全部自定义词按文件里的顺序（编码、词，词保留转义），给工具栏的「常用语」列表用。
-    phrases: RwLock<Vec<(String, String)>>,
-    /// `custom` 建成的词典。
-    custom_lexicon: RwLock<MemoryLexicon>,
+    /// 自定义词（`words` / `codes` / `phrases` / `lexicon` 合并于单锁内整体原子替换）。
+    custom: RwLock<CustomWords>,
     /// 只读扩展分类词库（热词、领域词包等，整体替换，绝不写回 user.tsv）。
     extra_lexicon: RwLock<MemoryLexicon>,
+    /// 三份叠加词典的实时词条数（原子快判，叠加层为空时零锁、零分配跳过）。
+    user_len: AtomicUsize,
+    custom_len: AtomicUsize,
+    extra_len: AtomicUsize,
     /// 用户词的词典从头建过几次（测试看它，保证载入、改频次不会一个词重建一次）。
     rebuilds: AtomicUsize,
 }
 
 /// 用户词库存盘的内容（[`UserLexicon::save_tsv`]）：注释行 + 一行一个 `拼音<TAB>词<TAB>频次`。
+/// 仅持久化多字词（`word.chars().count() >= 2`）且频次为非负有限数的条目，与 [`UserLexicon::load_tsv`] 边界一致。
 pub fn user_dict_text(words: &[(String, String, f64)]) -> String {
     let mut out = String::from("# 用户词库\n");
     for (pinyin, word, freq) in words {
+        if word.chars().count() < 2 || !freq.is_finite() || *freq < 0.0 {
+            continue;
+        }
         out.push_str(&format!("{}\t{}\t{}\n", pinyin, word, *freq as i64));
     }
     out
@@ -1623,11 +1837,11 @@ impl UserLexicon {
         Self {
             base,
             user: RwLock::new(UserWords::default()),
-            custom: RwLock::new(Vec::new()),
-            codes: RwLock::new(Vec::new()),
-            phrases: RwLock::new(Vec::new()),
-            custom_lexicon: RwLock::new(MemoryLexicon::new()),
+            custom: RwLock::new(CustomWords::default()),
             extra_lexicon: RwLock::new(MemoryLexicon::new()),
+            user_len: AtomicUsize::new(0),
+            custom_len: AtomicUsize::new(0),
+            extra_len: AtomicUsize::new(0),
             rebuilds: AtomicUsize::new(0),
         }
     }
@@ -1659,7 +1873,10 @@ impl UserLexicon {
     /// 添加或更新一个用户词。拼音可以是 ni hao / nihao / xi'an。
     pub fn add(&self, pinyin: &str, word: &str, freq: f64) -> Result<()> {
         let pinyin = Self::check_word(pinyin, word)?;
-        let mut guard = self.user.write().unwrap();
+        let mut guard = self
+            .user
+            .write()
+            .map_err(|_| anyhow!("用户词库锁已毒化"))?;
         let user = &mut *guard;
         let same_pinyin = user
             .pos
@@ -1671,6 +1888,7 @@ impl UserLexicon {
             if storable(pinyin, word) {
                 user.slot[i] = user.lexicon.append(pinyin, word, freq).ok();
             }
+            self.user_len.store(user.lexicon.len(), Ordering::Release);
             return Ok(());
         }
         // 已有的词：读音没变、只是频次变了就地改；别的情况（改了读音、原来没收进词典、
@@ -1687,12 +1905,15 @@ impl UserLexicon {
         if !in_place {
             self.rebuild_user(user);
         }
+        self.user_len.store(user.lexicon.len(), Ordering::Release);
         Ok(())
     }
 
     /// 删除用户词，返回是否删掉了东西。
     pub fn remove(&self, word: &str) -> bool {
-        let mut guard = self.user.write().unwrap();
+        let Ok(mut guard) = self.user.write() else {
+            return false;
+        };
         let user = &mut *guard;
         let Some(at) = user.pos.remove(word) else {
             return false;
@@ -1705,6 +1926,7 @@ impl UserLexicon {
         }
         // 词典里的词条下标都跟着变，删词又少见（候选框里 Ctrl+Delete）：从头建
         self.rebuild_user(user);
+        self.user_len.store(user.lexicon.len(), Ordering::Release);
         true
     }
 
@@ -1729,6 +1951,7 @@ impl UserLexicon {
     pub fn clear(&self) {
         if let Ok(mut user) = self.user.write() {
             *user = UserWords::default();
+            self.user_len.store(0, Ordering::Release);
         }
     }
 
@@ -1761,13 +1984,24 @@ impl UserLexicon {
             let (Some(pinyin), Some(word)) = (cols.next(), cols.next()) else {
                 continue;
             };
-            let freq = cols.next().and_then(|f| f.parse().ok()).unwrap_or(1000.0);
+            // 对齐微信单字策略：单字只由 history.tsv 选字热度排序，加载旧版 user.tsv 时跳过遗留单字条目
+            if word.chars().count() < 2 {
+                continue;
+            }
+            let freq = cols
+                .next()
+                .and_then(|f| f.trim().parse::<f64>().ok())
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .unwrap_or(1000.0);
             if let Ok(pinyin) = Self::check_word(pinyin, word) {
                 words.push((pinyin, word, freq));
             }
         }
         if !words.is_empty() {
-            let mut user = self.user.write().unwrap();
+            let mut user = self
+                .user
+                .write()
+                .map_err(|_| anyhow!("用户词库锁已毒化"))?;
             for (pinyin, word, freq) in &words {
                 // 已经有这个词（读进一个用过的引擎：Windows 上把别的应用进程存的合并进来）时留大的那个频次，
                 // 不让一份旧文件把学到的往回改；新建的引擎上读和以前一样
@@ -1778,6 +2012,7 @@ impl UserLexicon {
                 user.put(pinyin, word, freq);
             }
             self.rebuild_user(&mut user);
+            self.user_len.store(user.lexicon.len(), Ordering::Release);
         }
         Ok(words.len())
     }
@@ -1788,7 +2023,7 @@ impl UserLexicon {
     /// 只在整个输入正好等于它时给出。词里可以写 `\n`（换行）、`\t`（制表符），上屏时才换成真的。
     /// 其他行跳过。返回收下的条数。
     pub fn set_custom_tsv(&self, data: &str) -> usize {
-        let mut custom = Vec::new();
+        let mut words = Vec::new();
         let mut codes = Vec::new();
         let mut phrases = Vec::new();
         for line in data.lines() {
@@ -1824,25 +2059,23 @@ impl UserLexicon {
                 .and_then(|f| f.trim().parse::<f64>().ok())
                 .filter(|f| f.is_finite() && *f > 0.0)
                 .unwrap_or(CUSTOM_WORD_FREQ);
-            custom.push((pinyin, word.to_string(), freq));
+            words.push((pinyin, word.to_string(), freq));
         }
-        let count = custom.len() + codes.len();
-        if let Ok(mut slot) = self.custom.write() {
-            *slot = custom;
-        }
-        if let Ok(mut slot) = self.codes.write() {
-            *slot = codes;
-        }
-        if let Ok(mut slot) = self.phrases.write() {
-            *slot = phrases;
-        }
-        // 只建自定义词这一份，用户词的词典不用动
+        let count = words.len() + codes.len();
+        // 在锁外构建自定义词典，单锁一次整体替换，避免多锁之间的中间撕裂态
         let mut lexicon = MemoryLexicon::new();
-        for (pinyin, word, freq) in self.custom_words() {
-            let _ = lexicon.insert(&pinyin, &word, freq);
+        for (pinyin, word, freq) in &words {
+            let _ = lexicon.insert(pinyin, word, *freq);
         }
-        if let Ok(mut slot) = self.custom_lexicon.write() {
-            *slot = lexicon;
+        let lex_len = lexicon.len();
+        if let Ok(mut slot) = self.custom.write() {
+            *slot = CustomWords {
+                words,
+                codes,
+                phrases,
+                lexicon,
+            };
+            self.custom_len.store(lex_len, Ordering::Release);
         }
         count
     }
@@ -1850,7 +2083,10 @@ impl UserLexicon {
     /// 全部自定义词，按 custom.tsv 里的顺序：(编码, 词)。词还是转义过的（`\n`），上屏前要
     /// [`crate::unescape_custom`]。
     pub fn custom_phrases(&self) -> Vec<(String, String)> {
-        self.phrases.read().map(|p| p.clone()).unwrap_or_default()
+        self.custom
+            .read()
+            .map(|c| c.phrases.clone())
+            .unwrap_or_default()
     }
 
     /// 从文件读自定义词（整体替换）；文件不存在就清空。不是合法 UTF-8 的行跳过。
@@ -1867,7 +2103,7 @@ impl UserLexicon {
     pub fn is_custom(&self, word: &str) -> bool {
         self.custom
             .read()
-            .map(|c| c.iter().any(|(_, w, _)| w == word))
+            .map(|c| c.words.iter().any(|(_, w, _)| w == word))
             .unwrap_or(false)
     }
 
@@ -1878,12 +2114,12 @@ impl UserLexicon {
             .filter(|c| *c != '\'')
             .flat_map(char::to_lowercase)
             .collect();
-        self.codes
+        self.custom
             .read()
-            .map(|codes| {
-                codes
+            .map(|c| {
+                c.codes
                     .iter()
-                    .filter(|(c, _)| *c == code)
+                    .filter(|(k, _)| *k == code)
                     .map(|(_, w)| w.clone())
                     .collect()
             })
@@ -1891,7 +2127,10 @@ impl UserLexicon {
     }
 
     pub fn custom_words(&self) -> Vec<(String, String, f64)> {
-        self.custom.read().map(|w| w.clone()).unwrap_or_default()
+        self.custom
+            .read()
+            .map(|c| c.words.clone())
+            .unwrap_or_default()
     }
 
     /// 整体替换只读扩展词库（格式：`拼音<TAB>词[<TAB>频次]`），不写回用户词库。
@@ -1930,8 +2169,10 @@ impl UserLexicon {
         for ((py, word), freq) in dedup {
             let _ = lexicon.insert(&py, &word, freq);
         }
+        let lex_len = lexicon.len();
         if let Ok(mut slot) = self.extra_lexicon.write() {
             *slot = lexicon;
+            self.extra_len.store(lex_len, Ordering::Release);
         }
         count
     }
@@ -1958,24 +2199,37 @@ impl UserLexicon {
         Ok(self.set_extra_tsv(&combined))
     }
 
-    /// 在用户词、自定义词、只读扩展词库里各查一次。
+    /// 在用户词、自定义词、只读扩展词库里各查一次（空层零锁快跳）。
     fn in_overlays<T: Default>(&self, f: impl Fn(&MemoryLexicon) -> T) -> (T, T, T) {
-        let user = self.user.read().map(|u| f(&u.lexicon)).unwrap_or_default();
-        let custom = self
-            .custom_lexicon
-            .read()
-            .map(|c| f(&c))
-            .unwrap_or_default();
-        let extra = self
-            .extra_lexicon
-            .read()
-            .map(|e| f(&e))
-            .unwrap_or_default();
+        let user = if self.user_len.load(Ordering::Acquire) > 0 {
+            self.user.read().map(|u| f(&u.lexicon)).unwrap_or_default()
+        } else {
+            T::default()
+        };
+        let custom = if self.custom_len.load(Ordering::Acquire) > 0 {
+            self.custom
+                .read()
+                .map(|c| f(&c.lexicon))
+                .unwrap_or_default()
+        } else {
+            T::default()
+        };
+        let extra = if self.extra_len.load(Ordering::Acquire) > 0 {
+            self.extra_lexicon.read().map(|e| f(&e)).unwrap_or_default()
+        } else {
+            T::default()
+        };
         (user, custom, extra)
     }
 
     /// 用户词、自定义词、扩展词库里查到的（接在基础词库查到的后面）。
     fn overlay_lookup(&self, query: &[SyllableQuery], common: bool) -> Vec<LexEntry> {
+        if self.user_len.load(Ordering::Acquire) == 0
+            && self.custom_len.load(Ordering::Acquire) == 0
+            && self.extra_len.load(Ordering::Acquire) == 0
+        {
+            return Vec::new();
+        }
         if common {
             let (mut user, custom, extra) = self.in_overlays(|lex| lex.lookup_common(query));
             user.extend(custom);
@@ -2021,25 +2275,74 @@ impl Lexicon for UserLexicon {
 
     fn visit(&self, query: &[SyllableQuery], common: bool, f: &mut dyn FnMut(&str, f64)) {
         self.base.visit(query, common, f);
-        self.overlay_lookup(query, common)
+        let has_user = self.user_len.load(Ordering::Acquire) > 0;
+        let has_custom = self.custom_len.load(Ordering::Acquire) > 0;
+        let has_extra = self.extra_len.load(Ordering::Acquire) > 0;
+        if !has_user && !has_custom && !has_extra {
+            return;
+        }
+        // 热路径（common == true，或最多一个叠加层非空）：在读锁内直接零分配 visit
+        let active_count = usize::from(has_user) + usize::from(has_custom) + usize::from(has_extra);
+        if common || active_count <= 1 {
+            if has_user {
+                if let Ok(u) = self.user.read() {
+                    u.lexicon.visit(query, common, f);
+                }
+            }
+            if has_custom {
+                if let Ok(c) = self.custom.read() {
+                    c.lexicon.visit(query, common, f);
+                }
+            }
+            if has_extra {
+                if let Ok(e) = self.extra_lexicon.read() {
+                    e.visit(query, common, f);
+                }
+            }
+            return;
+        }
+        // 多叠加层且包含生僻字（!common）：保序将各层生僻字排在全部非生僻字之后
+        self.overlay_lookup(query, false)
             .iter()
             .for_each(|e| f(&e.word, e.freq));
     }
 
     fn has_longer(&self, query: &[SyllableQuery]) -> bool {
         self.base.has_longer(query)
-            || self
-                .user
-                .read()
-                .map_or(true, |u| u.lexicon.has_longer(query))
-            || self
-                .custom_lexicon
-                .read()
-                .map_or(true, |c| c.has_longer(query))
-            || self
-                .extra_lexicon
-                .read()
-                .map_or(true, |e| e.has_longer(query))
+            || (self.user_len.load(Ordering::Acquire) > 0
+                && self
+                    .user
+                    .read()
+                    .map_or(true, |u| u.lexicon.has_longer(query)))
+            || (self.custom_len.load(Ordering::Acquire) > 0
+                && self
+                    .custom
+                    .read()
+                    .map_or(true, |c| c.lexicon.has_longer(query)))
+            || (self.extra_len.load(Ordering::Acquire) > 0
+                && self
+                    .extra_lexicon
+                    .read()
+                    .map_or(true, |e| e.has_longer(query)))
+    }
+
+    fn has_longer_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> bool {
+        self.base.has_longer_fuzzy(query, groups)
+            || (self.user_len.load(Ordering::Acquire) > 0
+                && self
+                    .user
+                    .read()
+                    .map_or(true, |u| u.lexicon.has_longer_fuzzy(query, groups)))
+            || (self.custom_len.load(Ordering::Acquire) > 0
+                && self
+                    .custom
+                    .read()
+                    .map_or(true, |c| c.lexicon.has_longer_fuzzy(query, groups)))
+            || (self.extra_len.load(Ordering::Acquire) > 0
+                && self
+                    .extra_lexicon
+                    .read()
+                    .map_or(true, |e| e.has_longer_fuzzy(query, groups)))
     }
 
     fn prepare_fuzzy(&self) {
@@ -2055,14 +2358,41 @@ impl Lexicon for UserLexicon {
         result
     }
 
+    fn visit_fuzzy(
+        &self,
+        query: &[SyllableQuery],
+        groups: u32,
+        common: bool,
+        f: &mut dyn FnMut(&str, f64, u32),
+    ) {
+        self.base.visit_fuzzy(query, groups, common, f);
+        if self.user_len.load(Ordering::Acquire) > 0 {
+            if let Ok(u) = self.user.read() {
+                u.lexicon.visit_fuzzy(query, groups, common, f);
+            }
+        }
+        if self.custom_len.load(Ordering::Acquire) > 0 {
+            if let Ok(c) = self.custom.read() {
+                c.lexicon.visit_fuzzy(query, groups, common, f);
+            }
+        }
+        if self.extra_len.load(Ordering::Acquire) > 0 {
+            if let Ok(e) = self.extra_lexicon.read() {
+                e.visit_fuzzy(query, groups, common, f);
+            }
+        }
+    }
+
     fn total_freq(&self) -> f64 {
         let (user, custom, extra) = self.in_overlays(|lex| lex.total_freq());
         self.base.total_freq() + (user + custom + extra)
     }
 
     fn len(&self) -> usize {
-        let (user, custom, extra) = self.in_overlays(|lex| lex.len());
-        self.base.len() + user + custom + extra
+        self.base.len()
+            + self.user_len.load(Ordering::Acquire)
+            + self.custom_len.load(Ordering::Acquire)
+            + self.extra_len.load(Ordering::Acquire)
     }
 }
 
@@ -3163,5 +3493,64 @@ mod tests {
         // 空路径列表清空扩展词库
         assert_eq!(user.load_extra_paths(&[] as &[&Path]).unwrap(), 0);
         assert!(!user.lookup(&q).iter().any(|e| e.word == "显眼包"));
+    }
+
+    #[test]
+    fn fuzzy_lexicon_has_longer_and_zero_alloc_visit() {
+        // 词库仅有 zhong guo，没有任何 zong 开头的词：模糊音下 zong 必须 has_longer == true，
+        // 而 zhong guo 之后没有更长词，has_longer == false。
+        let base = MemoryLexicon::from_tsv_str("zhong guo\t中国\t1000\n").unwrap();
+        let fuzzy = FuzzyLexicon::new(&base, crate::syllable::fuzzy::ZH, 1.0);
+        assert!(!base.has_longer(&full("zong")));
+        assert!(fuzzy.has_longer(&full("zong")));
+        assert!(!fuzzy.has_longer(&full("zong guo")));
+        assert!(!fuzzy.has_longer(&full("ni")));
+
+        let mut visited = Vec::new();
+        fuzzy.visit(&full("zong guo"), true, &mut |w, f| {
+            visited.push((w.to_string(), f));
+        });
+        let looked: Vec<_> = fuzzy
+            .lookup_common(&full("zong guo"))
+            .into_iter()
+            .map(|e| (e.word, e.freq))
+            .collect();
+        assert_eq!(visited, looked);
+        assert_eq!(visited.len(), 1);
+        assert_eq!(visited[0].0, "中国");
+    }
+
+    #[test]
+    fn load_tsv_and_read_blob_filter_non_finite_and_single_char_boundary() {
+        let path = temp_lexicon(
+            "user_badfreq",
+            "ni hao\t你好\tNaN\nshi jie\t世界\t-5\nzai jian\t再见\tinf\nde\t得\t9999\n",
+        );
+        let user = user_lexicon();
+        // 单字「得」被跳过；三个多字词的非法频次回退到 1000.0
+        assert_eq!(user.load_tsv(&path).unwrap(), 3);
+        cleanup(&path);
+        assert_eq!(freq_of(&user, "ni hao", "你好"), Some(1000.0));
+        assert_eq!(freq_of(&user, "shi jie", "世界"), Some(1000.0));
+        assert_eq!(freq_of(&user, "zai jian", "再见"), Some(1000.0));
+
+        // user_dict_text 仅序列化多字词与非负有限频次
+        let serialized = user_dict_text(&[
+            ("de".into(), "得".into(), 5000.0),
+            ("ni hao".into(), "你好".into(), f64::NAN),
+            ("shi jie".into(), "世界".into(), 2000.0),
+        ]);
+        assert!(!serialized.contains("得"));
+        assert!(!serialized.contains("你好"));
+        assert!(serialized.contains("shi jie\t世界\t2000"));
+
+        // read_blob 拒绝 total_freq 为 NaN 的快照
+        let base = MemoryLexicon::from_tsv_str("ni hao\t你好\t1000\n").unwrap();
+        let cache = temp_lexicon("blob_nan_check", "");
+        base.write_cache(&cache, 10, 20).unwrap();
+        let mut raw = std::fs::read(&cache).unwrap();
+        cleanup(&cache);
+        raw[24..32].copy_from_slice(&f64::NAN.to_bits().to_le_bytes());
+        assert!(MemoryLexicon::read_cache(&raw, 10, 20).is_none());
     }
 }

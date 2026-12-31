@@ -158,6 +158,8 @@ export interface DesktopConfig {
   onboardingCompleted: boolean;
   imeEmojiEnabled: boolean;
   imeAutoSpaceCnEn: boolean;
+  imeAutoConvertSymbol: boolean;
+  imeAutoPairPunct: boolean;
   imeRememberAppMode: boolean;
   offlinePrivacyMode: boolean;
   autoUpdate: boolean;
@@ -219,6 +221,11 @@ export interface PeerConnectionState {
   lastConnectedMs: number;
 }
 
+export interface AiActionItem {
+  id: string;
+  label: string;
+}
+
 export interface AppSnapshot {
   appVersion: string;
   windowMode: WindowMode;
@@ -247,6 +254,7 @@ export interface AppSnapshot {
   aiOutputText: string;
   aiStatus: string;
   aiBusy: boolean;
+  aiActions?: AiActionItem[];
   nodes: NodeOption[];
   queuedFiles: string[];
   incomingFiles: IncomingItem[];

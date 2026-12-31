@@ -17,6 +17,7 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -148,7 +149,7 @@ object EchoFileTransferEngine {
                         PeerConnectionState(
                             connected = true,
                             transport = "direct",
-                            activeEndpoint = payload.fromEndpoints.firstOrNull().orEmpty(),
+                            activeEndpoint = payload.fromEndpoints.firstOrNull { isSafeDirectEndpointUrl(it) }.orEmpty(),
                             lastConnectedMs = now
                         )
                     )
@@ -177,6 +178,12 @@ object EchoFileTransferEngine {
                 onMessage = { msg ->
                     EchoTransferChatStore.appendMessage(msg, markUnread = true)
                     EchoTransferNotifier.notifyMessage(appCtx, msg)
+                },
+                knownPeerIdsProvider = {
+                    val known = HashSet<String>()
+                    known.addAll(latestDiscoveredNodes.keys)
+                    known.addAll(EchoTransferChatStore.allKnownPeerIds())
+                    known
                 }
             )
             runCatching { srv.start() }
@@ -186,9 +193,38 @@ object EchoFileTransferEngine {
         }
     }
 
+    /**
+     * 校验对端直连地址：仅允许 http:// 且主机必须为 RFC1918 或 CGNAT (100.64.0.0/10) 私网 IPv4，
+     * 防止恶意对端诱导本机携带直连令牌访问公网或本机敏感端口。
+     */
+    internal fun isSafeDirectEndpointUrl(rawUrl: String): Boolean {
+        val parsed = rawUrl.trim().toHttpUrlOrNull() ?: return false
+        if (parsed.scheme != "http") return false
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return false
+        if (parsed.port !in 1..65535) return false
+        val parts = parsed.host.split('.')
+        if (parts.size != 4) return false
+        val octets = IntArray(4)
+        for (i in 0 until 4) {
+            val s = parts[i]
+            if (s.isEmpty() || (s.length > 1 && s.startsWith("0"))) return false
+            val v = s.toIntOrNull() ?: return false
+            if (v !in 0..255) return false
+            octets[i] = v
+        }
+        val o0 = octets[0]
+        val o1 = octets[1]
+        return o0 == 10 ||
+            (o0 == 172 && o1 in 16..31) ||
+            (o0 == 192 && o1 == 168) ||
+            (o0 == 100 && o1 in 64..127)
+    }
+
     private fun directHttpClient(readTimeoutSec: Long = 10L): okhttp3.OkHttpClient =
         EchoHttpClients.shared.newBuilder()
             .proxy(java.net.Proxy.NO_PROXY)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .connectTimeout(1500L, java.util.concurrent.TimeUnit.MILLISECONDS)
             .readTimeout(readTimeoutSec, java.util.concurrent.TimeUnit.SECONDS)
             .writeTimeout(readTimeoutSec, java.util.concurrent.TimeUnit.SECONDS)
@@ -263,6 +299,7 @@ object EchoFileTransferEngine {
                 val jsonMt = "application/json; charset=utf-8".toMediaType()
                 val client = directHttpClient(4L)
                 for (ep in refreshedPeer.directEndpoints) {
+                    if (!isSafeDirectEndpointUrl(ep)) continue
                     val base = ep.trimEnd('/')
                     val req = okhttp3.Request.Builder()
                         .url("$base/echoime/v1/connect")
@@ -392,6 +429,7 @@ object EchoFileTransferEngine {
                 val jsonMt = "application/json; charset=utf-8".toMediaType()
                 val client = directHttpClient(10L)
                 for (ep in candidates) {
+                    if (!isSafeDirectEndpointUrl(ep)) continue
                     val base = ep.trimEnd('/')
                     val req = okhttp3.Request.Builder()
                         .url("$base/echoime/v1/message")
@@ -514,6 +552,7 @@ object EchoFileTransferEngine {
                     val binMt = "application/octet-stream".toMediaType()
                     val client = directHttpClient(180L)
                     for (ep in candidates) {
+                        if (!isSafeDirectEndpointUrl(ep)) continue
                         val base = ep.trimEnd('/')
                         val req = okhttp3.Request.Builder()
                             .url("$base/echoime/v1/file")

@@ -96,7 +96,8 @@ bool ConvertWinKeyEvent(UINT vkey, LPARAM lparam, const BYTE key_state[256], Key
   table[VK_CONTROL] = 0;
   table[VK_MENU] = 0;
   WCHAR buf[8] = {0};
-  int ret = ToUnicodeEx(vkey, scan_code, table, buf, 8, 0, nullptr);
+  // wFlags = 0x4: 不修改内核死键状态（Windows 10 1607+）
+  int ret = ToUnicodeEx(vkey, scan_code, table, buf, 8, 0x4, nullptr);
   if (ret == 1) {
     out.keycode = static_cast<int32_t>(buf[0]);
     return true;

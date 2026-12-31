@@ -331,11 +331,11 @@ pub struct Engine {
     /// 基础词库 + 用户词的合并视图，束搜索实际用它。
     lexicon: Arc<UserLexicon>,
     /// 实际用的词级语言模型：通用模型，或者混上了领域模型（[`Engine::set_domain_lm`]）。
-    lm: Arc<dyn LanguageModel>,
+    lm: RwLock<Arc<dyn LanguageModel>>,
     /// 通用模型本身：换掉、去掉领域模型时从它重新混。
     general_lm: Arc<dyn LanguageModel>,
     ranker: Arc<dyn Ranker>,
-    config: EngineConfig,
+    config: RwLock<EngineConfig>,
     /// 用户选词历史：候选文本 -> (次数, 上次时间)。
     history: RwLock<HashMap<String, HistoryEntry>>,
     /// 光标前已上屏的文本，用于上下文 bigram 与神经语言模型特征。
@@ -404,9 +404,9 @@ impl Engine {
             base_lexicon: lexicon,
             lexicon: merged,
             general_lm: lm.clone(),
-            lm,
+            lm: RwLock::new(lm),
             ranker: Arc::new(ranker),
-            config: EngineConfig::default(),
+            config: RwLock::new(EngineConfig::default()),
             history: RwLock::new(HashMap::new()),
             context: RwLock::new(String::new()),
             right_context: RwLock::new(String::new()),
@@ -652,8 +652,8 @@ impl Engine {
 
     /// 混上一个领域词级模型（用户拿自己的语料用 `wowtype-lmbuild` 训的），None 去掉。
     /// 再设一次是换掉上一个，不会一层层叠着混。权重是 [`lm::DOMAIN_LM_WEIGHT`]。
-    pub fn set_domain_lm(&mut self, model: Option<Arc<dyn LanguageModel>>) {
-        self.lm = match model {
+    pub fn set_domain_lm(&self, model: Option<Arc<dyn LanguageModel>>) {
+        let next: Arc<dyn LanguageModel> = match model {
             Some(domain) => Arc::new(lm::MixedLm::new(
                 self.general_lm.clone(),
                 domain,
@@ -661,6 +661,8 @@ impl Engine {
             )),
             None => self.general_lm.clone(),
         };
+        let mut guard = self.lm.write().unwrap_or_else(|e| e.into_inner());
+        *guard = next;
     }
 
     pub fn has_nnlm(&self) -> bool {
@@ -760,12 +762,13 @@ impl Engine {
         } else {
             None
         };
+        let cfg = self.config();
         let decoded_py_buf: Option<String> = pinyin
             .filter(|p| !p.trim().is_empty())
             .and_then(|p| {
-                if legacy_shuangpin && self.config.shuangpin && !p.trim().contains(' ') {
+                if legacy_shuangpin && cfg.shuangpin && !p.trim().contains(' ') {
                     Some(crate::shuangpin::to_full_pinyin(
-                        self.config.shuangpin_scheme,
+                        cfg.shuangpin_scheme,
                         p.trim(),
                     ))
                 } else {
@@ -797,8 +800,8 @@ impl Engine {
             if word.is_ascii() || word.chars().count() < 2 || key.len() < 2 {
                 return false;
             }
-            if self.config.shuangpin {
-                let decoded = crate::shuangpin::decode(self.config.shuangpin_scheme, key);
+            if cfg.shuangpin {
+                let decoded = crate::shuangpin::decode(cfg.shuangpin_scheme, key);
                 if let Some(norm_py) = normalized_pinyin {
                     let target = norm_py
                         .split_whitespace()
@@ -831,8 +834,8 @@ impl Engine {
             }
         }
 
-        // 2. 跳过首位检测 -> 累计 `user_word_rollback_score` 回滚惩罚；当前选中的词快速减轻回滚惩罚。
-        //    注意：严格禁止在持有 rollbacks 写锁时再读 history，消除与 load_history 的 AB-BA 死锁风险。
+        // 2. 跳过首位检测 -> 累计 `user_word_rollback_score` 回滚惩罚、清除反向持久化纠偏；当前选中的词快速减轻回滚惩罚。
+        //    注意：先在 rollbacks 写锁之外读 history 判断单字是否已学过，避免持有 rollbacks 写锁时再读 history 引发 AB-BA 死锁。
         if !word.is_ascii() {
             let skipped_top0: Option<String> = snapshot.as_ref().and_then(|(snap_key, snap_cands, _)| {
                 if effective_raw.as_deref() != Some(snap_key.as_str()) {
@@ -842,9 +845,15 @@ impl Engine {
                 if top0 == word || top0.is_ascii() {
                     return None;
                 }
-                let penalizable = top0.chars().count() >= 2
-                    || self.history.read().is_ok_and(|h| h.contains_key(top0));
-                penalizable.then(|| top0.clone())
+                Some(top0.clone())
+            });
+            // 仅对多字词或已在 history 中学过的单字写入 rollbacks 惩罚，防止单次跳过未学过的高频单字（如「的」）写 r 惩罚
+            let top0_penalizable = skipped_top0.as_ref().is_some_and(|top0| {
+                top0.chars().count() >= 2
+                    || self
+                        .history
+                        .read()
+                        .is_ok_and(|h| h.contains_key(top0.as_str()))
             });
             let mut rb_changes = Vec::new();
             if let Ok(mut rb) = self.rollbacks.write() {
@@ -868,15 +877,32 @@ impl Engine {
                         after,
                     });
                 }
-                if let Some(top0) = skipped_top0 {
-                    let before = rb.get(&top0).copied();
-                    let after = learn::bumped(before, at_ms);
-                    rb.insert(top0.clone(), after);
-                    rb_changes.push(learn::Change::Rollback {
-                        word: top0,
-                        before,
-                        after: Some(after),
-                    });
+                if top0_penalizable {
+                    if let Some(ref top0) = skipped_top0 {
+                        let before = rb.get(top0).copied();
+                        let after = learn::bumped(before, at_ms);
+                        rb.insert(top0.clone(), after);
+                        rb_changes.push(learn::Change::Rollback {
+                            word: top0.clone(),
+                            before,
+                            after: Some(after),
+                        });
+                    }
+                }
+            }
+            // 用户主动跳过首位 top0 而改选 word：若存在 `word -> top0` 的持久化纠偏，立即撤销，
+            // 防止旧纠偏死锁首位、导致多次选回原词仍不生效。
+            if let Some(ref top0) = skipped_top0 {
+                if let Ok(mut corr) = self.corrections.write() {
+                    if let Some(before) = corr.get(word, top0) {
+                        corr.set(word, top0, None);
+                        rb_changes.push(learn::Change::Correction {
+                            wrong: word.clone(),
+                            right: top0.clone(),
+                            before: Some(before),
+                            after: None,
+                        });
+                    }
                 }
             }
             if allow_snapshot {
@@ -888,6 +914,8 @@ impl Engine {
         }
 
         // 3. 退格改选持久化纠偏（30 秒内退格拒绝 wrong 后针对同一编码/同音/1 处编辑距离重打改选 right）
+        //    注意：仅针对多字词写入持久化 `c` 行并继承错词热度；同音单字（如 的/得/地、他/她/它）改选多为语境切换，
+        //    只保留 90 秒短时退格降权与普通回滚，不写入永久全局单字纠偏，避免一次退格劫持「de → 的」首位。
         if !word.is_ascii() {
             let pending = self
                 .pending_correction
@@ -914,9 +942,13 @@ impl Engine {
                     }
                 });
             if let Some((pkey, wrong, _)) = pending {
+                let is_multi_char_pair =
+                    wrong.chars().count() >= 2 && word.chars().count() >= 2;
                 let mut corr_changes = Vec::new();
-                if let Ok(mut corr) = self.corrections.write() {
-                    corr_changes.extend(corr.learn(&wrong, word, at_ms));
+                if is_multi_char_pair {
+                    if let Ok(mut corr) = self.corrections.write() {
+                        corr_changes.extend(corr.learn(&wrong, word, at_ms));
+                    }
                 }
                 if let Ok(mut rb) = self.rollbacks.write() {
                     let before = rb.get(&wrong).copied();
@@ -928,25 +960,27 @@ impl Engine {
                         after: Some(after),
                     });
                 }
-                // 确保改选后的正确词热度至少压过错词，避免下次仍被错词旧热度反压
-                if let Ok(mut history) = self.history.write() {
-                    let wrong_heat = history
-                        .get(&wrong)
-                        .map_or(0.0, |e| learn::decayed(*e, at_ms));
-                    let cur = history.get(word.as_str()).copied();
-                    let cur_heat = cur.map_or(0.0, |e| learn::decayed(e, at_ms));
-                    let target_heat = (wrong_heat + 1.0).max(cur_heat);
-                    if target_heat > cur_heat + 1e-6 {
-                        let after = HistoryEntry {
-                            count: target_heat,
-                            last_used_ms: at_ms,
-                        };
-                        history.insert(word.clone(), after);
-                        corr_changes.push(learn::Change::Word {
-                            word: word.clone(),
-                            before: cur,
-                            after: Some(after),
-                        });
+                // 仅多字词纠偏时确保改选后的正确词热度至少压过错词，避免单字（如「的」高热度）被灌给「得」
+                if is_multi_char_pair {
+                    if let Ok(mut history) = self.history.write() {
+                        let wrong_heat = history
+                            .get(&wrong)
+                            .map_or(0.0, |e| learn::decayed(*e, at_ms));
+                        let cur = history.get(word.as_str()).copied();
+                        let cur_heat = cur.map_or(0.0, |e| learn::decayed(e, at_ms));
+                        let target_heat = (wrong_heat + 1.0).max(cur_heat);
+                        if target_heat > cur_heat + 1e-6 {
+                            let after = HistoryEntry {
+                                count: target_heat,
+                                last_used_ms: at_ms,
+                            };
+                            history.insert(word.clone(), after);
+                            corr_changes.push(learn::Change::Word {
+                                word: word.clone(),
+                                before: cur,
+                                after: Some(after),
+                            });
+                        }
                     }
                 }
                 // 仅当 pkey 确实与当前改选词的读音匹配时，才把该词绑定到 pkey 的 k 行
@@ -965,13 +999,13 @@ impl Engine {
             }
         }
 
-        if !self.config.auto_learn || word.is_empty() {
+        if !cfg.auto_learn || word.is_empty() {
             return;
         }
         let Some(pinyin) = normalized_pinyin else {
             return;
         };
-        let threshold = f64::from(self.config.auto_learn_threshold.max(1));
+        let threshold = f64::from(cfg.auto_learn_threshold.max(1));
         if reached(heat, threshold) {
             self.add_learned_word(word, pinyin, heat);
         } else if self.take_new_word(word, at_ms) {
@@ -1020,7 +1054,7 @@ impl Engine {
                 i += 1;
             }
         }
-        let threshold = f64::from(self.config.auto_learn_threshold.max(1));
+        let threshold = f64::from(self.config().auto_learn_threshold.max(1));
         let mut pos = 0;
         while pos < n {
             if covered[pos] {
@@ -1163,11 +1197,12 @@ impl Engine {
             return;
         }
         let heat = self.record_selection_at(word, at_ms);
-        if !self.config.auto_learn || word.is_empty() || pinyin.trim().is_empty() {
+        let cfg = self.config();
+        if !cfg.auto_learn || word.is_empty() || pinyin.trim().is_empty() {
             return;
         }
         // 收的时候至少给到「选够次数」那一档的频次，下次一打就排前面
-        let threshold = f64::from(self.config.auto_learn_threshold.max(1));
+        let threshold = f64::from(cfg.auto_learn_threshold.max(1));
         if self.lexicon.entry(word).is_some()
             || reached(heat, threshold)
             || self.take_new_word(word, at_ms)
@@ -1246,7 +1281,7 @@ impl Engine {
         let Some(key) = learn::english_word_key(word) else {
             return 0.0;
         };
-        if !self.config.auto_learn {
+        if !self.config().auto_learn {
             return 0.0;
         }
         let threshold = self.english_learn_threshold(word);
@@ -1511,7 +1546,7 @@ impl Engine {
     /// 忘词都得用转换前的写法：词库、热度、搭配都按它查，关掉繁体后学过的词也照样能用。
     /// 不是上一次 input() 的候选就原样返回。
     pub fn lexicon_form(&self, shown: &str) -> String {
-        if self.config.traditional {
+        if self.config().traditional {
             if let Some(words) = self.last_words.read().ok().and_then(|m| m.get(shown).cloned()) {
                 if !words.is_empty() {
                     return words.concat();
@@ -1523,8 +1558,11 @@ impl Engine {
 
     /// 词库里的写法在候选里显示成什么：开着繁体就转一次。
     pub(crate) fn shown_text(&self, text: &str) -> String {
+        if !self.config().traditional {
+            return text.to_string();
+        }
         match self.converter.read() {
-            Ok(conv) if self.config.traditional && !conv.is_empty() => conv.convert(text),
+            Ok(conv) if !conv.is_empty() => conv.convert(text),
             _ => text.to_string(),
         }
     }
@@ -1741,8 +1779,13 @@ impl Engine {
             .unwrap_or(0.0)
     }
 
+    fn update_config(&self, f: impl FnOnce(&mut EngineConfig)) {
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard);
+    }
+
     pub fn with_config(mut self, config: EngineConfig) -> Self {
-        self.config = config;
+        self.config = RwLock::new(config);
         self
     }
 
@@ -1751,13 +1794,13 @@ impl Engine {
         self
     }
 
-    pub fn set_beam_size(&mut self, beam_size: usize) {
-        self.config.beam.beam_size = beam_size.max(1);
+    pub fn set_beam_size(&self, beam_size: usize) {
+        self.update_config(|c| c.beam.beam_size = beam_size.max(1));
     }
 
     /// 开关模糊音。
-    pub fn set_fuzzy(&mut self, on: bool) {
-        self.config.fuzzy = on;
+    pub fn set_fuzzy(&self, on: bool) {
+        self.update_config(|c| c.fuzzy = on);
     }
 
     /// 把模糊音索引先建好。模糊音打开或者兜底（默认开）都要用；不先建的话，第一次碰到
@@ -1767,60 +1810,62 @@ impl Engine {
     }
 
     /// 模糊音关着时的兜底（见 [`EngineConfig::fuzzy_fallback`]），默认开。
-    pub fn set_fuzzy_fallback(&mut self, on: bool) {
-        self.config.fuzzy_fallback = on;
+    pub fn set_fuzzy_fallback(&self, on: bool) {
+        self.update_config(|c| c.fuzzy_fallback = on);
     }
 
     /// 设置打开的模糊音分组（`syllable::fuzzy::*` 位掩码）。不用重建索引。
-    pub fn set_fuzzy_groups(&mut self, groups: u32) {
-        self.config.fuzzy_groups = groups & crate::syllable::fuzzy::ALL;
+    pub fn set_fuzzy_groups(&self, groups: u32) {
+        self.update_config(|c| c.fuzzy_groups = groups & crate::syllable::fuzzy::ALL);
     }
 
-    pub fn set_typo_correction(&mut self, on: bool) {
-        self.config.typo_correction = on;
+    pub fn set_typo_correction(&self, on: bool) {
+        self.update_config(|c| c.typo_correction = on);
     }
 
     /// 全拼走不通时是否试简拼（见 [`EngineConfig::jianpin_fallback`]），默认开。
-    pub fn set_jianpin_fallback(&mut self, on: bool) {
-        self.config.jianpin_fallback = on;
+    pub fn set_jianpin_fallback(&self, on: bool) {
+        self.update_config(|c| c.jianpin_fallback = on);
     }
 
     /// 是否也出 CJK 扩展 B 区及以后的单字（默认不出，常见字体显示不了；通用规范汉字表里的照常）。
-    pub fn set_rare_ext_chars(&mut self, on: bool) {
-        self.config.beam.rare_ext_chars = on;
+    pub fn set_rare_ext_chars(&self, on: bool) {
+        self.update_config(|c| c.beam.rare_ext_chars = on);
     }
 
     /// 开关双拼。
-    pub fn set_shuangpin(&mut self, on: bool) {
-        self.config.shuangpin = on;
+    pub fn set_shuangpin(&self, on: bool) {
+        self.update_config(|c| c.shuangpin = on);
     }
 
     /// 选双拼方案（不改开关）。
-    pub fn set_shuangpin_scheme(&mut self, scheme: crate::shuangpin::Scheme) {
-        self.config.shuangpin_scheme = scheme;
+    pub fn set_shuangpin_scheme(&self, scheme: crate::shuangpin::Scheme) {
+        self.update_config(|c| c.shuangpin_scheme = scheme);
     }
 
     /// 双拼的简拼开关（见 [`EngineConfig::shuangpin_abbrev`]）。
-    pub fn set_shuangpin_abbrev(&mut self, on: bool) {
-        self.config.shuangpin_abbrev = on;
+    pub fn set_shuangpin_abbrev(&self, on: bool) {
+        self.update_config(|c| c.shuangpin_abbrev = on);
     }
 
     /// 双拼的简拼读法（每个键当一个声母）；开关关着、不全是声母时 None。
     fn shuangpin_abbrev_reading(&self, input: &str) -> Option<crate::shuangpin::Decoded> {
-        (self.config.shuangpin_abbrev && self.config.jianpin_fallback)
-            .then(|| crate::shuangpin::abbrev(self.config.shuangpin_scheme, input))
+        let cfg = self.config();
+        (cfg.shuangpin_abbrev && cfg.jianpin_fallback)
+            .then(|| crate::shuangpin::abbrev(cfg.shuangpin_scheme, input))
             .flatten()
     }
 
     /// 编辑区里怎么显示还没选的输入：双拼翻成全拼（`vsgo` -> `zhong'guo`），全拼返回 None。
     /// 按双拼读不通、只能当简拼时显示简拼（`sm` -> `s'm`）。
     pub fn shuangpin_display(&self, input: &str) -> Option<String> {
-        if !self.config.shuangpin {
+        let cfg = self.config();
+        if !cfg.shuangpin {
             return None;
         }
-        let scheme = self.config.shuangpin_scheme;
-        let decoded_empty = if self.config.fuzzy {
-            crate::shuangpin::decode_fuzzy(scheme, input, self.config.fuzzy_groups).is_empty()
+        let scheme = cfg.shuangpin_scheme;
+        let decoded_empty = if cfg.fuzzy {
+            crate::shuangpin::decode_fuzzy(scheme, input, cfg.fuzzy_groups).is_empty()
         } else {
             crate::shuangpin::decode(scheme, input).is_empty()
         };
@@ -1829,11 +1874,11 @@ impl Engine {
                 return Some(abbrev.pinyin);
             }
         }
-        if self.config.fuzzy {
+        if cfg.fuzzy {
             Some(crate::shuangpin::display_fuzzy(
                 scheme,
                 input,
-                self.config.fuzzy_groups,
+                cfg.fuzzy_groups,
             ))
         } else {
             Some(crate::shuangpin::display(scheme, input))
@@ -1841,8 +1886,8 @@ impl Engine {
     }
 
     /// 开关繁体输出。
-    pub fn set_traditional(&mut self, on: bool) {
-        self.config.traditional = on;
+    pub fn set_traditional(&self, on: bool) {
+        self.update_config(|c| c.traditional = on);
     }
 
     /// 载入简繁映射表，返回条目数。
@@ -1943,7 +1988,7 @@ impl Engine {
                 list.push(candidate);
             }
         }
-        list.truncate(self.config.max_candidates.max(1));
+        list.truncate(self.config().max_candidates.max(1));
         *candidates = list;
     }
 
@@ -1967,16 +2012,16 @@ impl Engine {
         self.wubi.read().ok().and_then(|t| t.clone())
     }
 
-    pub fn set_max_candidates(&mut self, max_candidates: usize) {
-        self.config.max_candidates = max_candidates.max(1);
+    pub fn set_max_candidates(&self, max_candidates: usize) {
+        self.update_config(|c| c.max_candidates = max_candidates.max(1));
     }
 
-    pub fn set_nnlm_rerank(&mut self, limit: usize) {
-        self.config.nnlm_rerank = limit;
+    pub fn set_nnlm_rerank(&self, limit: usize) {
+        self.update_config(|c| c.nnlm_rerank = limit);
     }
 
-    pub fn set_associate_beam_depth(&mut self, depth: usize) {
-        self.config.associate_beam_depth = depth.clamp(1, 4);
+    pub fn set_associate_beam_depth(&self, depth: usize) {
+        self.update_config(|c| c.associate_beam_depth = depth.clamp(1, 4));
     }
 
     pub fn lexicon(&self) -> &Arc<UserLexicon> {
@@ -2154,12 +2199,18 @@ impl Engine {
         self.lexicon.load_extra_paths(paths)
     }
 
-    pub fn lm(&self) -> &Arc<dyn LanguageModel> {
-        &self.lm
+    pub fn lm(&self) -> Arc<dyn LanguageModel> {
+        self.lm
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
-    pub fn config(&self) -> &EngineConfig {
-        &self.config
+    pub fn config(&self) -> EngineConfig {
+        self.config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     /// 基于上一词的候选预测（「预测词库」）：先是用户学到的搭配（prev 后面选过的，热的在前，
@@ -2178,7 +2229,8 @@ impl Engine {
             .map(|(word, heat)| (word, heat.ln_1p()))
             .take(limit)
             .collect();
-        for (word, score) in self.lm.top_next(prev, limit) {
+        let lm = self.lm();
+        for (word, score) in lm.top_next(prev, limit) {
             if out.len() >= limit {
                 break;
             }
@@ -2197,6 +2249,7 @@ impl Engine {
 
     /// 判断束搜索生成的 2..=5 字短语是否构成完整自然的词/短语，过滤半截词、叠字虚词与悬空尾字。
     fn is_valid_beam_phrase(&self, text: &str) -> bool {
+        let lm = self.lm();
         let chars: Vec<char> = text.chars().collect();
         let n = chars.len();
         if n == 0 {
@@ -2214,7 +2267,7 @@ impl Engine {
         if n >= 3 && is_dangling_phrase_tail(last, n) {
             return false;
         }
-        if self.lm.knows_word(text).unwrap_or(false) {
+        if lm.knows_word(text).unwrap_or(false) {
             return true;
         }
         if is_dangling_phrase_tail(last, n) {
@@ -2223,9 +2276,7 @@ impl Engine {
         for split in 1..n {
             let left: String = chars[..split].iter().collect();
             let right: String = chars[split..].iter().collect();
-            if self.lm.knows_word(&left).unwrap_or(false)
-                && self.lm.knows_word(&right).unwrap_or(false)
-            {
+            if lm.knows_word(&left).unwrap_or(false) && lm.knows_word(&right).unwrap_or(false) {
                 return true;
             }
         }
@@ -2235,9 +2286,9 @@ impl Engine {
                     let a: String = chars[..i].iter().collect();
                     let b: String = chars[i..j].iter().collect();
                     let c: String = chars[j..].iter().collect();
-                    if self.lm.knows_word(&a).unwrap_or(false)
-                        && self.lm.knows_word(&b).unwrap_or(false)
-                        && self.lm.knows_word(&c).unwrap_or(false)
+                    if lm.knows_word(&a).unwrap_or(false)
+                        && lm.knows_word(&b).unwrap_or(false)
+                        && lm.knows_word(&c).unwrap_or(false)
                     {
                         return true;
                     }
@@ -2262,6 +2313,8 @@ impl Engine {
         if limit == 0 || before.trim().is_empty() {
             return Vec::new();
         }
+        let lm = self.lm();
+        let cfg = self.config();
         let trimmed_before = before.trim_end();
         let right_head: String = right
             .split(['\n', '\r'])
@@ -2343,7 +2396,7 @@ impl Engine {
             let prefix_end = chars.len() - klen;
             for n in (1..=prefix_end.min(4)).rev() {
                 let cand: String = chars[prefix_end - n..prefix_end].iter().collect();
-                if self.lm.knows_word(&cand).unwrap_or(false) {
+                if lm.knows_word(&cand).unwrap_or(false) {
                     return Some(cand);
                 }
             }
@@ -2395,8 +2448,7 @@ impl Engine {
                         pool.insert((*s).to_string());
                     }
                 }
-                let mut punct_lm: Vec<(String, f64, f64)> = self
-                    .lm
+                let mut punct_lm: Vec<(String, f64, f64)> = lm
                     .top_next_prob("。", 60)
                     .into_iter()
                     .filter_map(|(w, sc)| {
@@ -2427,7 +2479,7 @@ impl Engine {
                 // 优先召回 WTLM v2 显式三元搭配（不回退二元，避免 v1 或未命中把 1 字噪声提前灌满）+ 高频口语短语续写尾词
                 for (key, prev2) in &key_prev2 {
                     if let Some(p2) = prev2 {
-                        for (w, sc) in self.lm.top_next_trigram_only(p2, key, 24) {
+                        for (w, sc) in lm.top_next_trigram_only(p2, key, 24) {
                             let wn = w.chars().count();
                             if wn == 0 || wn > 4 || !associable(&w) || w == *key {
                                 continue;
@@ -2455,7 +2507,7 @@ impl Engine {
                 }
                 for key in &keys {
                     let key_len = key.chars().count();
-                    let hits = self.lm.top_next_prob(key, ASSOCIATE_LM_PER_KEY);
+                    let hits = lm.top_next_prob(key, ASSOCIATE_LM_PER_KEY);
                     if hits.is_empty() {
                         continue;
                     }
@@ -2514,7 +2566,7 @@ impl Engine {
             }
 
             // 2. 批量 NNLM 多字束生成（深度 1..=max_depth，复用 KV 缓存与缓存 Top-K）
-            let max_depth = self.config.associate_beam_depth.clamp(1, 4);
+            let max_depth = cfg.associate_beam_depth.clamp(1, 4);
             let compact_beam = max_depth <= 2;
             let init_beam_width = if compact_beam { 6 } else { 10 };
             let branch_limit = if compact_beam { 2 } else { 3 };
@@ -2536,7 +2588,7 @@ impl Engine {
                 // 最后一步（且至少 2 字）若候选已是词级模型中的已知完整词，直接入池，免去冗余前向计算
                 let mut eval_indices: Vec<usize> = Vec::with_capacity(beam.len());
                 for (i, (text, _, _, _)) in beam.iter().enumerate() {
-                    if step == max_depth && step >= 2 && self.lm.knows_word(text).unwrap_or(false) {
+                    if step == max_depth && step >= 2 && lm.knows_word(text).unwrap_or(false) {
                         if self.is_valid_beam_phrase(text)
                             && associable(text)
                             && not_dup_right(text)
@@ -2590,7 +2642,7 @@ impl Engine {
                                 if let Some((fc, _)) = forced_hanzi {
                                     let mut ext = text.clone();
                                     ext.push(fc);
-                                    if self.lm.knows_word(&ext).unwrap_or(false)
+                                    if lm.knows_word(&ext).unwrap_or(false)
                                         && self.is_valid_beam_phrase(&ext)
                                         && associable(&ext)
                                         && not_dup_right(&ext)
@@ -2716,7 +2768,7 @@ impl Engine {
                                 .filter(|k| (1..=3).contains(&k.chars().count()))
                                 .any(|k| {
                                     let joined = format!("{k}{w}");
-                                    self.lm.knows_word(&joined).unwrap_or(false)
+                                    lm.knows_word(&joined).unwrap_or(false)
                                 });
                         if l >= -1.2 || completes_compound {
                             -0.10
@@ -2726,7 +2778,7 @@ impl Engine {
                     } else {
                         0.0
                     };
-                    let lex_bonus = if n >= 2.0 && self.lm.knows_word(&w).unwrap_or(false) {
+                    let lex_bonus = if n >= 2.0 && lm.knows_word(&w).unwrap_or(false) {
                         0.20
                     } else {
                         0.0
@@ -2736,8 +2788,8 @@ impl Engine {
                             .iter()
                             .filter(|(k, _)| k.chars().count() <= 3)
                             .filter_map(|(k, p2)| {
-                                let has_bg = self.lm.has_bigram(k, &w);
-                                let tri_sc = self.lm.score_trigram(p2.as_deref(), Some(k), &w);
+                                let has_bg = lm.has_bigram(k, &w);
+                                let tri_sc = lm.score_trigram(p2.as_deref(), Some(k), &w);
                                 if has_bg || (p2.is_some() && tri_sc > 0.0) {
                                     Some(0.18 * tri_sc.clamp(0.0, 4.5))
                                 } else {
@@ -2854,7 +2906,7 @@ impl Engine {
                 break;
             }
             if let Some(p2) = prev2 {
-                for (word, _) in self.lm.top_next_trigram_only(p2, key, limit.saturating_mul(2)) {
+                for (word, _) in lm.top_next_trigram_only(p2, key, limit.saturating_mul(2)) {
                     if res.len() >= limit {
                         break;
                     }
@@ -2918,16 +2970,33 @@ impl Engine {
 
     /// 九宫格（T9）输入解码，复用全拼的束搜索、双向上下文 NNLM 重排、个人词库与学习历史。
     pub fn try_t9_input(&self, raw: &str) -> Result<Vec<Candidate>> {
-        self.try_t9_input_at(raw, now_ms())
+        self.try_t9_input_internal(raw, now_ms(), false)
+    }
+
+    /// 敏感/密码输入框专用 T9 输入接口：不写查询快照与 `last_words`。
+    pub fn try_t9_input_sensitive(&self, raw: &str) -> Result<Vec<Candidate>> {
+        let res = self.try_t9_input_internal(raw, now_ms(), true);
+        self.clear_query_snapshot();
+        res
     }
 
     pub fn try_t9_input_at(&self, raw: &str, at_ms: u64) -> Result<Vec<Candidate>> {
+        self.try_t9_input_internal(raw, at_ms, false)
+    }
+
+    fn try_t9_input_internal(
+        &self,
+        raw: &str,
+        at_ms: u64,
+        sensitive: bool,
+    ) -> Result<Vec<Candidate>> {
+        let cfg = self.config();
         let display = raw.trim();
         let normalized = display.to_ascii_lowercase();
         let Some(full_graph) = crate::t9::build_t9_graph(&normalized, true, false) else {
             return Ok(Vec::new());
         };
-        let fuzzy = self.config.fuzzy;
+        let fuzzy = cfg.fuzzy;
         let mut merged: Vec<Candidate> = Vec::new();
         if full_graph.has_complete_path() {
             merged.extend(self.query_once(&full_graph, at_ms, fuzzy)?);
@@ -2946,7 +3015,7 @@ impl Engine {
         let has_exact_t9_word = merged
             .iter()
             .any(|c| c.words.len() == 1 && c.words[0].known && c.words[0].text.chars().count() >= 2);
-        if self.config.typo_correction
+        if cfg.typo_correction
             && !has_exact_t9_word
             && crate::t9::digit_count(&normalized) >= 3
         {
@@ -2968,7 +3037,7 @@ impl Engine {
                 .total_cmp(&a.score)
                 .then_with(|| a.text.cmp(&b.text))
         });
-        result.truncate(self.config.max_candidates.max(1));
+        result.truncate(cfg.max_candidates.max(1));
 
         protect_exact_input(&mut result);
         completions_after_exact_words(&mut result);
@@ -2979,7 +3048,7 @@ impl Engine {
         self.apply_persistent_corrections(at_ms, &mut result);
         self.apply_backspace_demotions(&normalized, at_ms, &mut result);
         self.promote_custom(&mut result);
-        if self.config.traditional {
+        if cfg.traditional {
             self.apply_traditional(&mut result);
         }
         for candidate in &mut result {
@@ -2987,13 +3056,13 @@ impl Engine {
         }
         // 句首前缀词候选（例如 64426 中先选「你」消耗 64，剩余 426）
         let leading = raw.len() - raw.trim_start().len();
-        if self.config.prefix_candidates > 0 && full_graph.len() >= 2 {
+        if cfg.prefix_candidates > 0 && full_graph.len() >= 2 {
             let fuzzy_view;
             let lexicon: &dyn Lexicon = if fuzzy {
                 fuzzy_view = FuzzyLexicon::new(
                     self.lexicon.as_ref(),
-                    self.config.fuzzy_groups,
-                    self.config.fuzzy_penalty,
+                    cfg.fuzzy_groups,
+                    cfg.fuzzy_penalty,
                 );
                 &fuzzy_view
             } else {
@@ -3002,8 +3071,8 @@ impl Engine {
             let words = crate::beam::first_words(
                 &full_graph,
                 lexicon,
-                &self.config.beam,
-                self.config.prefix_candidates,
+                &cfg.beam,
+                cfg.prefix_candidates,
             );
             let prefix: Vec<Candidate> = words
                 .into_iter()
@@ -3021,16 +3090,16 @@ impl Engine {
                     }],
                 })
                 .collect();
-            compose_candidates(&mut result, prefix, self.config.max_candidates.max(1));
+            compose_candidates(&mut result, prefix, cfg.max_candidates.max(1));
         }
         // 翻页长尾：补齐首音节常用单字，便于逐字选词
-        if self.config.more_candidates && result.len() < self.config.max_candidates.max(1) {
+        if cfg.more_candidates && result.len() < cfg.max_candidates.max(1) {
             let fuzzy_view;
             let lexicon: &dyn Lexicon = if fuzzy {
                 fuzzy_view = FuzzyLexicon::new(
                     self.lexicon.as_ref(),
-                    self.config.fuzzy_groups,
-                    self.config.fuzzy_penalty,
+                    cfg.fuzzy_groups,
+                    cfg.fuzzy_penalty,
                 );
                 &fuzzy_view
             } else {
@@ -3039,10 +3108,10 @@ impl Engine {
             let more = crate::beam::all_first_words(
                 &full_graph,
                 lexicon,
-                &self.config.beam,
-                self.config.max_candidates.max(1),
+                &cfg.beam,
+                cfg.max_candidates.max(1),
             );
-            let max = self.config.max_candidates.max(1);
+            let max = cfg.max_candidates.max(1);
             for (word, cost) in more {
                 if result.len() >= max {
                     break;
@@ -3081,7 +3150,7 @@ impl Engine {
         }
         // 末级单数字（首键对应字母）单字匹配，确保九键也能逐级递减到单个按键
         if crate::t9::digit_count(&normalized) >= 2 {
-            let max = self.config.max_candidates.max(1);
+            let max = cfg.max_candidates.max(1);
             if let Some(first_digit) = normalized.bytes().find(|b| matches!(b, b'2'..=b'9')) {
                 let letters = crate::t9::digit_letters(first_digit);
                 let mut single_entries: Vec<LexEntry> = Vec::new();
@@ -3103,7 +3172,7 @@ impl Engine {
                         break;
                     }
                     if entry.word.chars().count() != 1
-                        || (!self.config.beam.rare_ext_chars && entry.is_ext_char())
+                        || (!cfg.beam.rare_ext_chars && entry.is_ext_char())
                     {
                         continue;
                     }
@@ -3138,18 +3207,20 @@ impl Engine {
                 }
             }
         }
-        sort_candidates_by_length_desc(&mut result, raw.len(), self.config.max_candidates.max(1));
+        sort_candidates_by_length_desc(&mut result, raw.len(), cfg.max_candidates.max(1));
         settle_corrections(&mut result, raw.len());
-        self.record_query_snapshot(raw, &result, at_ms);
-        if let Ok(mut last) = self.last_words.write() {
-            last.clear();
-            for c in &result {
-                if !is_raw_candidate(c) {
-                    let words: Vec<String> = c.words.iter().map(|w| w.text.clone()).collect();
-                    if self.config.traditional {
-                        last.insert(words.concat(), words.clone());
+        if !sensitive {
+            self.record_query_snapshot(raw, &result, at_ms);
+            if let Ok(mut last) = self.last_words.write() {
+                last.clear();
+                for c in &result {
+                    if !is_raw_candidate(c) {
+                        let words: Vec<String> = c.words.iter().map(|w| w.text.clone()).collect();
+                        if cfg.traditional {
+                            last.insert(words.concat(), words.clone());
+                        }
+                        last.insert(c.text.clone(), words);
                     }
-                    last.insert(c.text.clone(), words);
                 }
             }
         }
@@ -3160,7 +3231,7 @@ impl Engine {
         self.try_input_internal(raw, at_ms, true)
     }
 
-    /// 敏感/密码输入框专用输入接口：绝不触发可选云端重排，也不保留查询快照。
+    /// 敏感/密码输入框专用输入接口：绝不触发可选云端重排，也不保留查询快照与 `last_words`。
     pub fn try_input_sensitive(&self, raw: &str) -> Result<Vec<Candidate>> {
         let res = self.try_input_internal(raw, now_ms(), false);
         self.clear_query_snapshot();
@@ -3173,7 +3244,8 @@ impl Engine {
         at_ms: u64,
         allow_cloud: bool,
     ) -> Result<Vec<Candidate>> {
-        let mut result = if self.config.shuangpin {
+        let cfg = self.config();
+        let mut result = if cfg.shuangpin {
             self.shuangpin_candidates(raw, at_ms)?
         } else {
             self.pinyin_candidates(raw, None, None, None, at_ms, allow_cloud)?
@@ -3181,16 +3253,16 @@ impl Engine {
         self.prepend_custom_codes(raw, &mut result);
         if allow_cloud {
             self.record_query_snapshot(raw, &result, at_ms);
-        }
-        if let Ok(mut last) = self.last_words.write() {
-            last.clear();
-            for c in &result {
-                if !is_raw_candidate(c) {
-                    let words: Vec<String> = c.words.iter().map(|w| w.text.clone()).collect();
-                    if self.config.traditional {
-                        last.insert(words.concat(), words.clone());
+            if let Ok(mut last) = self.last_words.write() {
+                last.clear();
+                for c in &result {
+                    if !is_raw_candidate(c) {
+                        let words: Vec<String> = c.words.iter().map(|w| w.text.clone()).collect();
+                        if cfg.traditional {
+                            last.insert(words.concat(), words.clone());
+                        }
+                        last.insert(c.text.clone(), words);
                     }
-                    last.insert(c.text.clone(), words);
                 }
             }
         }
@@ -3229,11 +3301,12 @@ impl Engine {
     /// 双拼：按键对确定音节，用这些音节查词并和全拼共用排序流程，
     /// 最后把候选用掉的全拼字节数换回双拼键的字节数。
     fn shuangpin_candidates(&self, raw: &str, at_ms: u64) -> Result<Vec<Candidate>> {
+        let cfg = self.config();
         let display = raw.trim();
         let leading = raw.len() - raw.trim_start().len();
-        let scheme = self.config.shuangpin_scheme;
-        let variants = if self.config.fuzzy {
-            crate::shuangpin::decode_fuzzy(scheme, display, self.config.fuzzy_groups)
+        let scheme = cfg.shuangpin_scheme;
+        let variants = if cfg.fuzzy {
+            crate::shuangpin::decode_fuzzy(scheme, display, cfg.fuzzy_groups)
         } else {
             crate::shuangpin::decode(scheme, display)
         };
@@ -3269,7 +3342,7 @@ impl Engine {
         let (primary, found) = if variants.len() == 1 {
             (first, None)
         } else {
-            let max = self.config.max_candidates.max(1);
+            let max = cfg.max_candidates.max(1);
             let mut best: Option<(usize, f64)> = None;
             let mut merged = Vec::new();
             for (i, v) in variants.iter().enumerate() {
@@ -3322,6 +3395,7 @@ impl Engine {
         result: &mut Vec<Candidate>,
         at_ms: u64,
     ) -> Result<()> {
+        let cfg = self.config();
         let known = |c: &Candidate| {
             !is_raw_candidate(c) && !c.words.is_empty() && c.words.iter().all(|w| w.known)
         };
@@ -3331,7 +3405,7 @@ impl Engine {
             map_shuangpin_consumed(&mut front, abbrev, raw, display.len(), leading);
             front.retain(|c| !result.iter().any(|r| r.text == c.text));
             result.splice(0..0, front);
-            result.truncate(self.config.max_candidates.max(1));
+            result.truncate(cfg.max_candidates.max(1));
             return Ok(());
         }
         let keys = abbrev.ends.len();
@@ -3345,13 +3419,13 @@ impl Engine {
                     && c.pinyin.split_whitespace().count() == keys
             })
             .collect();
-        if self.config.traditional {
+        if cfg.traditional {
             self.apply_traditional(&mut words);
         }
         words.retain(|c| !result.iter().any(|r| r.text == c.text));
         words.retain(|c| c.words[0].freq >= EXACT_PROTECT_MIN_FREQ);
         // 候选满了也不挤掉双拼读出来的（翻页长尾最后的生僻字）
-        let room = self.config.max_candidates.max(1).saturating_sub(result.len());
+        let room = cfg.max_candidates.max(1).saturating_sub(result.len());
         words.truncate(SHUANGPIN_ABBREV_WORDS.min(room));
         if words.is_empty() {
             return Ok(());
@@ -3376,6 +3450,7 @@ impl Engine {
         at_ms: u64,
         allow_cloud: bool,
     ) -> Result<Vec<Candidate>> {
+        let cfg = self.config();
         let display = raw.trim();
         let normalized = display.to_ascii_lowercase();
         let has_alnum_digits = shuangpin_graph.is_none()
@@ -3399,7 +3474,7 @@ impl Engine {
         completions_after_exact_words(&mut result);
         typos_after_typed(&mut result);
         fuzzy_after_exact_word(&mut result);
-        if shuangpin_graph.is_none() && !self.config.shuangpin {
+        if shuangpin_graph.is_none() && !cfg.shuangpin {
             self.apply_jianpin_priority(&normalized, at_ms, &mut result);
         }
         promote_picked(&mut result);
@@ -3407,14 +3482,14 @@ impl Engine {
         self.apply_persistent_corrections(at_ms, &mut result);
         pin_single_initial(&normalized, &mut result);
         self.apply_backspace_demotions(raw_display.unwrap_or(&normalized), at_ms, &mut result);
-        result.truncate(self.config.max_candidates.max(1));
+        result.truncate(cfg.max_candidates.max(1));
         self.promote_custom(&mut result);
-        if allow_cloud && shuangpin_graph.is_none() && !self.config.shuangpin {
+        if allow_cloud && shuangpin_graph.is_none() && !cfg.shuangpin {
             self.apply_cloud_rerank(&normalized, at_ms, &mut result);
         }
         self.append_raw_candidate(raw_display.unwrap_or(display), at_ms, &mut result);
         let english_only = drop_forced_chinese(&mut result);
-        if shuangpin_graph.is_none() && !self.config.shuangpin {
+        if shuangpin_graph.is_none() && !cfg.shuangpin {
             self.append_english_completions(raw_display.unwrap_or(display), at_ms, &mut result);
             if !english_only {
                 self.append_mixed_cn_en_candidates(
@@ -3426,7 +3501,7 @@ impl Engine {
                 );
             }
         }
-        if self.config.traditional {
+        if cfg.traditional {
             self.apply_traditional(&mut result);
         }
         for candidate in &mut result {
@@ -3436,7 +3511,7 @@ impl Engine {
             // 打的是英文词（iphone、hello）：硬解出来的中文都去掉了，也不补句首词
             return Ok(result);
         }
-        if self.config.prefix_candidates > 0 && !has_alnum_digits {
+        if cfg.prefix_candidates > 0 && !has_alnum_digits {
             let leading = raw.len() - raw.trim_start().len();
             let mut prefix = self.prefix_candidates(&normalized, shuangpin_graph)?;
             if shuangpin_graph.is_none() {
@@ -3444,7 +3519,7 @@ impl Engine {
             }
             for candidate in &mut prefix {
                 candidate.consumed = leading + letters_to_bytes(display, candidate.consumed);
-                if self.config.traditional {
+                if cfg.traditional {
                     if let Ok(conv) = self.converter.read() {
                         if !conv.is_empty() {
                             candidate.text = conv.convert(&candidate.text);
@@ -3465,9 +3540,9 @@ impl Engine {
                 heads.extend(prefix);
                 prefix = heads;
             }
-            compose_candidates(&mut result, prefix, self.config.max_candidates.max(1));
+            compose_candidates(&mut result, prefix, cfg.max_candidates.max(1));
         }
-        if self.config.more_candidates {
+        if cfg.more_candidates {
             self.append_more_candidates(
                 raw,
                 &normalized,
@@ -3477,10 +3552,10 @@ impl Engine {
             )?;
         }
         // 全拼模式下逐级递减拆分拼音前缀，直到最后匹配到单个字母（双拼键对边界不拆）
-        if shuangpin_graph.is_none() && !self.config.shuangpin {
+        if shuangpin_graph.is_none() && !cfg.shuangpin {
             self.append_sub_syllable_and_single_letter_candidates(raw, display, &normalized, &mut result);
         }
-        sort_candidates_by_length_desc(&mut result, raw.len(), self.config.max_candidates.max(1));
+        sort_candidates_by_length_desc(&mut result, raw.len(), cfg.max_candidates.max(1));
         // 最后一步：纠错候选的名额和位置。放在所有按位置挪候选的步骤之后，没有谁能再把它冲掉
         settle_corrections(&mut result, raw.len());
         Ok(result)
@@ -3504,12 +3579,13 @@ impl Engine {
             pinyin_graph = graph;
             &pinyin_graph
         };
+        let cfg = self.config();
         let fuzzy_view;
-        let lexicon: &dyn Lexicon = if self.config.fuzzy {
+        let lexicon: &dyn Lexicon = if cfg.fuzzy {
             fuzzy_view = FuzzyLexicon::new(
                 self.lexicon.as_ref(),
-                self.config.fuzzy_groups,
-                self.config.fuzzy_penalty,
+                cfg.fuzzy_groups,
+                cfg.fuzzy_penalty,
             );
             &fuzzy_view
         } else {
@@ -3518,8 +3594,8 @@ impl Engine {
         let words = crate::beam::first_words(
             graph,
             lexicon,
-            &self.config.beam,
-            self.config.prefix_candidates,
+            &cfg.beam,
+            cfg.prefix_candidates,
         );
         Ok(words
             .into_iter()
@@ -3554,14 +3630,15 @@ impl Engine {
         if parsed.is_empty() || (prefix_only && parsed.len() < 2) {
             return None;
         }
+        let cfg = self.config();
         let options = GraphOptions {
             mode: GraphMode::Full,
             allow_erhua: true,
-            typo: self.config.typo_correction && !self.config.shuangpin,
+            typo: cfg.typo_correction && !cfg.shuangpin,
             completion,
         };
         let full = SyllableGraph::build(&parsed, options);
-        if full.has_exact_path() || !self.config.jianpin_fallback {
+        if full.has_exact_path() || !cfg.jianpin_fallback {
             return Some(full);
         }
         let completion_explains = if prefix_only {
@@ -3597,7 +3674,8 @@ impl Engine {
         completion: bool,
         result: &mut Vec<Candidate>,
     ) -> Result<()> {
-        let max = self.config.max_candidates.max(1);
+        let cfg = self.config();
+        let max = cfg.max_candidates.max(1);
         let display = raw.trim();
         let pinyin_graph;
         let graph = if let Some(shuangpin_graph) = shuangpin_graph {
@@ -3610,17 +3688,17 @@ impl Engine {
             &pinyin_graph
         };
         let fuzzy_view;
-        let lexicon: &dyn Lexicon = if self.config.fuzzy {
+        let lexicon: &dyn Lexicon = if cfg.fuzzy {
             fuzzy_view = FuzzyLexicon::new(
                 self.lexicon.as_ref(),
-                self.config.fuzzy_groups,
-                self.config.fuzzy_penalty,
+                cfg.fuzzy_groups,
+                cfg.fuzzy_penalty,
             );
             &fuzzy_view
         } else {
             self.lexicon.as_ref()
         };
-        let words = crate::beam::all_first_words(graph, lexicon, &self.config.beam, max);
+        let words = crate::beam::all_first_words(graph, lexicon, &cfg.beam, max);
         if words.is_empty() {
             return Ok(());
         }
@@ -3681,7 +3759,7 @@ impl Engine {
             Vec::new()
         } else {
             let splits = prefix_on_syllable_boundaries(result, normalized, &mut heads);
-            if self.config.shuangpin {
+            if cfg.shuangpin {
                 Vec::new()
             } else {
                 splits
@@ -3689,7 +3767,7 @@ impl Engine {
         };
         let leading = raw.len() - raw.trim_start().len();
         let mut seen: HashMap<String, ()> = result.iter().map(|c| (c.text.clone(), ())).collect();
-        let converter = if self.config.traditional {
+        let converter = if cfg.traditional {
             self.converter.read().ok()
         } else {
             None
@@ -3860,7 +3938,8 @@ impl Engine {
         if letters.len() < 2 {
             return;
         }
-        let max = self.config.max_candidates.max(1);
+        let cfg = self.config();
+        let max = cfg.max_candidates.max(1);
         let leading = raw.len() - raw.trim_start().len();
         let total_freq = self.lexicon.total_freq();
         let mut seen: std::collections::HashSet<String> =
@@ -3902,7 +3981,7 @@ impl Engine {
                 if result.len() >= max || added >= 24 {
                     break;
                 }
-                if !self.config.beam.rare_ext_chars && entry.is_ext_char() {
+                if !cfg.beam.rare_ext_chars && entry.is_ext_char() {
                     continue;
                 }
                 let shown = self.shown_text(&entry.word);
@@ -3981,7 +4060,7 @@ impl Engine {
                 break;
             }
             if entry.word.chars().count() != 1
-                || (!self.config.beam.rare_ext_chars && entry.is_ext_char())
+                || (!cfg.beam.rare_ext_chars && entry.is_ext_char())
             {
                 continue;
             }
@@ -4018,7 +4097,7 @@ impl Engine {
 
     /// 全拼下输入能否不靠纠错、补全切成完整音节。
     fn is_plain_pinyin(&self, display: &str) -> bool {
-        if self.config.shuangpin {
+        if self.config().shuangpin {
             return false;
         }
         let Ok(parsed) = parse(&display.to_ascii_lowercase()) else {
@@ -4047,7 +4126,8 @@ impl Engine {
     ///
     /// 原始串一定留在列表里，不会被截断挤掉。
     fn append_raw_candidate(&self, display: &str, at_ms: u64, candidates: &mut Vec<Candidate>) {
-        if !self.config.english_candidate || display.is_empty() || display.len() > 32 {
+        let cfg = self.config();
+        if !cfg.english_candidate || display.is_empty() || display.len() > 32 {
             return;
         }
         if !display.bytes().any(|b| b.is_ascii_alphabetic()) {
@@ -4065,7 +4145,7 @@ impl Engine {
                     .map(|w| w.text.clone())
             });
         let learned = user_word.is_some();
-        let tech_word = if self.config.shuangpin && key.len() <= 2 {
+        let tech_word = if cfg.shuangpin && key.len() <= 2 {
             None
         } else {
             lookup_tech_english(&key).map(str::to_string)
@@ -4135,7 +4215,7 @@ impl Engine {
         } else if english.is_some() {
             if exact {
                 // 本身就是拼音的已知英文词（fan、long、she、ai、go）：中文前三名在前、英文紧随其后
-                if self.config.shuangpin {
+                if cfg.shuangpin {
                     Some(5)
                 } else {
                     Some(3)
@@ -4150,7 +4230,7 @@ impl Engine {
         } else if exact {
             // 全拼下长度 >= 3 的纯字母串（如 rime、mini、sudo），即便恰好也是合法拼音，
             // 仍挂在完整中文候选之后供点选并 1 次学会（不打断前排同音单字，双拼不插入）
-            if !self.config.shuangpin
+            if !cfg.shuangpin
                 && display.len() >= 3
                 && display.bytes().all(|b| b.is_ascii_alphabetic())
             {
@@ -4167,7 +4247,7 @@ impl Engine {
         } else {
             None
         };
-        let max = self.config.max_candidates.max(1);
+        let max = cfg.max_candidates.max(1);
         if position.is_none() && exact && candidates.len() >= max {
             return;
         }
@@ -4210,13 +4290,14 @@ impl Engine {
     /// 英文前缀补全：输入纯英文字母（如 `gith` -> `GitHub`、`pyth` -> `Python`、`echoi` -> `EchoIME`）时，
     /// 从用户英文词表、科技词表与内置 `english.txt` 中按前缀补齐最多 2 个常见英文候选。
     fn append_english_completions(&self, display: &str, at_ms: u64, candidates: &mut Vec<Candidate>) {
-        if !self.config.english_candidate || display.len() < 2 || display.len() > 24 {
+        let cfg = self.config();
+        if !cfg.english_candidate || display.len() < 2 || display.len() > 24 {
             return;
         }
         if !display.bytes().all(|b| b.is_ascii_alphabetic()) {
             return;
         }
-        let max = self.config.max_candidates.max(1);
+        let max = cfg.max_candidates.max(1);
         // 只有候选里已经出现英文原串且其后仍有空位时才紧随补全，避免向纯中文/双拼候选硬插英文词
         let Some(raw_pos) = candidates.iter().position(is_raw_candidate) else {
             return;
@@ -4349,10 +4430,11 @@ impl Engine {
         if !graph.has_exact_path() {
             return None;
         }
-        let mut cfg = self.config.beam.clone();
+        let mut cfg = self.config().beam;
         cfg.beam_size = cfg.beam_size.min(8);
         cfg.histories_per_word = 1;
-        let paths = beam_search(&graph, self.lexicon.as_ref(), self.lm.as_ref(), &cfg);
+        let lm = self.lm();
+        let paths = beam_search(&graph, self.lexicon.as_ref(), lm.as_ref(), &cfg);
         let best = paths
             .into_iter()
             .filter(|p| {
@@ -4397,19 +4479,21 @@ impl Engine {
         if parsed.is_empty() {
             return None;
         }
+        let engine_cfg = self.config();
         let graph = SyllableGraph::build(
             &parsed,
             GraphOptions {
                 mode: GraphMode::Jianpin,
                 allow_erhua: true,
-                typo: self.config.typo_correction && zh.len() >= 3,
+                typo: engine_cfg.typo_correction && zh.len() >= 3,
                 completion: false,
             },
         );
-        let mut cfg = self.config.beam.clone();
+        let mut cfg = engine_cfg.beam;
         cfg.beam_size = cfg.beam_size.min(8);
         cfg.histories_per_word = 1;
-        let paths = beam_search(&graph, self.lexicon.as_ref(), self.lm.as_ref(), &cfg);
+        let lm = self.lm();
+        let paths = beam_search(&graph, self.lexicon.as_ref(), lm.as_ref(), &cfg);
         let best = paths
             .into_iter()
             .filter(|p| {
@@ -4659,7 +4743,8 @@ impl Engine {
         at_ms: u64,
         result: &mut Vec<Candidate>,
     ) {
-        if !self.config.english_candidate || display.len() < 3 || display.len() > 64 {
+        let cfg = self.config();
+        if !cfg.english_candidate || display.len() < 3 || display.len() > 64 {
             return;
         }
         if !display.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -5106,7 +5191,7 @@ impl Engine {
         });
         built.truncate(2);
 
-        let max = self.config.max_candidates.max(1);
+        let max = cfg.max_candidates.max(1);
         let top_is_strong = built[0].1;
         // 弱英文锚点（如普通小写 3~4 字母 english.txt 词或普通前缀）
         // 绝不抢占合法中文整句、混简拼或 1 处纠错整词的第 1 位；纯中文长句干净时只保留强锚点。
@@ -5163,7 +5248,7 @@ impl Engine {
     }
 
     fn query_shuangpin(&self, graph: &SyllableGraph, at_ms: u64) -> Result<Vec<Candidate>> {
-        let fuzzy = self.config.fuzzy;
+        let fuzzy = self.config().fuzzy;
         let mut found = self.query_once(graph, at_ms, fuzzy)?;
         if graph.edges_from(0).iter().any(|edge| edge.completion > 0) {
             self.keep_exact_syllable(graph, &mut found, at_ms, fuzzy)?;
@@ -5181,7 +5266,7 @@ impl Engine {
         completion: bool,
         at_ms: u64,
     ) -> Result<Vec<Candidate>> {
-        self.run_query(normalized, at_ms, self.config.fuzzy, completion)
+        self.run_query(normalized, at_ms, self.config().fuzzy, completion)
     }
 
     /// 跑一次查询；fuzzy=true 时精确读音和模糊音读音的词一起搜。
@@ -5195,11 +5280,12 @@ impl Engine {
         fuzzy: bool,
         completion: bool,
     ) -> Result<Vec<Candidate>> {
+        let cfg = self.config();
         let parsed = parse(normalized)?;
         if parsed.is_empty() {
             return Ok(Vec::new());
         }
-        let typo = self.config.typo_correction && !self.config.shuangpin;
+        let typo = cfg.typo_correction && !cfg.shuangpin;
         let spatial_snapshot = if typo {
             self.spatial_keys
                 .read()
@@ -5226,7 +5312,7 @@ impl Engine {
             if exact_only.has_exact_path() && exact_only.has_path_without_medial_erhua(true) {
                 let mut found = self.query_once(&exact_only, at_ms, fuzzy)?;
                 self.keep_exact_syllable(&exact_only, &mut found, at_ms, fuzzy)?;
-                if !fuzzy && self.config.fuzzy_fallback && !self.config.shuangpin {
+                if !fuzzy && cfg.fuzzy_fallback && !cfg.shuangpin {
                     self.fuzzy_fallback(&exact_only, &mut found);
                 }
                 let clean_top = found.first().is_some_and(|c| {
@@ -5274,18 +5360,18 @@ impl Engine {
         if full.has_exact_path() {
             let mut found = self.query_once(&full, at_ms, fuzzy)?;
             self.keep_exact_syllable(&full, &mut found, at_ms, fuzzy)?;
-            if !fuzzy && self.config.fuzzy_fallback && !self.config.shuangpin {
+            if !fuzzy && cfg.fuzzy_fallback && !cfg.shuangpin {
                 self.fuzzy_fallback(&full, &mut found);
             }
             let any_known = found.iter().any(|c| !c.words.is_empty() && c.words.iter().all(|w| w.known));
-            if !self.config.jianpin_fallback || (any_known && full.has_path_without_medial_erhua(true)) {
+            if !cfg.jianpin_fallback || (any_known && full.has_path_without_medial_erhua(true)) {
                 return Ok(found);
             }
             full_found = Some(found);
         }
         // 否则简拼（zg、jzm）、全拼混简拼（kyi、yongzwen）与全拼补全/纠错都试，按分数合并
         let mut merged: Vec<Candidate> = Vec::new();
-        if self.config.jianpin_fallback {
+        if cfg.jianpin_fallback {
             if let Some(jianpin) = abbrev_graph(&parsed, full.has_path_without_medial_erhua(false)) {
                 let mut found = self.query_once(&jianpin, at_ms, fuzzy)?;
                 if jianpin.mode() == GraphMode::Mixed {
@@ -5306,7 +5392,7 @@ impl Engine {
                 .total_cmp(&a.score)
                 .then_with(|| a.text.cmp(&b.text))
         });
-        result.truncate(self.config.max_candidates.max(1));
+        result.truncate(cfg.max_candidates.max(1));
         Ok(result)
     }
 
@@ -5368,7 +5454,7 @@ impl Engine {
             }
         }
         found.splice(0..0, extra);
-        found.truncate(self.config.max_candidates.max(1));
+        found.truncate(self.config().max_candidates.max(1));
         Ok(())
     }
 
@@ -5391,11 +5477,13 @@ impl Engine {
         if !weak || !(2..=4).contains(&syllables) {
             return;
         }
+        let cfg = self.config();
+        let lm_arc = self.lm();
         let top = found.first().map_or(f64::NEG_INFINITY, |c| c.score);
         let view = FuzzyLexicon::new(
             self.lexicon.as_ref(),
-            self.config.fuzzy_groups,
-            self.config.fuzzy_penalty,
+            cfg.fuzzy_groups,
+            cfg.fuzzy_penalty,
         );
         // 接着前文打时第一个词不在句首，和精确候选一样不加句首分
         let mid_sentence = !self.context().trim().is_empty();
@@ -5414,7 +5502,7 @@ impl Engine {
                 if found.iter().chain(&extra).any(|c| c.text == entry.word) {
                     continue;
                 }
-                let lm = if mid_sentence { 0.0 } else { self.lm.score(None, &entry.word) };
+                let lm = if mid_sentence { 0.0 } else { lm_arc.score(None, &entry.word) };
                 let feature = Feature {
                     coverage_score: 1.0,
                     lm_score_with_previous_txt: lm as f32,
@@ -5422,7 +5510,7 @@ impl Engine {
                     ..Feature::default()
                 };
                 let score = -view.cost(&entry)
-                    + self.config.beam.lm_weight * lm
+                    + cfg.beam.lm_weight * lm
                     + self.ranker.base_score(&feature) as f64;
                 if score < top + FUZZY_FALLBACK_LEAD {
                     continue;
@@ -5449,7 +5537,7 @@ impl Engine {
         extra.truncate(2);
         found.extend(extra);
         found.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.text.cmp(&b.text)));
-        found.truncate(self.config.max_candidates.max(1));
+        found.truncate(cfg.max_candidates.max(1));
     }
 
     fn query_once(&self, graph: &SyllableGraph, at_ms: u64, fuzzy: bool) -> Result<Vec<Candidate>> {
@@ -5463,13 +5551,15 @@ impl Engine {
         fuzzy: bool,
         max_typos_override: Option<usize>,
     ) -> Result<Vec<Candidate>> {
+        let cfg = self.config();
+        let base_lm = self.lm();
         // fuzzy 时用包装视图：精确读音之外再加上模糊音读音的词。
         let fuzzy_view;
         let lexicon: &dyn Lexicon = if fuzzy {
             fuzzy_view = FuzzyLexicon::new(
                 self.lexicon.as_ref(),
-                self.config.fuzzy_groups,
-                self.config.fuzzy_penalty,
+                cfg.fuzzy_groups,
+                cfg.fuzzy_penalty,
             );
             &fuzzy_view
         } else {
@@ -5483,7 +5573,7 @@ impl Engine {
         // 接着前文打：第一个词不在句首，不加句首分（上文搭配由排序特征 context_bigram_score 管）
         let mid_sentence = !self.context().trim().is_empty();
         let lm = LearnedLm {
-            base: self.lm.as_ref(),
+            base: base_lm.as_ref(),
             pairs: &pairs,
             start: start.as_deref(),
             at_ms,
@@ -5493,11 +5583,11 @@ impl Engine {
         let beam_cfg = if let Some(limit) = max_typos_override {
             beam_cfg_owned = BeamConfig {
                 max_typos: limit,
-                ..self.config.beam.clone()
+                ..cfg.beam.clone()
             };
             &beam_cfg_owned
         } else {
-            &self.config.beam
+            &cfg.beam
         };
         let mut paths = beam_search(graph, lexicon, &lm, beam_cfg);
         drop(pairs);
@@ -5534,7 +5624,7 @@ impl Engine {
                 .then_with(|| a.text.cmp(&b.text))
         });
         let mut deduped = exact_syllable_first(deduped);
-        deduped.truncate(self.config.max_candidates.max(1));
+        deduped.truncate(cfg.max_candidates.max(1));
         Ok(deduped)
     }
 
@@ -5549,7 +5639,7 @@ impl Engine {
     /// 比基准还顺的纠错路径记 0，不加分。
     fn nnlm_scores(&self, paths: &[BeamPath], typed: &[Option<usize>]) -> Vec<f32> {
         let mut out = vec![0.0f32; paths.len()];
-        let limit = self.config.nnlm_rerank;
+        let limit = self.config().nnlm_rerank;
         if limit == 0 || paths.len() < 2 {
             return out;
         }
@@ -5656,17 +5746,18 @@ impl Engine {
     /// 语料分词时它们被并成了一个词，这个搭配从没被计过数，模型给的是「没见过」的负分，
     /// 还不如偶然见过几次的「我腰」「我悔」。这时按见过的常用搭配算，至少给 [`MERGED_PAIR_SCORE`]。
     fn word_lm_context_score(&self, context: &str, word: &str) -> f32 {
+        let lm = self.lm();
         let mut chars: Vec<char> = context.chars().rev().take(4).collect();
         chars.reverse();
         let merged_floor = MERGED_PAIR_SCORE;
         let mut best: Option<f64> = None;
         for n in 1..=chars.len().min(4) {
             let prev: String = chars[chars.len() - n..].iter().collect();
-            if self.lm.knows_word(&prev) == Some(true) {
-                let s = self.lm.score(Some(&prev), word);
+            if lm.knows_word(&prev) == Some(true) {
+                let s = lm.score(Some(&prev), word);
                 best = Some(best.map_or(s, |b| b.max(s)));
             }
-            if self.lm.knows_word(&format!("{prev}{word}")) == Some(true) {
+            if lm.knows_word(&format!("{prev}{word}")) == Some(true) {
                 best = Some(best.map_or(merged_floor, |b| b.max(merged_floor)));
             }
         }
@@ -5683,9 +5774,10 @@ impl Engine {
         // 接着前文打时句首分本来就没加（见 run_query 的 mid_sentence），不用再减
         let mid_sentence = !self.context().trim().is_empty();
         let score = if single_word && !mid_sentence {
-            let start = self.lm.score(None, &path.words[0].text);
+            let lm = self.lm();
+            let start = lm.score(None, &path.words[0].text);
             let rank_score = self.ranker.base_score(&feature) as f64;
-            path.score - self.config.beam.lm_weight * start + rank_score
+            path.score - self.config().beam.lm_weight * start + rank_score
         } else {
             let rank_score = self.ranker.score(&feature) as f64;
             path.score + rank_score
@@ -5763,6 +5855,7 @@ impl Engine {
         // 取键要同时试「上一个词」和「上一个字」：词级 LM 用前者，
         // 字级 LM（例如从语料统计的字二元）用后者。中文上下文通常没有空格，
         // 只取 split_whitespace().last() 会把整段文本当成一个词，查不到任何 bigram。
+        let lm = self.lm();
         let (with_context, context_bigram_score) = self
             .context
             .read()
@@ -5774,7 +5867,7 @@ impl Engine {
                 if context.is_empty() {
                     return (0.0, 0.0);
                 }
-                if self.lm.knows_word(&candidate.text).is_some() {
+                if lm.knows_word(&candidate.text).is_some() {
                     return (1.0, self.word_lm_context_score(context, &candidate.text));
                 }
                 let mut best: Option<f32> = None;
@@ -5782,7 +5875,7 @@ impl Engine {
                     if prev.is_empty() {
                         return;
                     }
-                    let score = self.lm.score(Some(prev), &candidate.text) as f32;
+                    let score = lm.score(Some(prev), &candidate.text) as f32;
                     best = Some(best.map_or(score, |b: f32| b.max(score)));
                 };
                 if let Some(word) = context.split_whitespace().last() {
@@ -5899,12 +5992,13 @@ impl Engine {
         let Some(key) = learn::normalize_pick_key(raw) else {
             return;
         };
+        let traditional = self.config().traditional;
         let mut top = Vec::new();
         for c in result {
             if is_raw_candidate(c) {
                 continue;
             }
-            let plain = if self.config.traditional {
+            let plain = if traditional {
                 let joined: String = c.words.iter().map(|w| w.text.as_str()).collect();
                 if joined.is_empty() {
                     c.text.clone()
@@ -5975,12 +6069,14 @@ impl Engine {
             .filter(|c| !is_raw_candidate(c))
             .map(|c| c.features.head_word_nnlm)
             .fold(f32::INFINITY, f32::min);
-        let nnlm_enabled = self.config.nnlm_rerank > 0;
+        let nnlm_limit = self.config().nnlm_rerank;
+        let nnlm_enabled = nnlm_limit > 0;
         let nnlm_model = if nnlm_enabled {
             self.nnlm.read().ok().and_then(|m| m.clone())
         } else {
             None
         };
+        let lm = self.lm();
         let jp_pinyin: String = normalized
             .bytes()
             .map(|b| (b as char).to_string())
@@ -5999,7 +6095,7 @@ impl Engine {
                     // 仅当开启 nnlm_rerank 且该候选确因落到截断位后吃到最差 NNLM 地板分时，
                     // 才用真实 NNLM 相对分替换地板差值，不覆盖原有束搜索/词频差距也不重复计分。
                     if nnlm_enabled
-                        && idx >= self.config.nnlm_rerank
+                        && idx >= nnlm_limit
                         && min_nnlm < -0.5
                         && (cand.features.head_word_nnlm - min_nnlm).abs() < 0.05
                     {
@@ -6050,7 +6146,7 @@ impl Engine {
             let ctx_trimmed = ctx_cache
                 .get_or_insert_with(|| self.context().trim().to_string())
                 .as_str();
-            let ctx_score = if !ctx_trimmed.is_empty() && self.lm.knows_word(entry.word).is_some() {
+            let ctx_score = if !ctx_trimmed.is_empty() && lm.knows_word(entry.word).is_some() {
                 f64::from(self.word_lm_context_score(ctx_trimmed, entry.word))
             } else {
                 0.0
@@ -6137,7 +6233,7 @@ impl Engine {
                 .read()
                 .ok()
                 .and_then(|rb| rb.get(word).copied())
-                .map(|e| (1.0 + learn::decayed(e, at_ms)).ln())
+                .map(|e| learn::decayed(e, at_ms))
                 .unwrap_or(0.0)
         };
         // 选取扣除回滚惩罚后有效热度最高的多字词置顶
@@ -6188,7 +6284,7 @@ impl Engine {
                     synth.score = first.score + 0.5;
                 }
                 candidates.insert(0, synth);
-                candidates.truncate(self.config.max_candidates.max(1));
+                candidates.truncate(self.config().max_candidates.max(1));
                 make_scores_monotonic(candidates);
             }
         }
@@ -6200,13 +6296,14 @@ impl Engine {
         word: &str,
         at_ms: u64,
     ) -> Option<Candidate> {
+        let cfg = self.config();
         let is_t9 = key.bytes().all(|b| matches!(b, b'2'..=b'9'));
         let mut found_py: Option<(String, f64)> = None;
         if let Some((py, freq)) = self.lexicon.entry(word) {
             if (is_t9 && t9_matches_pinyin(key, &py))
                 || (!is_t9 && raw_matches_pinyin_abbrev(key, &py))
-                || (self.config.shuangpin
-                    && crate::shuangpin::decode(self.config.shuangpin_scheme, key)
+                || (cfg.shuangpin
+                    && crate::shuangpin::decode(cfg.shuangpin_scheme, key)
                         .iter()
                         .any(|d| raw_matches_pinyin_abbrev(&d.pinyin.replace('\'', ""), &py)))
             {
@@ -6267,7 +6364,8 @@ impl Engine {
     }
 
     /// 应用持久化退格改选纠偏（`c` 行）：在 `apply_traditional` 之前执行，直接比对词库形态；
-    /// 仅当正向净热度 `heat(wrong -> right) > heat(right -> wrong)` 时把正确词提至错词之前，支持链式纠偏。
+    /// 仅对多字词生效（自动忽略旧版遗留的单字 `c` 行，防止同音单字如「的/得/地」被永久劫持首位）；
+    /// 仅当正向净热度 `heat(wrong -> right) > heat(right -> wrong)` 且 `wrong` 净选词热度未明显反超 `right` 时提至错词之前。
     fn apply_persistent_corrections(&self, at_ms: u64, candidates: &mut Vec<Candidate>) {
         if candidates.len() < 2 {
             return;
@@ -6284,16 +6382,24 @@ impl Engine {
                 continue;
             }
             let wrong = candidates[i].text.as_str();
-            if !corr.has_wrong(wrong) {
+            if wrong.chars().count() < 2 || !corr.has_wrong(wrong) {
                 i += 1;
                 continue;
             }
+            let wrong_eff = effective_pick_heat(&candidates[i]);
             let mut best_right: Option<(usize, f64)> = None;
             for j in (i + 1)..candidates.len() {
                 if is_raw_candidate(&candidates[j]) {
                     continue;
                 }
                 let right = candidates[j].text.as_str();
+                if right.chars().count() < 2 {
+                    continue;
+                }
+                let right_eff = effective_pick_heat(&candidates[j]);
+                if wrong_eff > right_eff + 1.0 {
+                    continue;
+                }
                 let fwd = corr.heat(wrong, right, at_ms);
                 let rev = corr.heat(right, wrong, at_ms);
                 if fwd >= learn::MIN_PICK_HEAT
@@ -7181,9 +7287,11 @@ fn promote_picked(candidates: &mut Vec<Candidate>) {
     }
 }
 
-/// 扣除忽略/退格回滚惩罚后的有效选词热度：长期被跳过或退格的用户词不再死占首位。
+/// 扣除忽略/退格回滚惩罚后的有效选词热度（与 `hot_val_conf` 统一在线性衰减尺度扣除回滚计数）：
+/// 长期被跳过或退格的用户词不再死占首位。
 fn effective_pick_heat(c: &Candidate) -> f32 {
-    (c.features.history_use_count - 0.85 * c.features.user_word_rollback_score).max(0.0)
+    let raw_rollback = c.features.user_word_rollback_score.max(0.0).exp_m1();
+    (c.features.history_use_count - 0.85 * raw_rollback).max(0.0)
 }
 
 /// [`promote_picked`]：选过的单字最多提前几个。
@@ -9716,7 +9824,7 @@ mod tests {
             .expect("应当有末级单字母 那(n)");
         assert!(head < single_ni && single_ni < single_n);
         assert_eq!(long[single_n].consumed, 1);
-        assert!(long.len() <= e.config.max_candidates.max(1));
+        assert!(long.len() <= e.config().max_candidates.max(1));
     }
 
     /// 句首候选用掉的输入必须正好是它自己的拼音：带隔音符、双拼都一样。
@@ -9895,7 +10003,7 @@ mod tests {
 
         let mut off = engine(&tsv);
         off.set_max_candidates(300);
-        off.config.more_candidates = false;
+        off.config.write().unwrap().more_candidates = false;
         assert!(off.input("shi").len() < 40);
     }
 
@@ -10722,6 +10830,67 @@ mod tests {
             e.record_selection_at("骂", t);
         }
         assert_eq!(&texts("ma", 100)[..2], ["吗", "骂"]);
+    }
+
+    #[test]
+    fn single_char_backspace_reselect_and_legacy_c_line_do_not_hijack_de() {
+        let e = engine(concat!(
+            "de\t的\t486361189\n",
+            "de\t得\t1000840\n",
+            "de\t地\t412373\n",
+            "shi jie\t世界\t500000\n",
+            "shi jie\t视界\t10000\n",
+        ));
+        let now = 1_000_000_u64;
+        for i in 0..5 {
+            e.record_selection_for_input_at(Some("de"), "的", Some("de"), now + i * 1000);
+        }
+        // 1. 单字退格改选一次「的 -> 得」不应把「的」的高热度灌给「得」，也不应写入永久 c 行
+        e.record_backspace_rejection_at("de", "的", now + 10_000);
+        e.record_selection_for_input_at(Some("de"), "得", Some("de"), now + 11_000);
+        // 过了 90 秒短时退格窗口后，「de」仍应以「的」为首位
+        let after_ttl: Vec<String> = e
+            .input_at("de", now + 120_000)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(after_ttl[0], "的", "单字退格不应永久劫持首位：{after_ttl:?}");
+
+        // 2. 即使加载了旧版遗留的「c\t的\t得」和旧版 user.tsv 单字「de\t得」，首位仍保持「的」
+        let dir = std::env::temp_dir().join(format!("wowtype-de-hijack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hist_path = dir.join("history.tsv");
+        let user_path = dir.join("user.tsv");
+        std::fs::write(&hist_path, format!("c\t的\t得\t5\t{}\n", now + 120_000)).unwrap();
+        std::fs::write(&user_path, "de\t得\t500000000\n").unwrap();
+        e.load_history(&hist_path).unwrap();
+        e.load_user_dict(&user_path).unwrap();
+        let after_legacy: Vec<String> = e
+            .input_at("de", now + 130_000)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(after_legacy[0], "的", "旧版单字 c 行和 user.tsv 不应劫持首位：{after_legacy:?}");
+        std::fs::remove_dir_all(&dir).ok();
+
+        // 3. 多字词退格改选仍生效，但用户后续主动跳过新首位选回原词时立刻撤销纠偏
+        let _ = e.input_at("shijie", now + 200_000);
+        e.record_backspace_rejection_at("shijie", "世界", now + 201_000);
+        e.record_selection_for_input_at(Some("shijie"), "视界", Some("shi jie"), now + 202_000);
+        let after_corr: Vec<String> = e
+            .input_at("shijie", now + 350_000)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(after_corr[0], "视界", "多字词退格改选生效：{after_corr:?}");
+        // 用户跳过首位「视界」主动选回「世界」
+        e.record_selection_for_input_at(Some("shijie"), "世界", Some("shi jie"), now + 351_000);
+        let after_revert: Vec<String> = e
+            .input_at("shijie", now + 352_000)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(after_revert[0], "世界", "主动选回原词后撤销旧纠偏：{after_revert:?}");
     }
 
     #[test]
@@ -11959,5 +12128,67 @@ mod peer_learning {
         }
         e5.record_selection_for_input_at(Some("xzy"), "先这样", Some("x z y"), t0 + 5000);
         assert_eq!(e5.input_at("xzy", t0 + 6000)[0].text, "先这样");
+    }
+
+    fn make_engine(tsv: &str) -> Engine {
+        let lex = lexicon::MemoryLexicon::from_tsv_str(tsv).unwrap();
+        Engine::new(Arc::new(lex), Arc::new(lm::BigramLm::new()))
+    }
+
+    #[test]
+    fn skipping_unlearned_high_freq_single_char_does_not_write_rollback() {
+        let e = make_engine("de\t的\t486361189\nde\t得\t1000840\n");
+        let now = 2_000_000_u64;
+        // 首次输入 de，快照首位是未学过的「的」；用户直接改选「得」
+        let cands = e.input_at("de", now);
+        assert_eq!(cands[0].text, "的");
+        e.record_selection_for_input_at(Some("de"), "得", Some("de"), now + 1000);
+
+        // 不在 history 中的高频单字「的」不应被写入 r 惩罚
+        let rb = e.rollbacks.read().unwrap();
+        assert!(
+            !rb.contains_key("的"),
+            "单次跳过未学过的单字「的」不得写 rollbacks: {:?}",
+            *rb
+        );
+    }
+
+    #[test]
+    fn sensitive_input_and_t9_skip_snapshot_and_last_words() {
+        let e = make_engine("ni hao\t你好\t900000\nshi jie\t世界\t800000\n");
+        // 先跑一次普通输入填充 last_words
+        let _ = e.try_input("nihao").unwrap();
+        assert!(e.last_words.read().unwrap().contains_key("你好"));
+        e.clear_query_snapshot();
+
+        // 敏感普通输入与敏感 T9 输入不应写入 last_query_snapshot，也不应写入新词到 last_words
+        let _ = e.try_input_sensitive("shijie").unwrap();
+        assert!(e.last_query_snapshot.read().unwrap().is_none());
+        assert!(!e.last_words.read().unwrap().contains_key("世界"));
+
+        let _ = e.try_t9_input_sensitive("744543").unwrap();
+        assert!(e.last_query_snapshot.read().unwrap().is_none());
+        assert!(!e.last_words.read().unwrap().contains_key("世界"));
+    }
+
+    #[test]
+    fn engine_setters_are_thread_safe_via_shared_ref() {
+        let e = Arc::new(make_engine("zhong guo\t中国\t900000\nzong guo\t总过\t100\n"));
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let eng = Arc::clone(&e);
+                std::thread::spawn(move || {
+                    for step in 0..20 {
+                        eng.set_fuzzy((i + step) % 2 == 0);
+                        eng.set_max_candidates(5 + (step % 5));
+                        eng.set_beam_size(8 + (step % 4));
+                        let _ = eng.input("zongguo");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

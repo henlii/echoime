@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 
@@ -60,6 +60,10 @@ struct State {
     y: Vec<f32>,  // [D]
     lse: f32,
     top: Vec<(char, f32)>,
+}
+
+struct CacheEntry {
+    state: Arc<State>,
     used: u64,
 }
 
@@ -80,7 +84,7 @@ pub struct Nnlm {
 
 #[derive(Default)]
 struct Cache {
-    states: HashMap<Vec<u32>, State>,
+    states: HashMap<Vec<u32>, CacheEntry>,
     clock: u64,
 }
 
@@ -99,9 +103,10 @@ impl Nnlm {
             bail!("不是 nlrgpt2_nnlm.bin（文件头不对）");
         }
         let tfl_len = u32_at(data, 1)? as usize;
-        let tfl = data.get(5..5 + tfl_len).context("TFLite 段越界")?;
+        let tfl_end = 5usize.checked_add(tfl_len).context("TFLite 段长度溢出")?;
+        let tfl = data.get(5..tfl_end).context("TFLite 段越界")?;
         let mut tensors = read_tflite_tensors(tfl)?;
-        let vocab = read_vocab(data, 5 + tfl_len)?;
+        let vocab = read_vocab(data, tfl_end)?;
 
         const P: &str = "tfgpt2lm_head_custom_model/transformer/";
         // 词表大小从 wte 的长度推出来
@@ -113,6 +118,9 @@ impl Nnlm {
         let wte = tensors.remove(&wte_key).unwrap().1;
         if wte.len() % D != 0 {
             bail!("wte 长度 {} 不是 {D} 的倍数", wte.len());
+        }
+        if wte.iter().any(|v| !v.is_finite()) {
+            bail!("wte 权重里有非有限数");
         }
         let vocab_size = wte.len() / D;
         if vocab_size < 1000 || vocab.values().any(|&id| id as usize >= vocab_size) {
@@ -128,8 +136,15 @@ impl Nnlm {
                 bail!("找不到唯一的权重 {pattern:?}（命中 {}）", hits.len());
             }
             let (got_shape, values) = tensors.remove(&hits[0]).unwrap();
-            if values.len() != shape.iter().product::<usize>() {
+            let expected = shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .context("权重形状溢出")?;
+            if values.len() != expected {
                 bail!("权重 {pattern:?} 形状 {got_shape:?}，期望 {shape:?}");
+            }
+            if values.iter().any(|v| !v.is_finite()) {
+                bail!("权重 {pattern:?} 里有非有限数");
             }
             Ok(values)
         };
@@ -180,17 +195,22 @@ impl Nnlm {
             bail!("WTNN 版本 {version} 不认识");
         }
         let meta_len = u32_at(data, 8)? as usize;
-        let meta = data
-            .get(12..12 + meta_len)
-            .context("WTNN 说明越界")?;
+        let meta_end = 12usize.checked_add(meta_len).context("WTNN 说明长度溢出")?;
+        let meta = data.get(12..meta_end).context("WTNN 说明越界")?;
         let meta = std::str::from_utf8(meta).ok().map(str::to_owned);
-        let mut at = 12 + meta_len;
+        let mut at = meta_end;
         let vocab_size = u32_at(data, at)? as usize;
-        let n = u32_at(data, at + 4)? as usize;
+        let n_at = at.checked_add(4).context("WTNN 越界")?;
+        let n = u32_at(data, n_at)? as usize;
         if !(1000..65536).contains(&vocab_size) || n > vocab_size {
             bail!("WTNN 词表大小不对（{vocab_size}，{n} 个字）");
         }
-        at += 8;
+        at = at.checked_add(8).context("WTNN 越界")?;
+        let vocab_bytes = n.checked_mul(8).context("WTNN 字表长度溢出")?;
+        let vocab_end = at.checked_add(vocab_bytes).context("WTNN 字表越界")?;
+        if vocab_end > data.len() {
+            bail!("WTNN 字表不完整");
+        }
         let mut vocab = HashMap::with_capacity(n);
         for _ in 0..n {
             let cp = u32_at(data, at)?;
@@ -204,14 +224,20 @@ impl Nnlm {
             }
         }
         let mut take = |len: usize| -> Result<Vec<f32>> {
-            let bytes = data.get(at..at + 2 * len).context("WTNN 权重不完整")?;
-            at += 2 * len;
-            Ok(bytes
+            let nbytes = len.checked_mul(2).context("WTNN 权重长度溢出")?;
+            let end = at.checked_add(nbytes).context("WTNN 权重越界")?;
+            let bytes = data.get(at..end).context("WTNN 权重不完整")?;
+            at = end;
+            let vals: Vec<f32> = bytes
                 .chunks_exact(2)
                 .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
-                .collect())
+                .collect();
+            if vals.iter().any(|v| !v.is_finite()) {
+                bail!("WTNN 权重里有非有限数");
+            }
+            Ok(vals)
         };
-        let wte = take(vocab_size * D)?;
+        let wte = take(vocab_size.checked_mul(D).context("WTNN wte 溢出")?)?;
         let wpe = take(MAX_POS * D)?;
         let mut layers = Vec::with_capacity(LAYERS);
         for _ in 0..LAYERS {
@@ -232,9 +258,6 @@ impl Nnlm {
         }
         let lnf_g = take(D)?;
         let lnf_b = take(D)?;
-        if [&wte, &wpe, &lnf_g].iter().any(|w| w.iter().any(|v| !v.is_finite())) {
-            bail!("WTNN 权重里有非有限数");
-        }
         let id_to_char = build_id_to_char(&vocab, vocab_size);
         Ok(Self {
             vocab,
@@ -411,19 +434,17 @@ impl Nnlm {
         if seqs.is_empty() {
             return out;
         }
-        let Ok(mut cache) = self.cache.lock() else {
-            return out;
-        };
-        cache.clock += 1;
         let all: Vec<&[u32]> = seqs.iter().map(|(_, s)| s.as_slice()).collect();
-        self.ensure_many(&mut cache, &all);
+        let states = self.ensure_many_states(&all);
         for (idx, seq) in &seqs {
             let (out_i, cand_len, ref toks) = combined[*idx];
             let base = seq.len() + 1 - toks.len();
             let mut left_sum = 0.0f64;
             let mut right_sum = 0.0f64;
             for (j, &tok) in toks.iter().enumerate() {
-                let state = cache.states.get(&seq[..base + j]).expect("刚算过");
+                let Some(state) = states.get(&seq[..base + j]) else {
+                    continue;
+                };
                 let lp = (self.logit(tok, &state.y) - state.lse) as f64;
                 if j < cand_len {
                     left_sum += lp;
@@ -432,9 +453,6 @@ impl Nnlm {
                 }
             }
             out[out_i] = (left_sum, right_sum);
-        }
-        if cache.states.len() > CACHE_CAP {
-            cache.evict();
         }
         out
     }
@@ -481,26 +499,34 @@ impl Nnlm {
         if seqs.is_empty() {
             return out;
         }
-        let Ok(mut cache) = self.cache.lock() else {
-            return out;
-        };
-        cache.clock += 1;
         let all: Vec<&[u32]> = seqs.iter().map(|(_, s)| s.as_slice()).collect();
-        self.ensure_many(&mut cache, &all);
+        let states = self.ensure_many_states(&all);
         for (i, seq) in &seqs {
             let tokens = texts[*i];
             let base = seq.len() + 1 - tokens.len();
             let mut total = 0.0f64;
             for (j, &tok) in tokens.iter().enumerate() {
-                let state = cache.states.get(&seq[..base + j]).expect("刚算过");
+                let Some(state) = states.get(&seq[..base + j]) else {
+                    continue;
+                };
                 total += (self.logit(tok, &state.y) - state.lse) as f64;
             }
             out[*i] = total;
         }
-        if cache.states.len() > CACHE_CAP {
-            cache.evict();
-        }
         out
+    }
+
+    /// 短持锁单前缀快速命中查询；未命中时返回 None，由调用方在锁外前向补齐。
+    fn lookup_cached_state(&self, prefix: &[u32]) -> Option<Arc<State>> {
+        let mut cache = self.cache.lock().ok()?;
+        let clock = cache.clock + 1;
+        let state = {
+            let entry = cache.states.get_mut(prefix)?;
+            entry.used = clock;
+            Arc::clone(&entry.state)
+        };
+        cache.clock = clock;
+        Some(state)
     }
 
     /// 接在 prefix 后面、下一个字是 ch 的 log 概率（只算一步，同一个前缀算过就是查表）。
@@ -509,19 +535,17 @@ impl Nnlm {
         if prefix.is_empty() || prefix.len() >= MAX_POS {
             return 0.0;
         }
-        let Ok(mut cache) = self.cache.lock() else {
-            return 0.0;
+        let state = match self.lookup_cached_state(prefix) {
+            Some(s) => s,
+            None => {
+                let states = self.ensure_many_states(&[prefix]);
+                let Some(s) = states.get(prefix) else {
+                    return 0.0;
+                };
+                Arc::clone(s)
+            }
         };
-        cache.clock += 1;
-        self.ensure(&mut cache, prefix);
-        let Some(state) = cache.states.get(prefix) else {
-            return 0.0;
-        };
-        let lp = self.logit(self.token(ch), &state.y) - state.lse;
-        if cache.states.len() > CACHE_CAP {
-            cache.evict();
-        }
-        lp
+        self.logit(self.token(ch), &state.y) - state.lse
     }
 
     /// 下一个字的 log 概率分布里最大的几个。
@@ -529,20 +553,17 @@ impl Nnlm {
         if prefix.is_empty() || prefix.len() >= MAX_POS || k == 0 {
             return Vec::new();
         }
-        let Ok(mut cache) = self.cache.lock() else {
-            return Vec::new();
+        let state = match self.lookup_cached_state(prefix) {
+            Some(s) => s,
+            None => {
+                let states = self.ensure_many_states(&[prefix]);
+                let Some(s) = states.get(prefix) else {
+                    return Vec::new();
+                };
+                Arc::clone(s)
+            }
         };
-        cache.clock += 1;
-        self.ensure(&mut cache, prefix);
-        let res = cache
-            .states
-            .get(prefix)
-            .map(|state| self.top_from_state(state, k))
-            .unwrap_or_default();
-        if cache.states.len() > CACHE_CAP {
-            cache.evict();
-        }
-        res
+        self.top_from_state(&state, k)
     }
 
     /// 批量查询多个前缀的下一字 Top-K：同长度前缀共享一次前向与权重读取，并直接复用缓存的 `state.top`。
@@ -560,19 +581,12 @@ impl Nnlm {
         if valid.is_empty() {
             return out;
         }
-        let Ok(mut cache) = self.cache.lock() else {
-            return out;
-        };
-        cache.clock += 1;
         let all: Vec<&[u32]> = valid.iter().map(|(_, p)| *p).collect();
-        self.ensure_many(&mut cache, &all);
+        let states = self.ensure_many_states(&all);
         for (i, prefix) in valid {
-            if let Some(state) = cache.states.get(prefix) {
+            if let Some(state) = states.get(prefix) {
                 out[i] = self.top_from_state(state, k);
             }
-        }
-        if cache.states.len() > CACHE_CAP {
-            cache.evict();
         }
         out
     }
@@ -600,41 +614,48 @@ impl Nnlm {
         dot(&self.wte[t * D..(t + 1) * D], y)
     }
 
-    /// 保证 seq 和它所有前缀的状态都在缓存里。
-    fn ensure(&self, cache: &mut Cache, seq: &[u32]) {
-        self.ensure_many(cache, &[seq]);
-    }
-
-    /// 保证每个 seq 和它们所有前缀的状态都在缓存里。缺的按长度一层一层补，同一层的一起算（[`Nnlm::step_many`]）。
-    fn ensure_many(&self, cache: &mut Cache, seqs: &[&[u32]]) {
-        let clock = cache.clock;
+    /// 保证每个 seq 和它们所有前缀的状态都在返回表与缓存里：
+    /// 先短持锁批量拉取已命中前缀的 `Arc<State>`，在锁外分层前向计算缺失前缀（[`Nnlm::step_many`]），
+    /// 最后短持锁回写缓存并按需淘汰，避免重前向阻塞其他线程。
+    fn ensure_many_states(&self, seqs: &[&[u32]]) -> HashMap<Vec<u32>, Arc<State>> {
+        let mut local: HashMap<Vec<u32>, Arc<State>> = HashMap::new();
         // 要算的前缀：(长度, 属于哪个 seq)，同样的前缀只算一次
         let mut todo: Vec<(usize, usize)> = Vec::new();
-        for (n, seq) in seqs.iter().enumerate() {
-            let mut have = seq.len();
-            while have > 0 {
-                if let Some(s) = cache.states.get_mut(&seq[..have]) {
-                    s.used = clock;
-                    break;
+        {
+            let Ok(mut cache) = self.cache.lock() else {
+                return local;
+            };
+            cache.clock += 1;
+            let clock = cache.clock;
+            for (n, seq) in seqs.iter().enumerate() {
+                let mut have = 0usize;
+                for end in 1..=seq.len() {
+                    let prefix = &seq[..end];
+                    if let Some(entry) = cache.states.get_mut(prefix) {
+                        entry.used = clock;
+                        local
+                            .entry(prefix.to_vec())
+                            .or_insert_with(|| Arc::clone(&entry.state));
+                        have = end;
+                    } else {
+                        break;
+                    }
                 }
-                have -= 1;
-            }
-            // 前面的状态也标成刚用过，免得马上被清掉
-            for i in 1..have {
-                if let Some(s) = cache.states.get_mut(&seq[..i]) {
-                    s.used = clock;
-                }
-            }
-            for end in (have + 1)..=seq.len() {
-                let dup = todo
-                    .iter()
-                    .any(|&(e, m)| e == end && seqs[m][..end] == seq[..end]);
-                if !dup {
-                    todo.push((end, n));
+                for end in (have + 1)..=seq.len() {
+                    let dup = todo
+                        .iter()
+                        .any(|&(e, m)| e == end && seqs[m][..end] == seq[..end]);
+                    if !dup {
+                        todo.push((end, n));
+                    }
                 }
             }
         }
+        if todo.is_empty() {
+            return local;
+        }
         todo.sort_by_key(|&(end, n)| (end, n));
+        let mut computed: Vec<(Vec<u32>, Arc<State>)> = Vec::with_capacity(todo.len());
         let mut at = 0;
         while at < todo.len() {
             let end = todo[at].0;
@@ -647,30 +668,46 @@ impl Nnlm {
                     .map(|&(end, n)| {
                         let seq = seqs[n];
                         let past = (1..end)
-                            .map(|i| cache.states.get(&seq[..i]).expect("前缀已算"))
+                            .map(|i| local.get(&seq[..i]).expect("前缀已算").as_ref())
                             .collect();
                         (seq[end - 1], past)
                     })
                     .collect();
-                self.step_many(&items, end - 1, clock)
+                self.step_many(&items, end - 1)
             };
             for (&(end, n), state) in batch.iter().zip(states) {
-                cache.states.insert(seqs[n][..end].to_vec(), state);
+                let key = seqs[n][..end].to_vec();
+                let arc = Arc::new(state);
+                local.insert(key.clone(), Arc::clone(&arc));
+                computed.push((key, arc));
             }
         }
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clock += 1;
+            let clock = cache.clock;
+            for (key, state) in computed {
+                cache
+                    .states
+                    .insert(key, CacheEntry { state, used: clock });
+            }
+            if cache.states.len() > CACHE_CAP {
+                cache.evict();
+            }
+        }
+        local
     }
 
     /// 同一个位置 `pos` 上的几步前向（每步：这个字、它前面各字的状态）一起算。
     ///
     /// 每步的每个数和单独算时完全一样（同样的运算、同样的先后），只是矩阵乘时每行权重读一次、
     /// 给这几步各乘一遍：权重十几 MB，一步一步算时每步都要从内存里重新读一遍。
-    fn step_many(&self, items: &[(u32, Vec<&State>)], pos: usize, clock: u64) -> Vec<State> {
+    fn step_many(&self, items: &[(u32, Vec<&State>)], pos: usize) -> Vec<State> {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx") {
             // SAFETY: 刚查过这台机器支持 AVX
-            return unsafe { self.step_many_avx(items, pos, clock) };
+            return unsafe { self.step_many_avx(items, pos) };
         }
-        self.step_many_impl(items, pos, clock)
+        self.step_many_impl(items, pos)
     }
 
     /// 同 [`Nnlm::step_many_impl`]，按 AVX 编译：点积的 8 路累加正好是一个 256 位寄存器，一次乘、一次加，
@@ -678,12 +715,12 @@ impl Nnlm {
     /// 并成 FMA），算出来一位不差。
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx")]
-    unsafe fn step_many_avx(&self, items: &[(u32, Vec<&State>)], pos: usize, clock: u64) -> Vec<State> {
-        self.step_many_impl(items, pos, clock)
+    unsafe fn step_many_avx(&self, items: &[(u32, Vec<&State>)], pos: usize) -> Vec<State> {
+        self.step_many_impl(items, pos)
     }
 
     #[inline(always)]
-    fn step_many_impl(&self, items: &[(u32, Vec<&State>)], pos: usize, clock: u64) -> Vec<State> {
+    fn step_many_impl(&self, items: &[(u32, Vec<&State>)], pos: usize) -> Vec<State> {
         let k = items.len();
         let mut x: Vec<Vec<f32>> = items
             .iter()
@@ -751,13 +788,7 @@ impl Nnlm {
                 let sum: f32 = logits[b].iter().map(|v| (v - max[b]).exp()).sum();
                 let lse = max[b] + sum.ln();
                 let top = extract_top_k(&logits[b], lse, &self.id_to_char, TOP_CACHE_K);
-                State {
-                    kv,
-                    y,
-                    lse,
-                    top,
-                    used: clock,
-                }
+                State { kv, y, lse, top }
             })
             .collect()
     }
@@ -973,12 +1004,14 @@ fn f16_to_f32(h: u16) -> f32 {
 }
 
 fn u32_at(d: &[u8], at: usize) -> Result<u32> {
-    let b = d.get(at..at + 4).context("越界")?;
+    let end = at.checked_add(4).context("越界")?;
+    let b = d.get(at..end).context("越界")?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 fn u16_at(d: &[u8], at: usize) -> Result<u16> {
-    let b = d.get(at..at + 2).context("越界")?;
+    let end = at.checked_add(2).context("越界")?;
+    let b = d.get(at..end).context("越界")?;
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
@@ -989,8 +1022,9 @@ fn u16_at(d: &[u8], at: usize) -> Result<u16> {
 /// `14 01 <u16 码位> <u16 编号>`；`<s>` 这类特殊符号的值是别的格式，跳过（编号是约定好的）。
 fn read_vocab(data: &[u8], from: usize) -> Result<HashMap<char, u32>> {
     let mut at = from;
+    let max_scan = from.saturating_add(4096);
     let table = loop {
-        if at + 12 > data.len() || at > from + 4096 {
+        if at.checked_add(12).is_none_or(|e| e > data.len()) || at > max_scan {
             bail!("找不到字表");
         }
         let flags = u32_at(data, at)?;
@@ -1000,20 +1034,38 @@ fn read_vocab(data: &[u8], from: usize) -> Result<HashMap<char, u32>> {
         }
         at += 1;
     };
-    let buckets = u32_at(data, table + 4)? as usize;
+    let buckets = u32_at(data, table.checked_add(4).context("字表越界")?)? as usize;
+    let header_end = buckets
+        .checked_mul(4)
+        .and_then(|b| table.checked_add(8).and_then(|h| h.checked_add(b)))
+        .context("字表桶表溢出")?;
+    if header_end > data.len() {
+        bail!("字表桶表越界");
+    }
     let mut vocab = HashMap::new();
     for b in 0..buckets {
         let off = u32_at(data, table + 8 + 4 * b)? as usize;
-        let base = table + off;
+        let base = table.checked_add(off).context("字表桶偏移溢出")?;
         let n = u32_at(data, base)? as usize;
-        let ends = base + 4 + 4 * n;
-        let values = ends + 2 * n;
+        let hash_bytes = n.checked_mul(4).context("字表桶溢出")?;
+        let ends = base
+            .checked_add(4)
+            .and_then(|v| v.checked_add(hash_bytes))
+            .context("字表桶溢出")?;
+        let end_bytes = n.checked_mul(2).context("字表桶溢出")?;
+        let values = ends.checked_add(end_bytes).context("字表桶溢出")?;
+        if values > data.len() {
+            bail!("字表桶越界");
+        }
         let mut prev = 0usize;
         for i in 0..n {
             let end = u16_at(data, ends + 2 * i)? as usize;
-            let v = data
-                .get(values + prev..values + end)
-                .context("字表值越界")?;
+            if end < prev {
+                bail!("字表值偏移倒退");
+            }
+            let v_start = values.checked_add(prev).context("字表值越界")?;
+            let v_end = values.checked_add(end).context("字表值越界")?;
+            let v = data.get(v_start..v_end).context("字表值越界")?;
             prev = end;
             let (cp, id) = match v {
                 [0x04, 0x01, a, b, id] => (u16::from_le_bytes([*a, *b]) as u32, *id as u32),
@@ -1047,17 +1099,37 @@ impl<'a> Fb<'a> {
     /// 表的第 field 个字段的位置（没有这个字段返回 None）。
     fn field(&self, table: usize, field: usize) -> Result<Option<usize>> {
         let soff = self.u32(table)? as i32;
-        let vt = (table as i64 - soff as i64) as usize;
+        let vt_i64 = i64::try_from(table)
+            .ok()
+            .and_then(|t| t.checked_sub(i64::from(soff)))
+            .context("FlatBuffers vtable 越界")?;
+        let vt = usize::try_from(vt_i64).context("FlatBuffers vtable 越界")?;
         let vt_len = u16_at(self.d, vt)? as usize;
-        let slot = 4 + 2 * field;
-        if slot + 2 > vt_len {
+        let slot = field
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(4))
+            .context("FlatBuffers 字段溢出")?;
+        if slot.checked_add(2).is_none_or(|end| end > vt_len) {
             return Ok(None);
         }
-        let off = u16_at(self.d, vt + slot)? as usize;
-        Ok((off != 0).then_some(table + off))
+        let off = u16_at(self.d, vt.checked_add(slot).context("越界")?)? as usize;
+        if off == 0 {
+            return Ok(None);
+        }
+        let pos = table.checked_add(off).context("FlatBuffers 字段越界")?;
+        if pos >= self.d.len() {
+            bail!("FlatBuffers 字段越界");
+        }
+        Ok(Some(pos))
     }
     fn deref(&self, at: usize) -> Result<usize> {
-        Ok(at + self.u32(at)? as usize)
+        let target = at
+            .checked_add(self.u32(at)? as usize)
+            .context("FlatBuffers 指针溢出")?;
+        if target >= self.d.len() {
+            bail!("FlatBuffers 指针越界");
+        }
+        Ok(target)
     }
     fn table_field(&self, table: usize, field: usize) -> Result<Option<usize>> {
         match self.field(table, field)? {
@@ -1068,7 +1140,14 @@ impl<'a> Fb<'a> {
     /// 向量：(元素起点, 长度)。
     fn vector(&self, table: usize, field: usize) -> Result<Option<(usize, usize)>> {
         match self.table_field(table, field)? {
-            Some(v) => Ok(Some((v + 4, self.u32(v)? as usize))),
+            Some(v) => {
+                let start = v.checked_add(4).context("FlatBuffers 向量溢出")?;
+                let len = self.u32(v)? as usize;
+                if start > self.d.len() {
+                    bail!("FlatBuffers 向量越界");
+                }
+                Ok(Some((start, len)))
+            }
             None => Ok(None),
         }
     }
@@ -1083,8 +1162,22 @@ fn read_tflite_tensors(d: &[u8]) -> Result<HashMap<String, (Vec<usize>, Vec<f32>
     if n_sub == 0 {
         bail!("subgraphs 为空");
     }
+    n_sub
+        .checked_mul(4)
+        .and_then(|b| subgraphs.checked_add(b))
+        .filter(|&e| e <= d.len())
+        .context("subgraphs 越界")?;
+    n_buf
+        .checked_mul(4)
+        .and_then(|b| buffers.checked_add(b))
+        .filter(|&e| e <= d.len())
+        .context("buffers 越界")?;
     let sub = fb.deref(subgraphs)?;
     let (tensors, n_t) = fb.vector(sub, 0)?.context("没有 tensors")?;
+    n_t.checked_mul(4)
+        .and_then(|b| tensors.checked_add(b))
+        .filter(|&e| e <= d.len())
+        .context("tensors 越界")?;
     let mut out = HashMap::new();
     for i in 0..n_t {
         let t = fb.deref(tensors + 4 * i)?;
@@ -1113,17 +1206,26 @@ fn read_tflite_tensors(d: &[u8]) -> Result<HashMap<String, (Vec<usize>, Vec<f32>
         let name = match fb.table_field(t, 3)? {
             Some(s) => {
                 let n = fb.u32(s)? as usize;
-                String::from_utf8_lossy(d.get(s + 4..s + 4 + n).context("越界")?).into_owned()
+                let s_start = s.checked_add(4).context("越界")?;
+                let s_end = s_start.checked_add(n).context("越界")?;
+                String::from_utf8_lossy(d.get(s_start..s_end).context("越界")?).into_owned()
             }
             None => continue,
         };
         let shape = match fb.vector(t, 0)? {
-            Some((at, n)) => (0..n)
-                .map(|j| fb.u32(at + 4 * j).map(|v| v as usize))
-                .collect::<Result<Vec<_>>>()?,
+            Some((at, n)) => {
+                n.checked_mul(4)
+                    .and_then(|b| at.checked_add(b))
+                    .filter(|&e| e <= d.len())
+                    .context("shape 越界")?;
+                (0..n)
+                    .map(|j| fb.u32(at + 4 * j).map(|v| v as usize))
+                    .collect::<Result<Vec<_>>>()?
+            }
             None => Vec::new(),
         };
-        let bytes = d.get(data_at..data_at + len).context("张量数据越界")?;
+        let data_end = data_at.checked_add(len).context("张量数据越界")?;
+        let bytes = d.get(data_at..data_end).context("张量数据越界")?;
         let values: Vec<f32> = bytes
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -1344,6 +1446,57 @@ mod tests {
             let m_single = Nnlm::from_bytes(&blob).unwrap();
             let single = m_single.top_next(p, 4);
             assert_eq!(batched[i], single);
+        }
+    }
+
+    #[test]
+    fn rejects_corrupted_wtnn_and_non_finite_layer_weights() {
+        let blob = random_wtnn();
+        // 1. 末尾 lnf_b 放 NaN -> 拒绝
+        let mut bad_lnf_b = blob.clone();
+        let len = bad_lnf_b.len();
+        bad_lnf_b[len - 2..len].copy_from_slice(&0x7e00u16.to_le_bytes()); // f16 NaN
+        assert!(Nnlm::from_bytes(&bad_lnf_b).is_err());
+
+        // 2. 中间层权重放 +Inf -> 拒绝
+        let mut bad_layer = blob.clone();
+        let mid = (len / 2) & !1;
+        bad_layer[mid..mid + 2].copy_from_slice(&0x7c00u16.to_le_bytes()); // f16 +Inf
+        assert!(Nnlm::from_bytes(&bad_layer).is_err());
+
+        // 3. meta_len 溢出（u32::MAX）-> 不 panic，返回 Err
+        let mut bad_meta = blob[..32].to_vec();
+        bad_meta[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Nnlm::from_bytes(&bad_meta).is_err());
+
+        // 4. 畸形 TFLite 头（tfl_len = u32::MAX）-> 不 panic，返回 Err
+        let mut bad_tfl = vec![0u8; 32];
+        bad_tfl[0] = 1;
+        bad_tfl[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Nnlm::from_bytes(&bad_tfl).is_err());
+    }
+
+    #[test]
+    fn concurrent_scoring_matches_single_threaded() {
+        let blob = random_wtnn();
+        let expected_model = Nnlm::from_bytes(&blob).unwrap();
+        let ctx = expected_model.context_tokens("我说");
+        let expected = expected_model.score_many(&ctx, &["你好", "你好我说", "说说"]);
+
+        let shared = Arc::new(Nnlm::from_bytes(&blob).unwrap());
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let m = Arc::clone(&shared);
+                let c = ctx.clone();
+                std::thread::spawn(move || m.score_many(&c, &["你好", "你好我说", "说说"]))
+            })
+            .collect();
+        for h in handles {
+            let got = h.join().unwrap();
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
         }
     }
 }

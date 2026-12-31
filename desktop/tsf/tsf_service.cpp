@@ -77,6 +77,98 @@ static bool IsRangeCovered(TfEditCookie ec, ITfRange* test_range, ITfRange* cove
   return true;
 }
 
+static bool IsHighSurrogate(WCHAR c) {
+  return c >= 0xD800 && c <= 0xDBFF;
+}
+
+static bool IsLowSurrogate(WCHAR c) {
+  return c >= 0xDC00 && c <= 0xDFFF;
+}
+
+static bool IsModifierKeycode(int32_t kc) {
+  return kc >= 0xffe1 && kc <= 0xffee;
+}
+
+static bool IsExpectedNumericPunctPair(WCHAR existing, WCHAR replacement_first) {
+  return (existing == 0xFF1A && replacement_first == L':') ||
+         (existing == 0x3002 && replacement_first == L'.') ||
+         (existing == 0xFF0C && replacement_first == L',') ||
+         (existing == 0xFF5E && replacement_first == L'~');
+}
+
+static bool IsKnownClosingPairPunct(WCHAR ch) {
+  switch (ch) {
+    case 0xFF09:  // ）
+    case 0x3011:  // 】
+    case 0x300B:  // 》
+    case 0x300D:  // 」
+    case 0x300F:  // 』
+    case 0x201D:  // ”
+    case 0x2019:  // ’
+    case 0x3009:  // 〉
+    case L'"':
+    case L'\'':
+    case L')':
+    case L']':
+    case L'}':
+    case L'>':
+      return true;
+    default:
+      return false;
+  }
+}
+
+static std::wstring TrailingUtf16Char(const std::wstring& s) {
+  if (s.empty()) return {};
+  if (s.size() >= 2 && IsLowSurrogate(s[s.size() - 1]) && IsHighSurrogate(s[s.size() - 2])) {
+    return s.substr(s.size() - 2, 2);
+  }
+  return s.substr(s.size() - 1, 1);
+}
+
+static bool IsInputScopePrivate(TfEditCookie ec, ITfContext* ctx, ITfRange* range) {
+  if (!ctx || !range) return false;
+  ComPtr<ITfReadOnlyProperty> ro_prop;
+  if (FAILED(ctx->GetAppProperty(kEchoPropInputScope, ro_prop.Put())) || !ro_prop) {
+    ComPtr<ITfProperty> prop;
+    if (SUCCEEDED(ctx->GetProperty(kEchoPropInputScope, prop.Put())) && prop) {
+      ro_prop = prop.Get();
+    }
+  }
+  if (!ro_prop) return false;
+
+  VARIANT var;
+  VariantInit(&var);
+  HRESULT hr = ro_prop->GetValue(ec, range, &var);
+  if (hr != S_OK) {
+    VariantClear(&var);
+    return false;
+  }
+  bool is_private = false;
+  if (var.vt == VT_UNKNOWN && var.punkVal != nullptr) {
+    ComPtr<ITfInputScope> scope;
+    if (SUCCEEDED(var.punkVal->QueryInterface(kEchoIidTfInputScope,
+                                              reinterpret_cast<void**>(scope.Put()))) &&
+        scope) {
+      InputScope* scopes = nullptr;
+      UINT count = 0;
+      if (SUCCEEDED(scope->GetInputScopes(&scopes, &count)) && scopes) {
+        for (UINT i = 0; i < count; ++i) {
+          if (scopes[i] == IS_PASSWORD || scopes[i] == IS_PRIVATE ||
+              scopes[i] == IS_NUMERIC_PASSWORD || scopes[i] == IS_ALPHANUMERIC_PIN ||
+              scopes[i] == IS_ALPHANUMERIC_PIN_SET) {
+            is_private = true;
+            break;
+          }
+        }
+        CoTaskMemFree(scopes);
+      }
+    }
+  }
+  VariantClear(&var);
+  return is_private;
+}
+
 }  // namespace
 
 EchoImeTsf::EchoImeTsf() {
@@ -138,9 +230,23 @@ STDMETHODIMP EchoImeTsf::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClientI
   return ActivateEx(pThreadMgr, tfClientId, 0);
 }
 
+void EchoImeTsf::ResetPendingTestKeys() {
+  test_key_down_ = {};
+  test_key_up_ = {};
+}
+
 STDMETHODIMP EchoImeTsf::ActivateEx(ITfThreadMgr* pThreadMgr, TfClientId tfClientId, DWORD) {
+  if (!pThreadMgr) return E_INVALIDARG;
+  if (thread_mgr_) {
+    Deactivate();
+  }
   thread_mgr_ = pThreadMgr;
   client_id_ = tfClientId;
+  ResetPendingTestKeys();
+  cached_left_ctx_.clear();
+  cached_right_ctx_.clear();
+  has_cached_surrounding_ = false;
+  cached_is_private_input_ = false;
 
   if (!InitThreadMgrSinks() || !InitKeyEventSink()) {
     Deactivate();
@@ -162,6 +268,14 @@ STDMETHODIMP EchoImeTsf::ActivateEx(ITfThreadMgr* pThreadMgr, TfClientId tfClien
 }
 
 STDMETHODIMP EchoImeTsf::Deactivate() {
+  ResetPendingTestKeys();
+  cached_left_ctx_.clear();
+  cached_right_ctx_.clear();
+  has_cached_surrounding_ = false;
+  cached_is_private_input_ = false;
+  if (composition_) {
+    AbortComposition(text_edit_ctx_.Get());
+  }
   ipc_.FocusOut();
   ipc_.EndSession();
   InitTextEditSink(nullptr);
@@ -257,10 +371,19 @@ bool EchoImeTsf::InitDisplayAttributeAtom() {
 STDMETHODIMP EchoImeTsf::OnInitDocumentMgr(ITfDocumentMgr*) { return S_OK; }
 STDMETHODIMP EchoImeTsf::OnUninitDocumentMgr(ITfDocumentMgr*) { return S_OK; }
 
-STDMETHODIMP EchoImeTsf::OnSetFocus(ITfDocumentMgr* pDocMgrFocus, ITfDocumentMgr*) {
+STDMETHODIMP EchoImeTsf::OnSetFocus(ITfDocumentMgr* pDocMgrFocus, ITfDocumentMgr* pDocMgrPrevFocus) {
+  ResetPendingTestKeys();
   cached_left_ctx_.clear();
   cached_right_ctx_.clear();
   has_cached_surrounding_ = false;
+  cached_is_private_input_ = false;
+  if (composition_) {
+    ComPtr<ITfContext> prev_ctx = text_edit_ctx_;
+    if (!prev_ctx && pDocMgrPrevFocus) {
+      pDocMgrPrevFocus->GetTop(prev_ctx.Put());
+    }
+    AbortComposition(prev_ctx.Get());
+  }
   InitTextEditSink(pDocMgrFocus);
   if (pDocMgrFocus) {
     ipc_.FocusIn(true);
@@ -308,14 +431,17 @@ STDMETHODIMP EchoImeTsf::OnLayoutChange(ITfContext* pContext, TfLayoutCode lcode
 }
 
 STDMETHODIMP EchoImeTsf::OnSetFocus(BOOL fForeground) {
+  ResetPendingTestKeys();
   if (fForeground) {
+    cached_is_private_input_ = false;
     ipc_.FocusIn(true);
   } else {
     cached_left_ctx_.clear();
     cached_right_ctx_.clear();
     has_cached_surrounding_ = false;
+    cached_is_private_input_ = false;
     ipc_.FocusOut();
-    if (text_edit_ctx_) AbortComposition(text_edit_ctx_.Get());
+    if (composition_) AbortComposition(text_edit_ctx_.Get());
   }
   return S_OK;
 }
@@ -333,7 +459,38 @@ static bool IsPasswordEditControl(HWND focus) {
   return SendMessageW(focus, EM_GETPASSWORDCHAR, 0, 0) != 0;
 }
 
-void EchoImeTsf::ProcessKey(ITfContext* pContext, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
+void EchoImeTsf::DispatchKeyReply(ITfContext* pContext, echoime::IpcKeyReply&& reply,
+                                  bool prev_ascii, bool allow_sync) {
+  bool reply_is_composing = reply.is_composing;
+  bool reply_is_ascii_mode = reply.is_ascii_mode;
+  bool prefer_sync = allow_sync &&
+                     (!reply.commit.empty() || reply.delete_before > 0 || reply.delete_next);
+
+  if (pContext && (!reply.commit.empty() || reply.is_composing || composition_ ||
+                   reply.cursor_delta != 0 || reply.delete_before > 0 || reply.delete_next)) {
+    auto* es = new LambdaEditSession(this, pContext, LambdaEditSession::Mode::ApplyReply);
+    es->reply = std::move(reply);
+    HRESULT session_hr = S_OK;
+    DWORD flags = prefer_sync ? (TF_ES_SYNC | TF_ES_READWRITE)
+                              : (TF_ES_ASYNCDONTCARE | TF_ES_READWRITE);
+    HRESULT call_hr = pContext->RequestEditSession(client_id_, es, flags, &session_hr);
+    if (prefer_sync && (call_hr == TF_E_SYNCHRONOUS || session_hr == TF_E_SYNCHRONOUS)) {
+      session_hr = S_OK;
+      (void)pContext->RequestEditSession(
+          client_id_, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &session_hr);
+    }
+    es->Release();
+  }
+  if (pContext && (reply_is_composing || reply_is_ascii_mode != prev_ascii)) {
+    RequestUpdateCaret(pContext);
+  }
+  if (reply_is_ascii_mode != prev_ascii) {
+    NotifyLangBarUpdate();
+  }
+}
+
+void EchoImeTsf::ProcessKey(ITfContext* pContext, WPARAM wParam, LPARAM lParam, BOOL* pfEaten,
+                            bool is_test) {
   *pfEaten = FALSE;
   echoime::KeyEvent ke;
   GetKeyboardState(key_state_);
@@ -342,15 +499,16 @@ void EchoImeTsf::ProcessKey(ITfContext* pContext, WPARAM wParam, LPARAM lParam, 
   }
 
   // 非组合态按下键时，若尚未拿到当前输入框的前后文，尝试一次只读同步会话读取（宿主拒绝时自动回退）
-  if (pContext && !composition_ && !has_cached_surrounding_ && (ke.mask & (1 << 30)) == 0) {
+  if (pContext && !composition_ && !has_cached_surrounding_ &&
+      (ke.mask & echoime::kReleaseMask) == 0) {
     auto* ses = new LambdaEditSession(this, pContext, LambdaEditSession::Mode::QuerySurrounding);
     HRESULT hr = S_OK;
-    pContext->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READ, &hr);
+    (void)pContext->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READ, &hr);
     ses->Release();
   }
 
   bool prev_ascii = ipc_.is_ascii_mode();
-  bool is_password = IsPasswordEditControl(GetFocus());
+  bool is_password = IsPasswordEditControl(GetFocus()) || cached_is_private_input_;
   bool send_surrounding = !is_password && !composition_ && has_cached_surrounding_;
   echoime::IpcKeyReply reply = ipc_.ProcessKey(
       ke.keycode, ke.mask, send_surrounding, cached_left_ctx_, cached_right_ctx_, is_password);
@@ -358,63 +516,103 @@ void EchoImeTsf::ProcessKey(ITfContext* pContext, WPARAM wParam, LPARAM lParam, 
     return;
   }
   *pfEaten = reply.eaten ? TRUE : FALSE;
+  bool doc_changed = !reply.commit.empty() || reply.delete_before > 0 || reply.delete_next ||
+                     reply.cursor_delta != 0 ||
+                     (!reply.eaten && (ke.mask & echoime::kReleaseMask) == 0 &&
+                      !IsModifierKeycode(ke.keycode));
+  if (doc_changed) {
+    has_cached_surrounding_ = false;
+  }
 
-  if (!reply.commit.empty() || reply.is_composing || composition_) {
-    auto* es = new LambdaEditSession(this, pContext, LambdaEditSession::Mode::ApplyReply);
-    es->reply = std::move(reply);
-    HRESULT hr = S_OK;
-    pContext->RequestEditSession(client_id_, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
-    es->Release();
+  // TSF 契约要求 OnTestKeyDown/OnTestKeyUp 不做同步文档改写：
+  // - 若本键被吞（eaten == true），把编辑会话延后到紧随其后的 OnKeyDown/OnKeyUp 执行；
+  // - 若不被吞（eaten == false），宿主不会再调 OnKeyDown，仅用异步会话按需执行（如空配对 delete_next）。
+  if (is_test && reply.eaten) {
+    PendingTestKey& slot = ((ke.mask & echoime::kReleaseMask) != 0) ? test_key_up_ : test_key_down_;
+    slot.valid = true;
+    slot.wparam = wParam;
+    slot.lparam = lParam;
+    slot.eaten = TRUE;
+    slot.has_deferred_reply = true;
+    slot.deferred_prev_ascii = prev_ascii;
+    slot.deferred_reply = std::move(reply);
+    return;
   }
-  if (reply.is_composing || reply.is_ascii_mode != prev_ascii) {
-    RequestUpdateCaret(pContext);
-  }
-  if (reply.is_ascii_mode != prev_ascii) {
-    NotifyLangBarUpdate();
-  }
+
+  DispatchKeyReply(pContext, std::move(reply), prev_ascii, !is_test);
 }
 
 STDMETHODIMP EchoImeTsf::OnTestKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
-  test_key_up_pending_ = false;
-  if (test_key_down_pending_) {
+  if (!pfEaten) return E_INVALIDARG;
+  test_key_up_ = {};
+  if (test_key_down_.valid && test_key_down_.eaten &&
+      test_key_down_.wparam == wParam && test_key_down_.lparam == lParam) {
     *pfEaten = TRUE;
     return S_OK;
   }
-  ProcessKey(pContext, wParam, lParam, pfEaten);
-  if (*pfEaten) test_key_down_pending_ = true;
+  test_key_down_ = {};
+  ProcessKey(pContext, wParam, lParam, pfEaten, true);
+  if (!test_key_down_.valid) {
+    test_key_down_.valid = true;
+    test_key_down_.wparam = wParam;
+    test_key_down_.lparam = lParam;
+    test_key_down_.eaten = *pfEaten;
+  }
   return S_OK;
 }
 
 STDMETHODIMP EchoImeTsf::OnKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
-  test_key_up_pending_ = false;
-  if (test_key_down_pending_) {
-    test_key_down_pending_ = false;
-    *pfEaten = TRUE;
-  } else {
-    ProcessKey(pContext, wParam, lParam, pfEaten);
+  if (!pfEaten) return E_INVALIDARG;
+  test_key_up_ = {};
+  if (test_key_down_.valid && test_key_down_.wparam == wParam && test_key_down_.lparam == lParam) {
+    PendingTestKey pending = std::move(test_key_down_);
+    test_key_down_ = {};
+    *pfEaten = pending.eaten;
+    if (pending.has_deferred_reply) {
+      DispatchKeyReply(pContext, std::move(pending.deferred_reply), pending.deferred_prev_ascii,
+                       true);
+    }
+    return S_OK;
   }
+  test_key_down_ = {};
+  ProcessKey(pContext, wParam, lParam, pfEaten, false);
   return S_OK;
 }
 
 STDMETHODIMP EchoImeTsf::OnTestKeyUp(ITfContext* pContext, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
-  test_key_down_pending_ = false;
-  if (test_key_up_pending_) {
+  if (!pfEaten) return E_INVALIDARG;
+  test_key_down_ = {};
+  if (test_key_up_.valid && test_key_up_.eaten &&
+      test_key_up_.wparam == wParam && test_key_up_.lparam == lParam) {
     *pfEaten = TRUE;
     return S_OK;
   }
-  ProcessKey(pContext, wParam, lParam, pfEaten);
-  if (*pfEaten) test_key_up_pending_ = true;
+  test_key_up_ = {};
+  ProcessKey(pContext, wParam, lParam, pfEaten, true);
+  if (!test_key_up_.valid) {
+    test_key_up_.valid = true;
+    test_key_up_.wparam = wParam;
+    test_key_up_.lparam = lParam;
+    test_key_up_.eaten = *pfEaten;
+  }
   return S_OK;
 }
 
 STDMETHODIMP EchoImeTsf::OnKeyUp(ITfContext* pContext, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
-  test_key_down_pending_ = false;
-  if (test_key_up_pending_) {
-    test_key_up_pending_ = false;
-    *pfEaten = TRUE;
-  } else {
-    ProcessKey(pContext, wParam, lParam, pfEaten);
+  if (!pfEaten) return E_INVALIDARG;
+  test_key_down_ = {};
+  if (test_key_up_.valid && test_key_up_.wparam == wParam && test_key_up_.lparam == lParam) {
+    PendingTestKey pending = std::move(test_key_up_);
+    test_key_up_ = {};
+    *pfEaten = pending.eaten;
+    if (pending.has_deferred_reply) {
+      DispatchKeyReply(pContext, std::move(pending.deferred_reply), pending.deferred_prev_ascii,
+                       true);
+    }
+    return S_OK;
   }
+  test_key_up_ = {};
+  ProcessKey(pContext, wParam, lParam, pfEaten, false);
   return S_OK;
 }
 
@@ -430,9 +628,11 @@ STDMETHODIMP EchoImeTsf::OnSetThreadFocus() {
 }
 
 STDMETHODIMP EchoImeTsf::OnKillThreadFocus() {
+  ResetPendingTestKeys();
   cached_left_ctx_.clear();
   cached_right_ctx_.clear();
   has_cached_surrounding_ = false;
+  cached_is_private_input_ = false;
   ipc_.FocusOut();
   return S_OK;
 }
@@ -462,22 +662,97 @@ void EchoImeTsf::SetComposition(ITfComposition* pComp) {
 }
 
 void EchoImeTsf::ApplyKeyReplyInSession(TfEditCookie ec, ITfContext* ctx, const echoime::IpcKeyReply& reply) {
-  // 1. 有提交文本时先写入并结束旧组合
-  if (!reply.commit.empty()) {
+  if (!ctx) return;
+
+  auto shiftCaret = [&](ITfRange* range, int32_t delta) -> bool {
+    if (!range || delta == 0) return true;
+    LONG shifted = 0;
+    HRESULT hr = S_OK;
+    if (delta < 0) {
+      hr = range->ShiftStart(ec, static_cast<LONG>(delta), &shifted, nullptr);
+      if (FAILED(hr) || shifted == 0) return false;
+      return SUCCEEDED(range->Collapse(ec, TF_ANCHOR_START));
+    } else {
+      hr = range->ShiftEnd(ec, static_cast<LONG>(delta), &shifted, nullptr);
+      if (FAILED(hr) || shifted == 0) return false;
+      return SUCCEEDED(range->Collapse(ec, TF_ANCHOR_END));
+    }
+  };
+
+  auto applySelection = [&](ITfRange* range) {
+    if (!range) return;
+    TF_SELECTION sel{};
+    sel.range = range;
+    sel.style.ase = TF_AE_NONE;
+    sel.style.fInterimChar = FALSE;
+    (void)ctx->SetSelection(ec, 1, &sel);
+  };
+
+  // 1. 先处理数字间符号回退替换（delete_before > 0）或正常提交文本
+  if (reply.delete_before > 0) {
+    if (composition_) {
+      ComPtr<ITfComposition> old = composition_;
+      EndCompositionInSession(ec, ctx, old.Get(), true);
+    }
+    TF_SELECTION sel{};
+    ULONG fetched = 0;
+    if (SUCCEEDED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) &&
+        fetched == 1 && sel.range) {
+      ComPtr<ITfRange> range;
+      range.Attach(sel.range);
+      bool replaced = false;
+      BOOL sel_empty = FALSE;
+      if (reply.delete_before <= 16 &&
+          SUCCEEDED(range->IsEmpty(ec, &sel_empty)) && sel_empty) {
+        ComPtr<ITfRange> probe;
+        if (SUCCEEDED(range->Clone(probe.Put())) && probe) {
+          LONG want = -static_cast<LONG>(reply.delete_before);
+          LONG shifted = 0;
+          if (SUCCEEDED(probe->ShiftStart(ec, want, &shifted, nullptr)) && shifted == want) {
+            WCHAR existing[20] = {0};
+            ULONG got = 0;
+            if (SUCCEEDED(probe->GetText(ec, 0, existing, 16, &got)) &&
+                got == reply.delete_before && got == 1 && !reply.commit.empty() &&
+                IsExpectedNumericPunctPair(existing[0], reply.commit[0])) {
+              if (SUCCEEDED(probe->SetText(ec, 0, reply.commit.c_str(),
+                                           static_cast<LONG>(reply.commit.size())))) {
+                range = probe;
+                replaced = true;
+              }
+            }
+          }
+        }
+      }
+      if (!replaced) {
+        // 异步竞态、校验不匹配或存在非空选区时，绝不篡改选区前正文，仅安全插入末尾完整 UTF-16 字符
+        std::wstring tail = TrailingUtf16Char(reply.commit);
+        if (!tail.empty()) {
+          if (SUCCEEDED(range->SetText(ec, 0, tail.c_str(), static_cast<LONG>(tail.size())))) {
+            replaced = true;
+          }
+        }
+      }
+      if (replaced && SUCCEEDED(range->Collapse(ec, TF_ANCHOR_END))) {
+        (void)shiftCaret(range.Get(), reply.cursor_delta);
+        applySelection(range.Get());
+      }
+    }
+  } else if (!reply.commit.empty()) {
     if (composition_) {
       ComPtr<ITfRange> range;
       if (composition_->GetRange(range.Put()) == S_OK && range) {
-        range->SetText(ec, 0, reply.commit.c_str(), static_cast<LONG>(reply.commit.size()));
-        range->Collapse(ec, TF_ANCHOR_END);
-        TF_SELECTION sel{};
-        sel.range = range.Get();
-        sel.style.ase = TF_AE_NONE;
-        sel.style.fInterimChar = FALSE;
-        ctx->SetSelection(ec, 1, &sel);
+        HRESULT set_hr =
+            range->SetText(ec, 0, reply.commit.c_str(), static_cast<LONG>(reply.commit.size()));
+        if (SUCCEEDED(set_hr)) {
+          if (SUCCEEDED(range->Collapse(ec, TF_ANCHOR_END))) {
+            (void)shiftCaret(range.Get(), reply.cursor_delta);
+            applySelection(range.Get());
+          }
+          ComPtr<ITfComposition> old = composition_;
+          composition_.Release();
+          old->EndComposition(ec);
+        }
       }
-      ComPtr<ITfComposition> old = composition_;
-      composition_.Release();
-      old->EndComposition(ec);
     } else {
       ComPtr<ITfInsertAtSelection> ias;
       if (SUCCEEDED(ctx->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void**>(ias.Put())))) {
@@ -485,12 +760,46 @@ void EchoImeTsf::ApplyKeyReplyInSession(TfEditCookie ec, ITfContext* ctx, const 
         if (SUCCEEDED(ias->InsertTextAtSelection(ec, 0, reply.commit.c_str(),
                                                  static_cast<LONG>(reply.commit.size()), range.Put())) &&
             range) {
-          range->Collapse(ec, TF_ANCHOR_END);
-          TF_SELECTION sel{};
-          sel.range = range.Get();
-          sel.style.ase = TF_AE_NONE;
-          sel.style.fInterimChar = FALSE;
-          ctx->SetSelection(ec, 1, &sel);
+          if (SUCCEEDED(range->Collapse(ec, TF_ANCHOR_END))) {
+            (void)shiftCaret(range.Get(), reply.cursor_delta);
+            applySelection(range.Get());
+          }
+        }
+      }
+    }
+  } else if (reply.cursor_delta != 0) {
+    // 跳过自动配对补全的右半边标点（无提交文本，仅移动光标）
+    TF_SELECTION sel{};
+    ULONG fetched = 0;
+    if (SUCCEEDED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) &&
+        fetched == 1 && sel.range) {
+      ComPtr<ITfRange> range;
+      range.Attach(sel.range);
+      if (SUCCEEDED(range->Collapse(ec, TF_ANCHOR_END)) &&
+          shiftCaret(range.Get(), reply.cursor_delta)) {
+        applySelection(range.Get());
+      }
+    }
+  }
+
+  // 空配对退格成对删：确认光标后确为已知闭合标点后再删除，避免误删正文或劈开代理对
+  if (reply.delete_next) {
+    TF_SELECTION sel{};
+    ULONG fetched = 0;
+    if (SUCCEEDED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) &&
+        fetched == 1 && sel.range) {
+      ComPtr<ITfRange> range;
+      range.Attach(sel.range);
+      BOOL sel_empty = FALSE;
+      if (SUCCEEDED(range->IsEmpty(ec, &sel_empty)) && sel_empty) {
+        LONG shifted = 0;
+        if (SUCCEEDED(range->ShiftEnd(ec, 1, &shifted, nullptr)) && shifted == 1) {
+          WCHAR next_ch[2] = {0};
+          ULONG got = 0;
+          if (SUCCEEDED(range->GetText(ec, 0, next_ch, 1, &got)) && got == 1 &&
+              IsKnownClosingPairPunct(next_ch[0])) {
+            (void)range->SetText(ec, 0, L"", 0);
+          }
         }
       }
     }
@@ -516,23 +825,22 @@ void EchoImeTsf::ApplyKeyReplyInSession(TfEditCookie ec, ITfContext* ctx, const 
     if (composition_) {
       ComPtr<ITfRange> range;
       if (composition_->GetRange(range.Put()) == S_OK && range) {
-        range->SetText(ec, 0, reply.preedit.c_str(), static_cast<LONG>(reply.preedit.size()));
-        if (display_atom_ != TF_INVALID_GUIDATOM) {
-          ComPtr<ITfProperty> prop;
-          if (SUCCEEDED(ctx->GetProperty(GUID_PROP_ATTRIBUTE, prop.Put())) && prop) {
-            VARIANT var;
-            VariantInit(&var);
-            var.vt = VT_I4;
-            var.lVal = static_cast<LONG>(display_atom_);
-            prop->SetValue(ec, range.Get(), &var);
+        if (SUCCEEDED(range->SetText(ec, 0, reply.preedit.c_str(),
+                                     static_cast<LONG>(reply.preedit.size())))) {
+          if (display_atom_ != TF_INVALID_GUIDATOM) {
+            ComPtr<ITfProperty> prop;
+            if (SUCCEEDED(ctx->GetProperty(GUID_PROP_ATTRIBUTE, prop.Put())) && prop) {
+              VARIANT var;
+              VariantInit(&var);
+              var.vt = VT_I4;
+              var.lVal = static_cast<LONG>(display_atom_);
+              prop->SetValue(ec, range.Get(), &var);
+            }
+          }
+          if (SUCCEEDED(range->Collapse(ec, TF_ANCHOR_END))) {
+            applySelection(range.Get());
           }
         }
-        range->Collapse(ec, TF_ANCHOR_END);
-        TF_SELECTION sel{};
-        sel.range = range.Get();
-        sel.style.ase = TF_AE_NONE;
-        sel.style.fInterimChar = FALSE;
-        ctx->SetSelection(ec, 1, &sel);
       }
     }
   } else if (!reply.is_composing && composition_) {
@@ -549,7 +857,8 @@ void EchoImeTsf::EndCompositionInSession(TfEditCookie ec, ITfContext* ctx, ITfCo
   if (!comp) return;
   ComPtr<ITfRange> range;
   if (clear_text && comp->GetRange(range.Put()) == S_OK && range) {
-    range->SetText(ec, 0, L"", 0);
+    HRESULT set_hr = range->SetText(ec, 0, L"", 0);
+    if (FAILED(set_hr)) return;
   }
   if (composition_.Get() == comp) {
     composition_.Release();
@@ -558,13 +867,23 @@ void EchoImeTsf::EndCompositionInSession(TfEditCookie ec, ITfContext* ctx, ITfCo
 }
 
 void EchoImeTsf::AbortComposition(ITfContext* pContext) {
-  if (!composition_ || !pContext) return;
-  auto* es = new LambdaEditSession(this, pContext, LambdaEditSession::Mode::EndComp);
-  es->comp = composition_;
-  es->clear_text = true;
-  HRESULT hr = S_OK;
-  pContext->RequestEditSession(client_id_, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
-  es->Release();
+  if (!composition_) return;
+  ComPtr<ITfComposition> old_comp = composition_;
+  composition_.Release();
+  if (pContext) {
+    auto* es = new LambdaEditSession(this, pContext, LambdaEditSession::Mode::EndComp);
+    es->comp = old_comp;
+    es->clear_text = true;
+    HRESULT session_hr = S_OK;
+    HRESULT call_hr =
+        pContext->RequestEditSession(client_id_, es, TF_ES_SYNC | TF_ES_READWRITE, &session_hr);
+    if (call_hr == TF_E_SYNCHRONOUS || session_hr == TF_E_SYNCHRONOUS) {
+      session_hr = S_OK;
+      (void)pContext->RequestEditSession(
+          client_id_, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &session_hr);
+    }
+    es->Release();
+  }
   ipc_.ClearComposition();
 }
 
@@ -587,11 +906,13 @@ void EchoImeTsf::QueryCaretInSession(TfEditCookie ec, ITfContext* ctx, ITfContex
     RECT fg_rc{};
     if (fg && GetWindowRect(fg, &fg_rc)) {
       if (rc.left < fg_rc.left || rc.left > fg_rc.right || rc.top < fg_rc.top || rc.top > fg_rc.bottom) {
+        HWND focus = GetFocus();
         POINT pt{};
-        bool has_caret = GetCaretPos(&pt) != FALSE;
-        int dx = fg_rc.left - rc.left + (has_caret ? pt.x : 0);
-        int dy = fg_rc.top - rc.top + (has_caret ? pt.y : 0);
-        OffsetRect(&rc, dx, dy);
+        if (focus && GetCaretPos(&pt) && ClientToScreen(focus, &pt)) {
+          OffsetRect(&rc, pt.x - rc.left, pt.y - rc.top);
+        } else {
+          OffsetRect(&rc, fg_rc.left - rc.left, fg_rc.top - rc.top);
+        }
       }
     }
     ReportCaretRect(rc);
@@ -603,23 +924,32 @@ void EchoImeTsf::QueryCaretInSession(TfEditCookie ec, ITfContext* ctx, ITfContex
 
 void EchoImeTsf::ReadSurroundingInSession(TfEditCookie ec, ITfContext* ctx) {
   if (!ctx) return;
-  if (IsPasswordEditControl(GetFocus())) {
-    cached_left_ctx_.clear();
-    cached_right_ctx_.clear();
-    has_cached_surrounding_ = true;
-    return;
-  }
   ComPtr<ITfRange> anchor;
   if (composition_ && composition_->GetRange(anchor.Put()) == S_OK && anchor) {
     // 使用当前组合区间作为锚点
   } else {
     TF_SELECTION sel{};
     ULONG fetched = 0;
-    if (ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched) != S_OK || fetched != 1 ||
-        !sel.range) {
-      return;
+    if (ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched) == S_OK && fetched == 1 &&
+        sel.range) {
+      anchor.Attach(sel.range);
     }
-    anchor.Attach(sel.range);
+  }
+
+  bool is_private = IsPasswordEditControl(GetFocus());
+  if (!is_private) {
+    ComPtr<ITfRange> scope_range = anchor;
+    if (!scope_range) {
+      (void)ctx->GetStart(ec, scope_range.Put());
+    }
+    is_private = IsInputScopePrivate(ec, ctx, scope_range.Get());
+  }
+  cached_is_private_input_ = is_private;
+  if (is_private) {
+    cached_left_ctx_.clear();
+    cached_right_ctx_.clear();
+    has_cached_surrounding_ = true;
+    return;
   }
   if (!anchor) return;
 
@@ -635,11 +965,40 @@ void EchoImeTsf::ReadSurroundingInSession(TfEditCookie ec, ITfContext* ctx) {
     ULONG cap = is_left ? 160 : 24;
     ULONG got = 0;
     if (FAILED(r->GetText(ec, 0, wbuf, cap, &got))) return false;
+
+    ULONG start = 0;
+    ULONG end = got;
+    if (is_left) {
+      for (ULONG i = 0; i < got; ++i) {
+        if (wbuf[i] == 0xFFFC || wbuf[i] == L'\0') {
+          start = i + 1;
+        }
+      }
+    } else {
+      for (ULONG i = 0; i < got; ++i) {
+        if (wbuf[i] == 0xFFFC || wbuf[i] == L'\0') {
+          end = i;
+          break;
+        }
+      }
+    }
+
+    // 丢弃截断窗口首部孤立低代理与尾部孤立高代理
+    while (start < end && IsLowSurrogate(wbuf[start])) ++start;
+    while (start < end && IsHighSurrogate(wbuf[end - 1])) --end;
+
     std::wstring clean;
-    clean.reserve(got);
-    for (ULONG i = 0; i < got; ++i) {
-      if (wbuf[i] != 0xFFFC && wbuf[i] != L'\0') {
-        clean.push_back(wbuf[i]);
+    clean.reserve(end - start);
+    for (ULONG i = start; i < end; ++i) {
+      WCHAR ch = wbuf[i];
+      if (IsHighSurrogate(ch)) {
+        if (i + 1 < end && IsLowSurrogate(wbuf[i + 1])) {
+          clean.push_back(ch);
+          clean.push_back(wbuf[i + 1]);
+          ++i;
+        }
+      } else if (!IsLowSurrogate(ch)) {
+        clean.push_back(ch);
       }
     }
     out = echoime::WideToUtf8(clean);
@@ -651,9 +1010,21 @@ void EchoImeTsf::ReadSurroundingInSession(TfEditCookie ec, ITfContext* ctx) {
   bool ok_l = read_range_utf8(anchor.Get(), -160, true, left);
   bool ok_r = read_range_utf8(anchor.Get(), 24, false, right);
   if (ok_l || ok_r) {
-    if (ok_l) cached_left_ctx_ = std::move(left);
-    if (ok_r) cached_right_ctx_ = std::move(right);
+    if (ok_l) {
+      cached_left_ctx_ = std::move(left);
+    } else {
+      cached_left_ctx_.clear();
+    }
+    if (ok_r) {
+      cached_right_ctx_ = std::move(right);
+    } else {
+      cached_right_ctx_.clear();
+    }
     has_cached_surrounding_ = true;
+  } else {
+    cached_left_ctx_.clear();
+    cached_right_ctx_.clear();
+    has_cached_surrounding_ = false;
   }
 }
 

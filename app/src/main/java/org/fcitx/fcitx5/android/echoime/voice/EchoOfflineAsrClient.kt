@@ -43,6 +43,7 @@ object EchoOfflineAsrClient {
     private const val TRANSCRIBE_TIMEOUT_MS = 30_000L
     private const val BIND_TIMEOUT_MS = 5_000L
     private const val INLINE_PCM_LIMIT_BYTES = 192 * 1024
+    private const val STALE_PCM_FILE_TTL_MS = 5L * 60L * 1000L
 
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val bindMutex = Mutex()
@@ -103,7 +104,9 @@ object EchoOfflineAsrClient {
 
         override fun onServiceDisconnected(name: ComponentName?) {
             serviceMessenger = null
+            val pendingConnect = connectDeferred
             connectDeferred = null
+            pendingConnect?.completeExceptionally(IllegalStateException("离线语音进程已重启，请重试"))
             partialListeners.clear()
             failAllPending("离线语音进程已重启，请重试")
         }
@@ -198,15 +201,7 @@ object EchoOfflineAsrClient {
                     when (ev) {
                         is StreamEvent.Chunk -> {
                             if (cancelled) continue
-                            val chunkBundle = Bundle().apply {
-                                putString(EchoOfflineAsrService.KEY_SESSION_ID, sessionId)
-                                putByteArray(EchoOfflineAsrService.KEY_PCM_BYTES, ev.pcmBytes)
-                                putBoolean(EchoOfflineAsrService.KEY_WANT_PARTIAL, ev.wantPartial)
-                            }
-                            remote.send(Message.obtain(null, EchoOfflineAsrService.MSG_STREAM_CHUNK).apply {
-                                data = chunkBundle
-                                replyTo = replyMessenger
-                            })
+                            sendChunkSliced(remote, ev.pcmBytes, ev.wantPartial)
                         }
                         StreamEvent.Cancel -> {
                             sendCancelSafe(remote)
@@ -218,10 +213,17 @@ object EchoOfflineAsrClient {
                                 sendCancelSafe(remote)
                                 break
                             }
+                            val tail = if (ev.tailPcmBytes.size > INLINE_PCM_LIMIT_BYTES) {
+                                val splitOffset = ev.tailPcmBytes.size - INLINE_PCM_LIMIT_BYTES
+                                sendChunkSliced(remote, ev.tailPcmBytes.copyOfRange(0, splitOffset), wantPartial = false)
+                                ev.tailPcmBytes.copyOfRange(splitOffset, ev.tailPcmBytes.size)
+                            } else {
+                                ev.tailPcmBytes
+                            }
                             pending[sessionId] = ev.reply
                             val finishBundle = Bundle().apply {
                                 putString(EchoOfflineAsrService.KEY_SESSION_ID, sessionId)
-                                putByteArray(EchoOfflineAsrService.KEY_PCM_BYTES, ev.tailPcmBytes)
+                                putByteArray(EchoOfflineAsrService.KEY_PCM_BYTES, tail)
                             }
                             remote.send(Message.obtain(null, EchoOfflineAsrService.MSG_STREAM_FINISH).apply {
                                 data = finishBundle
@@ -251,6 +253,37 @@ object EchoOfflineAsrClient {
                     }
                 }
                 channel.close()
+            }
+        }
+
+        private fun sendChunkSliced(remote: Messenger, pcmBytes: ByteArray, wantPartial: Boolean) {
+            if (pcmBytes.size <= INLINE_PCM_LIMIT_BYTES) {
+                val chunkBundle = Bundle().apply {
+                    putString(EchoOfflineAsrService.KEY_SESSION_ID, sessionId)
+                    putByteArray(EchoOfflineAsrService.KEY_PCM_BYTES, pcmBytes)
+                    putBoolean(EchoOfflineAsrService.KEY_WANT_PARTIAL, wantPartial)
+                }
+                remote.send(Message.obtain(null, EchoOfflineAsrService.MSG_STREAM_CHUNK).apply {
+                    data = chunkBundle
+                    replyTo = replyMessenger
+                })
+                return
+            }
+            var offset = 0
+            while (offset < pcmBytes.size && !cancelled) {
+                val end = minOf(offset + INLINE_PCM_LIMIT_BYTES, pcmBytes.size)
+                val isLast = end >= pcmBytes.size
+                val slice = pcmBytes.copyOfRange(offset, end)
+                val chunkBundle = Bundle().apply {
+                    putString(EchoOfflineAsrService.KEY_SESSION_ID, sessionId)
+                    putByteArray(EchoOfflineAsrService.KEY_PCM_BYTES, slice)
+                    putBoolean(EchoOfflineAsrService.KEY_WANT_PARTIAL, wantPartial && isLast)
+                }
+                remote.send(Message.obtain(null, EchoOfflineAsrService.MSG_STREAM_CHUNK).apply {
+                    data = chunkBundle
+                    replyTo = replyMessenger
+                })
+                offset = end
             }
         }
 
@@ -319,6 +352,7 @@ object EchoOfflineAsrClient {
         val appCtx = context.applicationContext
         val reqId = UUID.randomUUID().toString()
         var tempFile: File? = null
+        var sentToService = false
         try {
             val remote = ensureConnected(appCtx)
             val deferred = CompletableDeferred<Result<OfflineTranscribeResult>>()
@@ -331,6 +365,7 @@ object EchoOfflineAsrClient {
                     putByteArray(EchoOfflineAsrService.KEY_PCM_BYTES, pcmBytes)
                 } else {
                     val cacheDir = File(appCtx.cacheDir, "echoime-voice").apply { mkdirs() }
+                    cleanupStaleTempPcmFiles(cacheDir)
                     val file = File(cacheDir, "req_$reqId.pcm")
                     file.writeBytes(pcmBytes)
                     tempFile = file
@@ -343,6 +378,7 @@ object EchoOfflineAsrClient {
             }
             try {
                 remote.send(msg)
+                sentToService = true
             } catch (e: RemoteException) {
                 unbindSafely()
                 throw e
@@ -358,7 +394,21 @@ object EchoOfflineAsrClient {
             Timber.w(t, "EchoOfflineAsrClient.transcribePcm failed")
             Result.failure(t)
         } finally {
-            tempFile?.delete()
+            // 已成功发给 :voice 时由服务端读完即删，避免超时/取消时提前删文件导致竞态
+            if (!sentToService) {
+                tempFile?.delete()
+            }
+        }
+    }
+
+    private fun cleanupStaleTempPcmFiles(cacheDir: File) {
+        val cutoff = System.currentTimeMillis() - STALE_PCM_FILE_TTL_MS
+        runCatching {
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith("req_") && f.name.endsWith(".pcm") && f.lastModified() < cutoff) {
+                    f.delete()
+                }
+            }
         }
     }
 
@@ -408,7 +458,9 @@ object EchoOfflineAsrClient {
 
     private fun unbindSafely() {
         serviceMessenger = null
+        val pendingConnect = connectDeferred
         connectDeferred = null
+        pendingConnect?.completeExceptionally(IllegalStateException("离线语音服务已断开"))
         val ctx = boundAppContext
         boundAppContext = null
         if (ctx != null) {

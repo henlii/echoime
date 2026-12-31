@@ -441,6 +441,40 @@ pub fn numeric_punct(ascii: char) -> bool {
     NUMERIC_PUNCT.contains(ascii)
 }
 
+/// 数字之间可自动转为英文半角的中文全角标点（对标微信「符号自动转换」：例如 `12：00` → `12:00`）。
+/// 不包含与「符号自动补全」重叠的 `《`/`》`，避免两者同开时出现孤立右书名号。
+pub fn between_digits_punct_ascii(fullwidth: char) -> Option<char> {
+    match fullwidth {
+        '。' => Some('.'),
+        '：' => Some(':'),
+        '，' => Some(','),
+        '～' => Some('~'),
+        _ => None,
+    }
+}
+
+/// ASCII 标点是否属于「数字间自动转为英文半角」的集合。
+pub fn is_between_digits_punct(ascii: char) -> bool {
+    matches!(ascii, '.' | ':' | ',' | '~')
+}
+
+/// 同 [`punct_with`]，但不对数字后的标点提前保持半角（始终先按样式输出中文全角标点；
+/// 若开启「符号自动转换」，由会话在紧接着输入下一个数字时回退替换为英文标点）。
+pub fn punct_no_numeric(
+    ascii: char,
+    style: PunctStyle,
+    prev: Option<char>,
+    quotes: &mut [bool; 2],
+) -> Option<&'static str> {
+    if style == PunctStyle::Halfwidth {
+        return None;
+    }
+    if ascii == '"' || ascii == '\'' {
+        return Some(quote(ascii, prev, quotes));
+    }
+    fullwidth_punct(ascii)
+}
+
 /// 同 [`punct`]，引号左右交替的状态由调用方保管（每个输入会话一份：在 A 应用里开的引号，
 /// 到 B 应用里不该变成右引号）。`quotes` 是双引号、单引号各自上一次给的是不是左引号。
 pub fn punct_with(

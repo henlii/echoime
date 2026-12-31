@@ -14,13 +14,14 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_JSON_BODY_BYTES: usize = 256 * 1024;
+const MAX_DIRECT_CONNS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct DirectTransferInfo {
@@ -60,18 +61,53 @@ pub enum DirectIncomingEvent {
     MessageReceived(TransferChatMessage),
 }
 
+fn fill_os_csprng(buf: &mut [u8]) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let rc = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        unsafe { SystemFunction036(buf.as_mut_ptr(), buf.len() as u32) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(buf))
+            .is_ok()
+    }
+}
+
 pub fn generate_random_token() -> String {
-    use std::time::SystemTime;
-    let seed = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id() as u128;
-    let mut state = seed ^ (pid << 64) ^ 0x9e37_79b9_7f4a_7c15_u128;
+    let mut bytes = [0u8; 32];
+    if !fill_os_csprng(&mut bytes) {
+        panic!("OS CSPRNG unavailable for direct transfer token");
+    }
     let mut out = String::with_capacity(64);
-    for _ in 0..4 {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        out.push_str(&format!("{:016x}", (state >> 64) as u64));
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
     }
     out
 }
@@ -173,17 +209,40 @@ where
         endpoints,
     };
 
+    struct ConnGuard(Arc<AtomicUsize>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    let active_conns = Arc::new(AtomicUsize::new(0));
     let cb = Arc::new(on_event);
     thread::spawn(move || {
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    if active_conns
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                            if c < MAX_DIRECT_CONNS {
+                                Some(c + 1)
+                            } else {
+                                None
+                            }
+                        })
+                        .is_err()
+                    {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    }
+                    let guard = ConnGuard(active_conns.clone());
                     let tok = token.clone();
                     let sid = self_node_id.clone();
                     let sname = self_display_name.clone();
                     let ddir = downloads_dir.clone();
                     let cb_c = cb.clone();
                     thread::spawn(move || {
+                        let _guard = guard;
                         let _ = handle_connection(stream, &tok, &sid, &sname, &ddir, &*cb_c);
                     });
                 }
@@ -429,10 +488,34 @@ where
     }
 }
 
+fn validate_direct_endpoint(endpoint: &str) -> Result<String, String> {
+    let trimmed = endpoint.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|_| "无效的直连地址".to_string())?;
+    if parsed.scheme() != "http" {
+        return Err("直连地址仅允许 http:// 协议".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("直连地址不允许包含认证信息".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() || !matches!(parsed.path(), "" | "/")
+    {
+        return Err("直连地址不允许包含路径或查询参数".to_string());
+    }
+    let ip = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) if is_usable_local_ipv4(v4) => v4,
+        _ => return Err("直连地址主机必须是合法局域网或组网私网 IPv4".to_string()),
+    };
+    let port = parsed
+        .port()
+        .ok_or_else(|| "直连地址缺少端口号".to_string())?;
+    Ok(format!("http://{ip}:{port}"))
+}
+
 fn direct_client(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
         .connect_timeout(Duration::from_millis(1500))
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|e| format!("创建直连客户端失败：{e}"))
@@ -448,7 +531,13 @@ pub fn probe_and_connect_peer(
     let client = direct_client(4)?;
     let mut last_err = "对端直连不可达".to_string();
     for ep in &peer.direct_endpoints {
-        let base = ep.trim_end_matches('/');
+        let base = match validate_direct_endpoint(ep) {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
         let url = format!("{base}/echoime/v1/connect");
         match client
             .post(&url)
@@ -456,7 +545,7 @@ pub fn probe_and_connect_peer(
             .json(self_payload)
             .send()
         {
-            Ok(resp) if resp.status().is_success() => return Ok(base.to_string()),
+            Ok(resp) if resp.status().is_success() => return Ok(base),
             Ok(resp) => last_err = format!("HTTP {}", resp.status().as_u16()),
             Err(e) => last_err = e.to_string(),
         }
@@ -469,8 +558,9 @@ pub fn send_text_direct(
     token: &str,
     msg: &TransferChatMessage,
 ) -> Result<(), String> {
+    let base = validate_direct_endpoint(endpoint)?;
     let client = direct_client(10)?;
-    let url = format!("{}/echoime/v1/message", endpoint.trim_end_matches('/'));
+    let url = format!("{base}/echoime/v1/message");
     let resp = client
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
@@ -490,6 +580,7 @@ pub fn send_file_direct(
     local_path: &Path,
     meta: &DirectFileMeta,
 ) -> Result<(), String> {
+    let base = validate_direct_endpoint(endpoint)?;
     let file = File::open(local_path).map_err(|e| format!("打开本地文件失败：{e}"))?;
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     if size > MAX_MANUAL_DOWNLOAD_BYTES {
@@ -499,7 +590,7 @@ pub fn send_file_direct(
     let meta_b64 = base64::engine::general_purpose::STANDARD.encode(meta_json);
 
     let client = direct_client(300)?;
-    let url = format!("{}/echoime/v1/file", endpoint.trim_end_matches('/'));
+    let url = format!("{base}/echoime/v1/file");
     let resp = client
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
@@ -519,6 +610,24 @@ pub fn send_file_direct(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn direct_endpoint_validation_blocks_ssrf_and_token_is_csprng_hex() {
+        let t1 = generate_random_token();
+        let t2 = generate_random_token();
+        assert_eq!(t1.len(), 64);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+
+        assert!(validate_direct_endpoint("http://192.168.1.25:51234").is_ok());
+        assert!(validate_direct_endpoint("http://10.0.0.8:9000").is_ok());
+        assert!(validate_direct_endpoint("http://100.64.0.10:9000").is_ok());
+        assert!(validate_direct_endpoint("http://127.0.0.1:9000").is_err());
+        assert!(validate_direct_endpoint("http://169.254.169.254:80").is_err());
+        assert!(validate_direct_endpoint("http://8.8.8.8:80").is_err());
+        assert!(validate_direct_endpoint("https://192.168.1.25:51234").is_err());
+        assert!(validate_direct_endpoint("http://example.com:80").is_err());
+    }
 
     #[test]
     fn direct_server_connect_message_file_and_auth_check() {
@@ -544,18 +653,7 @@ mod tests {
         .unwrap();
 
         let ep = format!("http://127.0.0.1:{}", info.port);
-        // 1. 无效 Token 必须返回 401
-        let bad_peer = SyncNetworkNode {
-            node_id: "pc-recv".into(),
-            display_name: "RecvPC".into(),
-            platform: "windows".into(),
-            app: "EchoIME".into(),
-            last_seen_ms: 0,
-            discovered_from_rime: false,
-            direct_endpoints: vec![ep.clone()],
-            direct_token: "wrong-token".into(),
-            protocol_version: 2,
-        };
+        let client = direct_client(4).unwrap();
         let hello = DirectConnectPayload {
             from_node_id: "phone-1".into(),
             from_display_name: "MyPhone".into(),
@@ -563,15 +661,37 @@ mod tests {
             from_endpoints: vec![],
             from_token: String::new(),
         };
-        assert!(probe_and_connect_peer(&bad_peer, &hello).is_err());
+        // 0. 公开接口必须拦截 127.0.0.1 SSRF 地址
+        let loopback_peer = SyncNetworkNode {
+            node_id: "pc-recv".into(),
+            display_name: "RecvPC".into(),
+            platform: "windows".into(),
+            app: "EchoIME".into(),
+            last_seen_ms: 0,
+            discovered_from_rime: false,
+            direct_endpoints: vec![ep.clone()],
+            direct_token: info.token.clone(),
+            protocol_version: 2,
+        };
+        assert!(probe_and_connect_peer(&loopback_peer, &hello).is_err());
+
+        // 1. 无效 Token 必须返回 401
+        let bad_resp = client
+            .post(format!("{ep}/echoime/v1/connect"))
+            .header("Authorization", "Bearer wrong-token")
+            .json(&hello)
+            .send()
+            .unwrap();
+        assert_eq!(bad_resp.status().as_u16(), 401);
 
         // 2. 正确 Token 握手成功
-        let good_peer = SyncNetworkNode {
-            direct_token: info.token.clone(),
-            ..bad_peer
-        };
-        let connected_ep = probe_and_connect_peer(&good_peer, &hello).unwrap();
-        assert_eq!(connected_ep, ep);
+        let ok_resp = client
+            .post(format!("{ep}/echoime/v1/connect"))
+            .header("Authorization", format!("Bearer {}", info.token))
+            .json(&hello)
+            .send()
+            .unwrap();
+        assert!(ok_resp.status().is_success());
 
         // 3. 发送文本消息
         let msg = TransferChatMessage {
@@ -591,7 +711,13 @@ mod tests {
             status: "sent".into(),
             timestamp_ms: 12345,
         };
-        send_text_direct(&ep, &info.token, &msg).unwrap();
+        let msg_resp = client
+            .post(format!("{ep}/echoime/v1/message"))
+            .header("Authorization", format!("Bearer {}", info.token))
+            .json(&msg)
+            .send()
+            .unwrap();
+        assert!(msg_resp.status().is_success());
 
         // 4. 发送文件（含路径穿越字符必须被清洗）
         let src = base.join("source.txt");
@@ -605,7 +731,19 @@ mod tests {
             mime_type: "text/plain".into(),
             timestamp_ms: 12346,
         };
-        send_file_direct(&ep, &info.token, &src, &meta).unwrap();
+        let meta_b64 = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&meta).unwrap());
+        let file = File::open(&src).unwrap();
+        let fsize = file.metadata().unwrap().len();
+        let file_resp = client
+            .post(format!("{ep}/echoime/v1/file"))
+            .header("Authorization", format!("Bearer {}", info.token))
+            .header("X-Echo-Meta", meta_b64)
+            .header("Content-Length", fsize.to_string())
+            .body(reqwest::blocking::Body::sized(file, fsize))
+            .send()
+            .unwrap();
+        assert!(file_resp.status().is_success());
 
         let got = events.lock().unwrap();
         assert_eq!(got.len(), 3);

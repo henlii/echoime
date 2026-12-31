@@ -7,9 +7,9 @@
 #include "tsf_mingw_compat.h"
 #include <cwchar>
 
+// 不注册 kEchoCatTipCapSecureMode（本服务依赖用户态命名管道服务端，不接入锁屏/UAC 安全桌面）
 static const GUID kCategories[] = {
     GUID_TFCAT_TIP_KEYBOARD,
-    kEchoCatTipCapSecureMode,
     kEchoCatTipCapUiElementEnabled,
     kEchoCatTipCapInputModeCompartment,
     kEchoCatTipCapComless,
@@ -32,33 +32,46 @@ extern "C" HRESULT STDAPICALLTYPE DllRegisterServer(void) {
 
   WCHAR dll_path[MAX_PATH] = {0};
   DWORD dll_len = GetModuleFileNameW(g_hInst, dll_path, MAX_PATH);
-  if (dll_len == 0) return E_FAIL;
+  if (dll_len == 0 || dll_len >= MAX_PATH) return E_FAIL;
 
   WCHAR key_path[128];
   std::swprintf(key_path, 128, L"CLSID\\%ls", clsid_str);
 
   HKEY hkey = nullptr;
-  if (RegCreateKeyExW(HKEY_CLASSES_ROOT, key_path, 0, nullptr, REG_OPTION_NON_VOLATILE,
-                      KEY_WRITE, nullptr, &hkey, nullptr) != ERROR_SUCCESS) {
-    return E_ACCESSDENIED;
+  LONG rc = RegCreateKeyExW(HKEY_CLASSES_ROOT, key_path, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                            KEY_WRITE, nullptr, &hkey, nullptr);
+  if (rc != ERROR_SUCCESS) {
+    return (rc == ERROR_ACCESS_DENIED) ? E_ACCESSDENIED : HRESULT_FROM_WIN32(rc);
   }
-  RegSetValueExW(hkey, nullptr, 0, REG_SZ,
-                 reinterpret_cast<const BYTE*>(ECHOIME_DISPLAY_NAME),
-                 static_cast<DWORD>((wcslen(ECHOIME_DISPLAY_NAME) + 1) * sizeof(WCHAR)));
+  rc = RegSetValueExW(hkey, nullptr, 0, REG_SZ,
+                      reinterpret_cast<const BYTE*>(ECHOIME_DISPLAY_NAME),
+                      static_cast<DWORD>((wcslen(ECHOIME_DISPLAY_NAME) + 1) * sizeof(WCHAR)));
+  if (rc != ERROR_SUCCESS) {
+    RegCloseKey(hkey);
+    return HRESULT_FROM_WIN32(rc);
+  }
 
   HKEY hsub = nullptr;
-  if (RegCreateKeyExW(hkey, L"InprocServer32", 0, nullptr, REG_OPTION_NON_VOLATILE,
-                      KEY_WRITE, nullptr, &hsub, nullptr) == ERROR_SUCCESS) {
-    RegSetValueExW(hsub, nullptr, 0, REG_SZ,
-                   reinterpret_cast<const BYTE*>(dll_path),
-                   static_cast<DWORD>((dll_len + 1) * sizeof(WCHAR)));
-    const WCHAR* model = L"Apartment";
-    RegSetValueExW(hsub, L"ThreadingModel", 0, REG_SZ,
-                   reinterpret_cast<const BYTE*>(model),
-                   static_cast<DWORD>((wcslen(model) + 1) * sizeof(WCHAR)));
-    RegCloseKey(hsub);
+  rc = RegCreateKeyExW(hkey, L"InprocServer32", 0, nullptr, REG_OPTION_NON_VOLATILE,
+                       KEY_WRITE, nullptr, &hsub, nullptr);
+  if (rc != ERROR_SUCCESS) {
+    RegCloseKey(hkey);
+    return HRESULT_FROM_WIN32(rc);
   }
+  rc = RegSetValueExW(hsub, nullptr, 0, REG_SZ,
+                      reinterpret_cast<const BYTE*>(dll_path),
+                      static_cast<DWORD>((dll_len + 1) * sizeof(WCHAR)));
+  if (rc == ERROR_SUCCESS) {
+    const WCHAR* model = L"Apartment";
+    rc = RegSetValueExW(hsub, L"ThreadingModel", 0, REG_SZ,
+                        reinterpret_cast<const BYTE*>(model),
+                        static_cast<DWORD>((wcslen(model) + 1) * sizeof(WCHAR)));
+  }
+  RegCloseKey(hsub);
   RegCloseKey(hkey);
+  if (rc != ERROR_SUCCESS) {
+    return HRESULT_FROM_WIN32(rc);
+  }
 
   HRESULT hr_co = CoInitialize(nullptr);
   HRESULT hr = S_OK;
@@ -77,8 +90,16 @@ extern "C" HRESULT STDAPICALLTYPE DllRegisterServer(void) {
       hr = CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
                             IID_ITfCategoryMgr, reinterpret_cast<void**>(cat.Put()));
       if (SUCCEEDED(hr) && cat) {
+        // 清理旧版可能注册过的 SecureMode 分类
+        (void)cat->UnregisterCategory(CLSID_EchoImeTextService, kEchoCatTipCapSecureMode,
+                                      CLSID_EchoImeTextService);
         for (const auto& g : kCategories) {
-          cat->RegisterCategory(CLSID_EchoImeTextService, g, CLSID_EchoImeTextService);
+          HRESULT cat_hr = cat->RegisterCategory(CLSID_EchoImeTextService, g,
+                                                 CLSID_EchoImeTextService);
+          if (FAILED(cat_hr)) {
+            hr = cat_hr;
+            break;
+          }
         }
       }
     }
@@ -101,6 +122,8 @@ extern "C" HRESULT STDAPICALLTYPE DllUnregisterServer(void) {
     if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
                                    IID_ITfCategoryMgr, reinterpret_cast<void**>(cat.Put()))) &&
         cat) {
+      (void)cat->UnregisterCategory(CLSID_EchoImeTextService, kEchoCatTipCapSecureMode,
+                                    CLSID_EchoImeTextService);
       for (const auto& g : kCategories) {
         cat->UnregisterCategory(CLSID_EchoImeTextService, g, CLSID_EchoImeTextService);
       }
@@ -112,6 +135,9 @@ extern "C" HRESULT STDAPICALLTYPE DllUnregisterServer(void) {
   GuidToBracedW(CLSID_EchoImeTextService, clsid_str);
   WCHAR key_path[128];
   std::swprintf(key_path, 128, L"CLSID\\%ls", clsid_str);
-  RegDeleteTreeW(HKEY_CLASSES_ROOT, key_path);
+  LONG rc = RegDeleteTreeW(HKEY_CLASSES_ROOT, key_path);
+  if (rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND && rc != ERROR_PATH_NOT_FOUND) {
+    return HRESULT_FROM_WIN32(rc);
+  }
   return S_OK;
 }

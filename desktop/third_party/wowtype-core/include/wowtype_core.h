@@ -16,7 +16,7 @@
  * 删函数或改参数含义时升主版本。外壳启动时用 wowtype_abi_version() 比对主版本。
  * 规则见 docs/ABI.md。 */
 #define WOWTYPE_ABI_VERSION_MAJOR 1
-#define WOWTYPE_ABI_VERSION_MINOR 22
+#define WOWTYPE_ABI_VERSION_MINOR 23
 
 #ifdef __cplusplus
 extern "C" {
@@ -537,6 +537,7 @@ typedef struct {
                              * 「译」都只翻一句：译文上屏（按过回车、译好了才上屏的在 tick 的 frame 里）、Esc、
                              * Shift+回车、单按 Shift、在「译」里再双击 / 按互译键都回到进来前的模式（中或英），
                              * 这些 frame 带 mode_changed，外壳要跟上。打到一半双击：拼音带进「译」接着打 */
+    int numeric_punct_halfwidth; /* 1.23 起：符号自动转换（数字间部分中文标点自动替换为英文半角，如 12：00 → 12:00），默认 1 */
 } WowtypeSessionConfig;
 
 /* 一次调用之后外壳要做的事。归会话所有，和里面的字符串一起在同一个会话的下一次调用前有效。
@@ -583,6 +584,7 @@ typedef struct {
     size_t choice_index;    /* 1.12 起：这次上屏的候选在列表里的位置（1 起）；不是选候选为 0 */
     size_t cand_start;      /* 1.18 起：显示的第一个候选在全部候选里的序号（显示的第 i 个是 cand_start + i，
                              * 传给 wowtype_session_can_forget / _forget、_choose 用） */
+    int delete_before;      /* 1.23 起：提交 commit 之前先删光标前的字符数（数字间符号自动转换用） */
 } WowtypeFrame;
 
 /* 建会话。engine 可以传 NULL（词库没载入好时也能打字，载入好了用 set_engine 补上）；

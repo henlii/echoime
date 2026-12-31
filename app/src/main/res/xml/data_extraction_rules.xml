@@ -16,6 +16,15 @@
         <exclude
             domain="file"
             path="echoime/models" />
+        <exclude
+            domain="sharedpref"
+            path="." />
+        <exclude
+            domain="file"
+            path="echoime_transfer_chat.json" />
+        <exclude
+            domain="database"
+            path="echo_prediction_history.db" />
     </cloud-backup>
     <device-transfer>
         <exclude
@@ -33,5 +42,14 @@
         <exclude
             domain="file"
             path="echoime/models" />
+        <exclude
+            domain="sharedpref"
+            path="." />
+        <exclude
+            domain="file"
+            path="echoime_transfer_chat.json" />
+        <exclude
+            domain="database"
+            path="echo_prediction_history.db" />
     </device-transfer>
 </data-extraction-rules>

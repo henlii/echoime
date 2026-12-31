@@ -688,4 +688,24 @@
     <string name="echo_update_banner_title">EchoIME v%1$s ready</string>
     <string name="echo_update_one_tap">Install</string>
     <string name="echo_update_latest">Already up to date</string>
+    <string name="echo_kbd_cat_appearance">Appearance &amp; Size</string>
+    <string name="echo_kbd_cat_toolbar">Toolbar &amp; Hints</string>
+    <string name="echo_kbd_cat_gestures">Keys &amp; Gestures</string>
+    <string name="echo_kbd_cat_feedback">Haptics &amp; Sound</string>
+    <string name="echo_kbd_sum_reset_on_focus">Return to the main keyboard from emoji, symbol, or clipboard panels when switching fields</string>
+    <string name="echo_kbd_sum_expand_toolbar">Show quick action icons when idle; turn off to keep the toolbar collapsed</string>
+    <string name="echo_kbd_sum_toolbar_labels">Display short text labels below toolbar icons</string>
+    <string name="echo_kbd_sum_inline_suggestions">Show password manager (e.g. Bitwarden) and OTP autofill chips on the toolbar</string>
+    <string name="echo_kbd_sum_popup">Show a magnified key preview bubble above keys when pressed</string>
+    <string name="echo_kbd_sum_keep_uppercase">Always display uppercase letters on key caps regardless of shift state</string>
+    <string name="echo_kbd_sum_expand_area">Extend touch areas of edge keys to the screen borders</string>
+    <string name="echo_kbd_sum_space_swipe">Swipe left or right on the space bar to move the cursor</string>
+    <string name="echo_kbd_sum_kbd_swipe">Swipe left or right across the keyboard to move the cursor</string>
+    <string name="echo_kbd_sum_lang_key">Show the language / input method switch key on the bottom row</string>
+    <string name="echo_cand_cat_virtual">Virtual Keyboard Candidate Bar</string>
+    <string name="echo_cand_cat_floating">External Keyboard Floating Window</string>
+    <string name="echo_adv_cat_system_voice">System Voice IME Entry</string>
+    <string name="echo_adv_cat_data">User Data</string>
+    <string name="echo_adv_system_voice_title">Show third-party voice IME button</string>
+    <string name="echo_adv_system_voice_summary">Show an extra toolbar button to switch to a system third-party voice IME, separate from EchoIME built-in voice</string>
 </resources>

@@ -29,14 +29,18 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.fcitx.fcitx5.android.BuildConfig
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -45,12 +49,14 @@ object EchoUpdateManager {
     const val DEFAULT_MANIFEST_URL =
         "https://github.com/henlii/echoime/releases/latest/download/update-manifest.json"
     private const val CHECK_INTERVAL_MS = 10L * 60L * 1000L
+    private const val MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val client = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
+        .followSslRedirects(false)
         .build()
 
     @Serializable
@@ -206,8 +212,57 @@ object EchoUpdateManager {
     }
 
     private fun isValidHttpUrl(url: String): Boolean {
-        val u = url.trim()
-        return u.startsWith("https://") || u.startsWith("http://")
+        val parsed = url.trim().toHttpUrlOrNull() ?: return false
+        if (parsed.scheme == "https") return true
+        if (parsed.scheme != "http") return false
+        val host = parsed.host.lowercase(Locale.ROOT)
+        if (host == "localhost" || host == "::1" || host.endsWith(".local")) return true
+        val parts = host.split('.')
+        if (parts.size == 4) {
+            val o = IntArray(4)
+            for (i in 0 until 4) {
+                val v = parts[i].toIntOrNull() ?: return false
+                if (v !in 0..255) return false
+                o[i] = v
+            }
+            return o[0] == 10 ||
+                o[0] == 127 ||
+                (o[0] == 172 && o[1] in 16..31) ||
+                (o[0] == 192 && o[1] == 168) ||
+                (o[0] == 100 && o[1] in 64..127) ||
+                (o[0] == 169 && o[1] == 254)
+        }
+        if (host.contains(':')) {
+            val clean = host.trim('[', ']')
+            return clean == "::1" ||
+                clean.startsWith("fc") || clean.startsWith("fd") ||
+                clean.startsWith("fe8") || clean.startsWith("fe9") ||
+                clean.startsWith("fea") || clean.startsWith("feb")
+        }
+        return false
+    }
+
+    private fun readBodyBoundedUtf8(body: okhttp3.ResponseBody?, maxBytes: Int): String {
+        if (body == null) return ""
+        val contentLength = body.contentLength()
+        if (contentLength > maxBytes) {
+            throw IOException("更新清单响应超过上限")
+        }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        body.byteStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IOException("更新清单响应超过上限")
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     fun selectBestApk(
@@ -248,9 +303,12 @@ object EchoUpdateManager {
             val isCustomUrl = custom.isNotEmpty()
             val baseUrl = custom.ifEmpty { DEFAULT_MANIFEST_URL }
             if (!isValidHttpUrl(baseUrl)) {
-                return@withContext Result.failure(IllegalArgumentException("更新清单地址必须为 http:// 或 https://"))
+                return@withContext Result.failure(IllegalArgumentException("公网更新清单仅允许使用 https://，内网地址方可使用 http://"))
             }
-            val urls = candidateUrls(baseUrl, mirror)
+            val urls = candidateUrls(baseUrl, mirror).filter { isValidHttpUrl(it) }
+            if (urls.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("无有效的更新清单地址"))
+            }
 
             var lastErr: Throwable? = null
             var saw404 = false
@@ -274,7 +332,7 @@ object EchoUpdateManager {
                         if (!resp.isSuccessful) {
                             error("更新清单请求失败（HTTP ${resp.code}）")
                         }
-                        resp.body?.string().orEmpty()
+                        readBodyBoundedUtf8(resp.body, MAX_MANIFEST_BYTES)
                     }
                     body = res
                     break
@@ -469,7 +527,10 @@ object EchoUpdateManager {
             }
 
             val mirror = AppPrefs.getInstance().echoVoice.modelMirrorPrefix.getValue()
-            val dlUrls = candidateUrls(update.url, mirror)
+            val dlUrls = candidateUrls(update.url, mirror).filter { isValidHttpUrl(it) }
+            if (dlUrls.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("安装包下载地址仅允许使用 https:// 或内网 http://"))
+            }
             var lastErr: Throwable? = null
             var ok = false
 
@@ -548,6 +609,7 @@ object EchoUpdateManager {
             partFile.delete()
             throw e
         } catch (t: Throwable) {
+            partFile.delete()
             Result.failure(t)
         } finally {
             downloadInFlight.set(false)
@@ -567,21 +629,27 @@ object EchoUpdateManager {
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}")
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(permIntent)
+            runCatching { context.startActivity(permIntent) }.onFailure {
+                Toast.makeText(context, "无法打开安装权限设置页", Toast.LENGTH_SHORT).show()
+            }
             return false
         }
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${BuildConfig.APPLICATION_ID}.echoime.fileprovider",
-            apkFile
-        )
-        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(installIntent)
-        return true
+        return runCatching {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${BuildConfig.APPLICATION_ID}.echoime.fileprovider",
+                apkFile
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(installIntent)
+            true
+        }.onFailure {
+            Toast.makeText(context, "无法调起系统安装器：${it.message ?: "请手动安装"}", Toast.LENGTH_SHORT).show()
+        }.getOrDefault(false)
     }
 
     fun cleanupObsoleteCache(context: Context) {

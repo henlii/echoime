@@ -302,15 +302,7 @@ pub fn merge_custom_phrase_file(target: &Path, incoming: &Path) -> Result<bool, 
         existing_raw.push('\n');
     }
     existing_raw.push_str(&append_buf);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建 Rime 目录失败：{e}"))?;
-    }
-    let tmp = PathBuf::from(format!("{}.tmp", target.to_string_lossy()));
-    fs::write(&tmp, existing_raw.as_bytes()).map_err(|e| format!("写入常用语临时文件失败：{e}"))?;
-    if target.exists() {
-        let _ = fs::remove_file(target);
-    }
-    fs::rename(&tmp, target).map_err(|e| format!("替换常用语文件失败：{e}"))?;
+    crate::config::write_bytes_atomic(target, existing_raw.as_bytes())?;
     Ok(true)
 }
 
@@ -525,10 +517,7 @@ pub fn sync_rime_webdav_with_hook(
 
     if state_dirty {
         if let Ok(raw) = serde_json::to_string_pretty(&state) {
-            let tmp = sync_root.join(".echoime_webdav_state.json.tmp");
-            if fs::write(&tmp, raw.as_bytes()).is_ok() {
-                let _ = fs::rename(&tmp, &state_path);
-            }
+            let _ = crate::config::write_bytes_atomic(&state_path, raw.as_bytes());
         }
     }
 

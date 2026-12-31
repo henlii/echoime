@@ -82,21 +82,25 @@ class EchoEnumDisplayAttributeInfo : public IEnumTfDisplayAttributeInfo {
   }
   STDMETHODIMP Next(ULONG ulCount, ITfDisplayAttributeInfo** rgInfo, ULONG* pcFetched) override {
     if (pcFetched) *pcFetched = 0;
-    if (!rgInfo || ulCount == 0) return E_INVALIDARG;
+    if (ulCount > 1 && !pcFetched) return E_INVALIDARG;
+    if (ulCount == 0) return S_OK;
+    if (!rgInfo) return E_INVALIDARG;
+    ULONG fetched = 0;
     if (idx_ == 0) {
       rgInfo[0] = new EchoDisplayAttributeInfo();
       idx_ = 1;
-      if (pcFetched) *pcFetched = 1;
-      return S_OK;
+      fetched = 1;
     }
-    return S_FALSE;
+    if (pcFetched) *pcFetched = fetched;
+    return (fetched == ulCount) ? S_OK : S_FALSE;
   }
   STDMETHODIMP Reset() override {
     idx_ = 0;
     return S_OK;
   }
   STDMETHODIMP Skip(ULONG ulCount) override {
-    if (idx_ == 0 && ulCount > 0) {
+    if (ulCount == 0) return S_OK;
+    if (idx_ == 0) {
       idx_ = 1;
       return (ulCount == 1) ? S_OK : S_FALSE;
     }

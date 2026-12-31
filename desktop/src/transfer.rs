@@ -334,18 +334,23 @@ impl TransferEngine {
                 msg.direction = "in".to_string();
                 msg.transport = "webdav".to_string();
                 msg.status = "received".to_string();
-                if !msg.remote_path.is_empty()
-                    && validate_transfer_remote_path(&msg.remote_path).is_ok()
-                    && msg.file_size <= MAX_MANUAL_DOWNLOAD_BYTES
-                {
+                if !msg.remote_path.is_empty() {
+                    if validate_transfer_remote_path(&msg.remote_path).is_err()
+                        || msg.file_size > MAX_MANUAL_DOWNLOAD_BYTES
+                    {
+                        continue;
+                    }
                     let safe_name = sanitize_attachment_name(&msg.file_name);
                     let dest = unique_dest_path(downloads_dir, &safe_name);
-                    if client
-                        .download_to_file(&msg.remote_path, &dest, MAX_MANUAL_DOWNLOAD_BYTES)
-                        .is_ok()
-                    {
-                        msg.local_path = dest.to_string_lossy().to_string();
-                        let _ = client.delete(&msg.remote_path);
+                    match client.download_to_file(&msg.remote_path, &dest, MAX_MANUAL_DOWNLOAD_BYTES) {
+                        Ok(_) => {
+                            msg.local_path = dest.to_string_lossy().to_string();
+                            let _ = client.delete(&msg.remote_path);
+                        }
+                        Err(_) => {
+                            // 下载失败时保留远端 JSON 与附件以便下次重试（超时后再由 TTL 清理）
+                            continue;
+                        }
                     }
                 }
                 let _ = client.delete(&remote_json);
@@ -391,6 +396,9 @@ pub fn session_pair_key(a: &str, b: &str) -> String {
 }
 
 pub fn validate_transfer_remote_path(path: &str) -> Result<(), SyncError> {
+    if path.contains('\\') || path.contains(':') {
+        return Err(SyncError::NonRetryable("路径包含非法字符".to_string()));
+    }
     if !path.starts_with("echoime-transfer/inbox/")
         && !path.starts_with("echoime-transfer/shared/")
         && !path.starts_with("echoime-transfer/sessions/")

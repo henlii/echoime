@@ -59,7 +59,8 @@ class EchoAsrClient(
         model: String,
         language: String = "",
         prompt: String = "",
-        fileName: String = "voice.wav"
+        fileName: String = "voice.wav",
+        onCancelReady: ((() -> Unit) -> Unit)? = null
     ): Result<TranscriptionResult> = runCatching {
         require(wavBytes.isNotEmpty()) { "音频数据为空" }
         val effectiveModel = model.trim().ifEmpty { "whisper-1" }
@@ -92,12 +93,21 @@ class EchoAsrClient(
                     .post(multipart)
                     .applyBearerAuth(apiKey)
                     .build()
-                httpClient.newCall(req).execute()
+                val call = httpClient.newCall(req)
+                onCancelReady?.invoke { call.cancel() }
+                try {
+                    call.execute()
+                } catch (e: IOException) {
+                    if (call.isCanceled()) {
+                        throw NonRetryableSyncException("已取消转写", e)
+                    }
+                    throw e
+                }
             },
             handleResponse = { response, endpointUrl, usedBackup ->
                 when (response.code) {
                     in 200..299 -> {
-                        val raw = response.body?.string().orEmpty().trim()
+                        val raw = readBodyBoundedUtf8(response.body, MAX_JSON_RESPONSE_BYTES).trim()
                         val text = parseTranscriptionText(raw)
                         TranscriptionResult(
                             text = text,
@@ -107,7 +117,11 @@ class EchoAsrClient(
                     }
                     401, 403 -> throw NonRetryableSyncException("ASR 认证失败（HTTP ${response.code}），请检查 API Key")
                     in 400..499 -> {
-                        val errSnippet = response.body?.string().orEmpty().take(160)
+                        val errSnippet = readBodyBoundedUtf8(
+                            response.body,
+                            MAX_ERROR_BODY_BYTES,
+                            throwOnExceed = false
+                        ).take(160)
                         throw NonRetryableSyncException("ASR 请求失败（HTTP ${response.code}）：$errSnippet")
                     }
                     else -> throw IOException("ASR 服务异常（HTTP ${response.code}）")
@@ -142,7 +156,41 @@ class EchoAsrClient(
         attempt.value
     }
 
+    private fun readBodyBoundedUtf8(
+        body: okhttp3.ResponseBody?,
+        maxBytes: Int,
+        throwOnExceed: Boolean = true
+    ): String {
+        if (body == null) return ""
+        val contentLength = body.contentLength()
+        if (throwOnExceed && contentLength > maxBytes) {
+            throw IOException("ASR 响应体超过上限")
+        }
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        body.byteStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                if (total + n > maxBytes) {
+                    if (throwOnExceed) {
+                        throw IOException("ASR 响应体超过上限")
+                    }
+                    val allow = maxBytes - total
+                    if (allow > 0) out.write(buf, 0, allow)
+                    break
+                }
+                out.write(buf, 0, n)
+                total += n
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     companion object {
+        private const val MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024
+        private const val MAX_ERROR_BODY_BYTES = 4 * 1024
         private val MEDIA_TYPE_WAV = "audio/wav".toMediaType()
         private val json = Json { ignoreUnknownKeys = true }
 

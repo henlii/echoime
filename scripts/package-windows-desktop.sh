@@ -20,7 +20,15 @@ PORTABLE_ZIP="$DESKTOP_DIR/dist/EchoIME-Windows-x64-${VERSION}-portable.zip"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 echo "[0/5] 构建微信极简风桌面前端 (desktop/webui) ..."
-(cd "$DESKTOP_DIR/webui" && npm install --no-audit --no-fund && npm run build)
+(
+    cd "$DESKTOP_DIR/webui"
+    if [ -f package-lock.json ]; then
+        npm ci --no-audit --no-fund
+    else
+        npm install --no-audit --no-fund
+    fi
+    npm run build
+)
 
 echo "[1/5] 交叉编译 echoime-companion.exe (x86_64-pc-windows-gnu release) ..."
 (cd "$DESKTOP_DIR" && cargo build --release --target x86_64-pc-windows-gnu)
@@ -42,6 +50,7 @@ rm -rf "$STAGE_DIR/rime.dll" "$STAGE_DIR/rime-ice.zip" "$STAGE_DIR/rime-data" "$
 cp "$DESKTOP_DIR/target/x86_64-pc-windows-gnu/release/echoime-companion.exe" "$STAGE_DIR/"
 cp "$DESKTOP_DIR/runtime/WebView2Loader.dll" "$STAGE_DIR/"
 cp -r "$DESKTOP_DIR/runtime/wowtype-data" "$STAGE_DIR/wowtype-data"
+find "$STAGE_DIR/wowtype-data" -name '*.wcache' -delete
 if [ -f "$ROOT_DIR/scripts/daily-colloquial.tsv" ]; then
     mkdir -p "$STAGE_DIR/wowtype-data/seed-packs"
     cp "$ROOT_DIR/scripts/daily-colloquial.tsv" "$STAGE_DIR/wowtype-data/seed-packs/daily_chat.tsv"

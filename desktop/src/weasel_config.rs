@@ -461,12 +461,7 @@ fn write_patch_yaml_atomic(path: &Path, patch: Mapping) -> Result<(), String> {
     root.insert(Value::String("patch".to_string()), Value::Mapping(patch));
     let yaml_str =
         serde_yaml::to_string(&Value::Mapping(root)).map_err(|e| format!("序列化 YAML 失败：{e}"))?;
-    let tmp = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
-    fs::write(&tmp, yaml_str.as_bytes()).map_err(|e| format!("写入临时配置失败：{e}"))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path).map_err(|e| format!("替换配置文件失败：{e}"))
+    crate::config::write_bytes_atomic(path, yaml_str.as_bytes())
 }
 
 fn build_scheme_mapping(spec: &WeaselThemeSpec) -> Result<Value, String> {

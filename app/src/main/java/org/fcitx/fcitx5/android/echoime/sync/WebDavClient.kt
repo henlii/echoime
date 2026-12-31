@@ -206,7 +206,7 @@ class WebDavClient(
                 handleResponse = { response, endpointUrl, usedBackup ->
                     when (response.code) {
                         200, 207 -> {
-                            val body = response.body?.string().orEmpty()
+                            val body = readBodyBoundedUtf8(response.body, MAX_PROPFIND_XML_BYTES)
                             val requestedPath = buildUrl(endpointUrl, relativeDir, trailingSlash = true).encodedPath
                             val entries = if (depth == "0" || body.isBlank()) {
                                 emptyList()
@@ -236,7 +236,11 @@ class WebDavClient(
         }
     }
 
-    fun getFile(relativePath: String, targetFile: File): Result<EndpointMeta> {
+    fun getFile(
+        relativePath: String,
+        targetFile: File,
+        maxBytes: Long = Long.MAX_VALUE
+    ): Result<EndpointMeta> {
         return runCatching {
             targetFile.parentFile?.let { parent ->
                 if (!parent.exists() && !parent.mkdirs()) {
@@ -257,11 +261,25 @@ class WebDavClient(
                     when (response.code) {
                         200 -> {
                             val body = response.body ?: throw IOException("WebDAV GET 响应体为空：$relativePath")
+                            val contentLength = body.contentLength()
+                            if (contentLength > maxBytes) {
+                                throw NonRetryableSyncException("远端文件超过下载上限：$relativePath")
+                            }
                             val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
                             try {
                                 body.byteStream().buffered().use { input ->
                                     tmpFile.outputStream().buffered().use { output ->
-                                        input.copyTo(output)
+                                        val buf = ByteArray(16 * 1024)
+                                        var total = 0L
+                                        while (true) {
+                                            val n = input.read(buf)
+                                            if (n <= 0) break
+                                            total += n
+                                            if (total > maxBytes) {
+                                                throw NonRetryableSyncException("远端文件超过下载上限：$relativePath")
+                                            }
+                                            output.write(buf, 0, n)
+                                        }
                                     }
                                 }
                                 if (!tmpFile.renameTo(targetFile)) {
@@ -309,12 +327,36 @@ class WebDavClient(
         }
     }
 
+    private fun readBodyBoundedUtf8(body: okhttp3.ResponseBody?, maxBytes: Int): String {
+        if (body == null) return ""
+        val contentLength = body.contentLength()
+        if (contentLength > maxBytes) {
+            throw IOException("WebDAV 响应体超过上限（${maxBytes / (1024 * 1024)} MB）")
+        }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        body.byteStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IOException("WebDAV 响应体超过上限（${maxBytes / (1024 * 1024)} MB）")
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun Request.Builder.applyAuth(): Request.Builder {
         config.basicAuthHeader()?.let { header("Authorization", it) }
         return this
     }
 
     companion object {
+        private const val MAX_PROPFIND_XML_BYTES = 2 * 1024 * 1024
         private val MEDIA_TYPE_XML = "application/xml; charset=utf-8".toMediaType()
         private val MEDIA_TYPE_JSON = "application/json; charset=utf-8".toMediaType()
         private val MEDIA_TYPE_OCTET_STREAM = "application/octet-stream".toMediaType()

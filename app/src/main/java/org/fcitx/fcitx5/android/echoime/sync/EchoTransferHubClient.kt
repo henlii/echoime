@@ -210,6 +210,30 @@ object EchoTransferHubClient {
         return out
     }
 
+    private fun readBodyBoundedUtf8(body: okhttp3.ResponseBody?, maxBytes: Int, throwOnExceed: Boolean = true): String {
+        if (body == null) return ""
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        body.byteStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                if (total + n > maxBytes) {
+                    if (throwOnExceed) {
+                        throw IOException("服务端响应体超过大小上限")
+                    }
+                    val allow = maxBytes - total
+                    if (allow > 0) out.write(buf, 0, allow)
+                    break
+                }
+                out.write(buf, 0, n)
+                total += n
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun extractErrorMessage(code: Int, body: String): String {
         runCatching {
             val idx = body.indexOf("\"error\"")
@@ -244,16 +268,18 @@ object EchoTransferHubClient {
                 config.authorizationHeader()?.let { reqBuilder.header("Authorization", it) }
                 val attempt = runCatching {
                     EchoHttpClients.shared.newCall(reqBuilder.build()).execute().use { resp ->
-                        val body = resp.body?.string().orEmpty()
                         if (resp.code == 200) {
+                            val body = readBodyBoundedUtf8(resp.body, 2 * 1024 * 1024)
                             val parsed = json.decodeFromString<HubPeersResponse>(body)
                             val now = System.currentTimeMillis()
                             parsed.peers
                                 .filter { !it.nodeId.equals(selfId, ignoreCase = true) }
                                 .map { it.toSyncNetworkNode(now) }
                         } else if (resp.code in 400..499) {
+                            val body = readBodyBoundedUtf8(resp.body, 4 * 1024, throwOnExceed = false)
                             throw NonRetryableSyncException(extractErrorMessage(resp.code, body))
                         } else {
+                            val body = readBodyBoundedUtf8(resp.body, 4 * 1024, throwOnExceed = false)
                             throw IOException(extractErrorMessage(resp.code, body))
                         }
                     }
@@ -310,11 +336,16 @@ object EchoTransferHubClient {
                 config.authorizationHeader()?.let { rb.header("Authorization", it) }
                 val attempt = runCatching {
                     EchoHttpClients.shared.newCall(rb.build()).execute().use { resp ->
-                        val body = resp.body?.string().orEmpty()
                         when (resp.code) {
                             in 200..299 -> Unit
-                            in 400..499 -> throw NonRetryableSyncException(extractErrorMessage(resp.code, body))
-                            else -> throw IOException(extractErrorMessage(resp.code, body))
+                            in 400..499 -> {
+                                val body = readBodyBoundedUtf8(resp.body, 4 * 1024, throwOnExceed = false)
+                                throw NonRetryableSyncException(extractErrorMessage(resp.code, body))
+                            }
+                            else -> {
+                                val body = readBodyBoundedUtf8(resp.body, 4 * 1024, throwOnExceed = false)
+                                throw IOException(extractErrorMessage(resp.code, body))
+                            }
                         }
                     }
                 }
@@ -351,11 +382,16 @@ object EchoTransferHubClient {
             config.authorizationHeader()?.let { rb.header("Authorization", it) }
             val attempt = runCatching {
                 relayTransferClient.newCall(rb.build()).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
                     when (resp.code) {
                         in 200..299 -> Unit
-                        in 400..499 -> throw NonRetryableSyncException(extractErrorMessage(resp.code, body))
-                        else -> throw IOException(extractErrorMessage(resp.code, body))
+                        in 400..499 -> {
+                            val body = readBodyBoundedUtf8(resp.body, 4 * 1024, throwOnExceed = false)
+                            throw NonRetryableSyncException(extractErrorMessage(resp.code, body))
+                        }
+                        else -> {
+                            val body = readBodyBoundedUtf8(resp.body, 4 * 1024, throwOnExceed = false)
+                            throw IOException(extractErrorMessage(resp.code, body))
+                        }
                     }
                 }
             }
@@ -532,7 +568,7 @@ object EchoTransferHubClient {
         selfId: String,
         offer: HubRelayOfferEvent
     ) {
-        if (offer.contentLength > EchoFileTransferEngine.MAX_TRANSFER_FILE_BYTES) return
+        if (offer.contentLength < 0L || offer.contentLength > EchoFileTransferEngine.MAX_TRANSFER_FILE_BYTES) return
         val meta = runCatching {
             val decoded = offer.metaB64.decodeBase64()?.toByteArray() ?: return@runCatching null
             json.decodeFromString<DirectFileMeta>(decoded.toString(Charsets.UTF_8))
@@ -550,6 +586,10 @@ object EchoTransferHubClient {
         authHeader?.let { rb.header("Authorization", it) }
 
         val recvDir = File(ctx.cacheDir, EchoFileTransferEngine.TRANSFER_CACHE_DIR).apply { mkdirs() }
+        if (!EchoDirectTransferServer.prepareReceiveStorage(recvDir, offer.contentLength)) {
+            Timber.w("Insufficient storage for relay file ${offer.streamId} (${offer.contentLength} bytes)")
+            return
+        }
         val safeName = EchoDirectTransferServer.sanitizeFileName(meta.fileName)
         var dest = File(recvDir, safeName)
         if (dest.exists()) {
@@ -561,15 +601,32 @@ object EchoTransferHubClient {
         val ok = runCatching {
             relayTransferClient.newCall(rb.build()).execute().use { resp ->
                 if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-                val input = resp.body?.byteStream() ?: throw IOException("empty body")
+                val body = resp.body ?: throw IOException("empty body")
+                val respLen = body.contentLength()
+                if (respLen > EchoFileTransferEngine.MAX_TRANSFER_FILE_BYTES) {
+                    throw IOException("exceeded 256 MB limit")
+                }
+                if (respLen > offer.contentLength &&
+                    !EchoDirectTransferServer.prepareReceiveStorage(recvDir, respLen)
+                ) {
+                    throw IOException("insufficient storage")
+                }
+                val input = body.byteStream()
                 FileOutputStream(tmp).use { fos ->
                     val buf = ByteArray(64 * 1024)
+                    var nextSpaceCheck = 4L * 1024 * 1024
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
                         totalBytes += n
                         if (totalBytes > EchoFileTransferEngine.MAX_TRANSFER_FILE_BYTES) {
                             throw IOException("exceeded 256 MB limit")
+                        }
+                        if (totalBytes >= nextSpaceCheck) {
+                            nextSpaceCheck = totalBytes + 4L * 1024 * 1024
+                            if (recvDir.usableSpace < EchoDirectTransferServer.MIN_FREE_SPACE_BUFFER_BYTES) {
+                                throw IOException("insufficient storage")
+                            }
                         }
                         fos.write(buf, 0, n)
                     }

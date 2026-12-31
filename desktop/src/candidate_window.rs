@@ -206,6 +206,35 @@ mod win_impl {
         rect: D2D_RECT_F,
     }
 
+    enum WinOp {
+        ShowTopmostNoActivate(HWND),
+        Hide(HWND),
+    }
+
+    fn apply_win_ops(ops: Vec<WinOp>) {
+        for op in ops {
+            unsafe {
+                match op {
+                    WinOp::ShowTopmostNoActivate(hwnd) => {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    WinOp::Hide(hwnd) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
+            }
+        }
+    }
+
     struct UiThreadState {
         d2d: D2dContext,
         cand_hwnd: HWND,
@@ -254,10 +283,40 @@ mod win_impl {
         bar_drag_start_win: (i32, i32),
         bar_down_hit: BarHit,
         bar_tooltip_hit: BarHit,
+
+        // 延迟到释放 RefCell 借用后再执行的 Win32 窗口显示/隐藏操作，彻底避免重入借用冲突
+        pending_win_ops: Vec<WinOp>,
     }
 
     thread_local! {
         static UI_STATE: RefCell<Option<UiThreadState>> = const { RefCell::new(None) };
+    }
+
+    fn with_ui_state<R>(f: impl FnOnce(&mut UiThreadState) -> R) -> Option<R> {
+        let mut ops = Vec::new();
+        let res = UI_STATE.with(|cell| {
+            if let Ok(mut b) = cell.try_borrow_mut() {
+                if let Some(ref mut st) = *b {
+                    let r = f(st);
+                    ops = std::mem::take(&mut st.pending_win_ops);
+                    return Some(r);
+                }
+            }
+            None
+        });
+        apply_win_ops(ops);
+        res
+    }
+
+    fn with_ui_state_ref<R>(f: impl FnOnce(&UiThreadState) -> R) -> Option<R> {
+        UI_STATE.with(|cell| {
+            if let Ok(b) = cell.try_borrow() {
+                if let Some(ref st) = *b {
+                    return Some(f(st));
+                }
+            }
+            None
+        })
     }
 
     fn point_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
@@ -359,9 +418,7 @@ mod win_impl {
 
         fn render_candidate(&mut self) {
             let Some(ev) = self.last_event.clone() else {
-                unsafe {
-                    let _ = ShowWindow(self.cand_hwnd, SW_HIDE);
-                }
+                self.pending_win_ops.push(WinOp::Hide(self.cand_hwnd));
                 return;
             };
             if !ev.visible || (ev.context.preedit.is_empty() && ev.context.candidates.is_empty()) {
@@ -369,9 +426,7 @@ mod win_impl {
                 self.prev_rect = None;
                 self.next_rect = None;
                 self.cand_hover = CandHit::None;
-                unsafe {
-                    let _ = ShowWindow(self.cand_hwnd, SW_HIDE);
-                }
+                self.pending_win_ops.push(WinOp::Hide(self.cand_hwnd));
                 return;
             }
 
@@ -1238,18 +1293,8 @@ mod win_impl {
             );
 
             if ok {
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.cand_hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                    let _ = ShowWindow(self.cand_hwnd, SW_SHOWNOACTIVATE);
-                }
+                self.pending_win_ops
+                    .push(WinOp::ShowTopmostNoActivate(self.cand_hwnd));
             }
         }
 
@@ -1300,17 +1345,9 @@ mod win_impl {
             self.pill_pos = (wx, wy);
             self.pill_dpi = dpi;
             self.render_mode_pill(255);
+            self.pending_win_ops
+                .push(WinOp::ShowTopmostNoActivate(self.pill_hwnd));
             unsafe {
-                let _ = SetWindowPos(
-                    self.pill_hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                let _ = ShowWindow(self.pill_hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetTimer(Some(self.pill_hwnd), TIMER_PILL_FADE, 30, None);
             }
         }
@@ -1376,8 +1413,8 @@ mod win_impl {
             self.pill_shown_at = None;
             unsafe {
                 let _ = KillTimer(Some(self.pill_hwnd), TIMER_PILL_FADE);
-                let _ = ShowWindow(self.pill_hwnd, SW_HIDE);
             }
+            self.pending_win_ops.push(WinOp::Hide(self.pill_hwnd));
         }
 
         fn tick_mode_pill(&mut self) {
@@ -1403,8 +1440,8 @@ mod win_impl {
             self.bar_tooltip_hit = BarHit::None;
             unsafe {
                 let _ = KillTimer(Some(self.bar_hwnd), TIMER_BAR_TOOLTIP);
-                let _ = ShowWindow(self.tip_hwnd, SW_HIDE);
             }
+            self.pending_win_ops.push(WinOp::Hide(self.tip_hwnd));
         }
 
         fn bar_tooltip_text(hit: BarHit, caps_lock: bool) -> Option<&'static str> {
@@ -1493,27 +1530,15 @@ mod win_impl {
             );
             if ok {
                 self.bar_tooltip_hit = hit;
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.tip_hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                    let _ = ShowWindow(self.tip_hwnd, SW_SHOWNOACTIVATE);
-                }
+                self.pending_win_ops
+                    .push(WinOp::ShowTopmostNoActivate(self.tip_hwnd));
             }
         }
 
         fn render_floating_bar(&mut self) {
             if !self.prefs.show_floating_bar || !self.ime_active {
                 self.hide_bar_tooltip();
-                unsafe {
-                    let _ = ShowWindow(self.bar_hwnd, SW_HIDE);
-                }
+                self.pending_win_ops.push(WinOp::Hide(self.bar_hwnd));
                 return;
             }
             let theme = self.current_theme();
@@ -1740,18 +1765,8 @@ mod win_impl {
 
             // 仅在由隐藏转为显示时提升一次 TOPMOST；已可见时原地刷新，避免悬停重绘把悬浮条顶到弹出菜单上方
             if ok && !was_visible {
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.bar_hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                    let _ = ShowWindow(self.bar_hwnd, SW_SHOWNOACTIVATE);
-                }
+                self.pending_win_ops
+                    .push(WinOp::ShowTopmostNoActivate(self.bar_hwnd));
             }
         }
     }
@@ -1794,69 +1809,75 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cand_wnd_proc_inner(hwnd, msg, wparam, lparam)
+        }))
+        .unwrap_or(LRESULT(0))
+    }
+
+    unsafe fn cand_wnd_proc_inner(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_SETTINGCHANGE => {
-                UI_STATE.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
-                        let dark = is_system_dark_mode();
-                        if dark != st.system_dark {
-                            st.system_dark = dark;
-                            st.render_candidate();
-                            st.render_floating_bar();
-                        }
+                with_ui_state(|st| {
+                    let dark = is_system_dark_mode();
+                    if dark != st.system_dark {
+                        st.system_dark = dark;
+                        st.render_candidate();
+                        st.render_floating_bar();
                     }
                 });
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == TIMER_BAR_AUTOHIDE => {
                 let _ = KillTimer(Some(hwnd), TIMER_BAR_AUTOHIDE);
-                UI_STATE.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
-                        if st.pending_hide_bar && !st.bar_dragging {
-                            st.pending_hide_bar = false;
-                            st.ime_active = false;
-                            let _ = KillTimer(Some(hwnd), TIMER_CAPS_POLL);
-                            st.render_floating_bar();
-                        }
+                with_ui_state(|st| {
+                    if st.pending_hide_bar && !st.bar_dragging {
+                        st.pending_hide_bar = false;
+                        st.ime_active = false;
+                        let _ = KillTimer(Some(hwnd), TIMER_CAPS_POLL);
+                        st.render_floating_bar();
                     }
                 });
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == TIMER_CAPS_POLL => {
-                UI_STATE.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
-                        if !st.ime_active {
-                            let _ = KillTimer(Some(hwnd), TIMER_CAPS_POLL);
-                            return;
+                with_ui_state(|st| {
+                    if !st.ime_active {
+                        let _ = KillTimer(Some(hwnd), TIMER_CAPS_POLL);
+                        return;
+                    }
+                    if st
+                        .caps_event_at
+                        .is_some_and(|t| t.elapsed().as_millis() < CAPS_TSF_DEBOUNCE_MS)
+                    {
+                        return;
+                    }
+                    let os_caps = is_os_caps_lock_on();
+                    if os_caps != st.last_status.is_caps_lock {
+                        st.last_status.is_caps_lock = os_caps;
+                        st.render_floating_bar();
+                        if st.bar_tooltip_hit == BarHit::Ascii {
+                            st.show_bar_tooltip(BarHit::Ascii);
                         }
-                        if st
-                            .caps_event_at
-                            .is_some_and(|t| t.elapsed().as_millis() < CAPS_TSF_DEBOUNCE_MS)
-                        {
-                            return;
-                        }
-                        let os_caps = is_os_caps_lock_on();
-                        if os_caps != st.last_status.is_caps_lock {
-                            st.last_status.is_caps_lock = os_caps;
-                            st.render_floating_bar();
-                            if st.bar_tooltip_hit == BarHit::Ascii {
-                                st.show_bar_tooltip(BarHit::Ascii);
-                            }
-                            let cand_visible =
-                                st.last_event.as_ref().is_some_and(|ev| ev.visible);
-                            if !cand_visible {
-                                let caret =
-                                    st.last_event.as_ref().map(|ev| ev.caret).unwrap_or_default();
-                                let badge = if os_caps {
-                                    "大写"
-                                } else if st.last_status.is_ascii_mode {
-                                    "英"
-                                } else {
-                                    "中"
-                                };
-                                st.show_mode_pill(badge, caret);
-                            }
+                        let cand_visible =
+                            st.last_event.as_ref().is_some_and(|ev| ev.visible);
+                        if !cand_visible {
+                            let caret =
+                                st.last_event.as_ref().map(|ev| ev.caret).unwrap_or_default();
+                            let badge = if os_caps {
+                                "大写"
+                            } else if st.last_status.is_ascii_mode {
+                                "英"
+                            } else {
+                                "中"
+                            };
+                            st.show_mode_pill(badge, caret);
                         }
                     }
                 });
@@ -1865,70 +1886,68 @@ mod win_impl {
             WM_ECHO_RENDER => {
                 let ev = latest_event().lock().ok().and_then(|mut g| g.take());
                 if let Some(ev) = ev {
-                    UI_STATE.with(|cell| {
-                        if let Some(ref mut st) = *cell.borrow_mut() {
-                            let badge = ev.mode_badge.clone();
-                            let caret = ev.caret;
-                            let visible = ev.visible;
-                            let active = ev.ime_active;
-                            let became_active = active && !st.ime_active;
-                            let mut status_changed = false;
-                            let mut caps_changed = false;
-                            if active {
-                                let mut incoming_status = ev.status.clone();
-                                // 以系统真实 CapsLock 开关位为准，避免非按键事件（FocusIn/SetOption 等）用过期回退值覆盖悬浮条
-                                incoming_status.is_caps_lock = if badge.as_deref() == Some("大写") {
-                                    true
-                                } else {
-                                    is_os_caps_lock_on()
-                                };
-                                caps_changed =
-                                    st.last_status.is_caps_lock != incoming_status.is_caps_lock;
-                                if caps_changed || badge.as_deref() == Some("大写") {
-                                    st.caps_event_at = Some(Instant::now());
-                                }
-                                status_changed = st.last_status.is_ascii_mode
-                                    != incoming_status.is_ascii_mode
-                                    || st.last_status.is_simplified != incoming_status.is_simplified
-                                    || caps_changed;
-                                st.last_status = incoming_status;
+                    with_ui_state(|st| {
+                        let badge = ev.mode_badge.clone();
+                        let caret = ev.caret;
+                        let visible = ev.visible;
+                        let active = ev.ime_active;
+                        let became_active = active && !st.ime_active;
+                        let mut status_changed = false;
+                        let mut caps_changed = false;
+                        if active {
+                            let mut incoming_status = ev.status.clone();
+                            // 以系统真实 CapsLock 开关位为准，避免非按键事件（FocusIn/SetOption 等）用过期回退值覆盖悬浮条
+                            incoming_status.is_caps_lock = if badge.as_deref() == Some("大写") {
+                                true
+                            } else {
+                                is_os_caps_lock_on()
+                            };
+                            caps_changed =
+                                st.last_status.is_caps_lock != incoming_status.is_caps_lock;
+                            if caps_changed || badge.as_deref() == Some("大写") {
+                                st.caps_event_at = Some(Instant::now());
                             }
-                            st.cand_hover = CandHit::None;
-                            st.last_event = Some(ev);
-                            st.render_candidate();
-                            if active {
-                                if st.pending_hide_bar {
-                                    let _ = KillTimer(Some(hwnd), TIMER_BAR_AUTOHIDE);
-                                    st.pending_hide_bar = false;
-                                }
-                                st.ime_active = true;
-                                if became_active {
-                                    let _ = SetTimer(
-                                        Some(hwnd),
-                                        TIMER_CAPS_POLL,
-                                        CAPS_POLL_MS,
-                                        None,
-                                    );
-                                }
-                                if status_changed || became_active {
-                                    st.render_floating_bar();
-                                }
-                                if caps_changed && st.bar_tooltip_hit == BarHit::Ascii {
-                                    st.show_bar_tooltip(BarHit::Ascii);
-                                }
-                            } else if st.ime_active && !st.pending_hide_bar {
-                                st.pending_hide_bar = true;
+                            status_changed = st.last_status.is_ascii_mode
+                                != incoming_status.is_ascii_mode
+                                || st.last_status.is_simplified != incoming_status.is_simplified
+                                || caps_changed;
+                            st.last_status = incoming_status;
+                        }
+                        st.cand_hover = CandHit::None;
+                        st.last_event = Some(ev);
+                        st.render_candidate();
+                        if active {
+                            if st.pending_hide_bar {
+                                let _ = KillTimer(Some(hwnd), TIMER_BAR_AUTOHIDE);
+                                st.pending_hide_bar = false;
+                            }
+                            st.ime_active = true;
+                            if became_active {
                                 let _ = SetTimer(
                                     Some(hwnd),
-                                    TIMER_BAR_AUTOHIDE,
-                                    BAR_AUTOHIDE_DEBOUNCE_MS,
+                                    TIMER_CAPS_POLL,
+                                    CAPS_POLL_MS,
                                     None,
                                 );
                             }
-                            if let Some(b) = badge {
-                                if !visible {
-                                    st.show_mode_pill(&b, caret);
-                                }
+                            if status_changed || became_active {
+                                st.render_floating_bar();
+                            }
+                            if caps_changed && st.bar_tooltip_hit == BarHit::Ascii {
+                                st.show_bar_tooltip(BarHit::Ascii);
+                            }
+                        } else if st.ime_active && !st.pending_hide_bar {
+                            st.pending_hide_bar = true;
+                            let _ = SetTimer(
+                                Some(hwnd),
+                                TIMER_BAR_AUTOHIDE,
+                                BAR_AUTOHIDE_DEBOUNCE_MS,
+                                None,
+                            );
+                        }
+                        if let Some(b) = badge {
+                            if !visible {
+                                st.show_mode_pill(&b, caret);
                             }
                         }
                     });
@@ -1938,13 +1957,11 @@ mod win_impl {
             WM_ECHO_PREFS => {
                 let prefs = latest_prefs().lock().ok().and_then(|mut g| g.take());
                 if let Some(prefs) = prefs {
-                    UI_STATE.with(|cell| {
-                        if let Some(ref mut st) = *cell.borrow_mut() {
-                            st.prefs = prefs;
-                            st.ensure_bar_initial_pos();
-                            st.render_candidate();
-                            st.render_floating_bar();
-                        }
+                    with_ui_state(|st| {
+                        st.prefs = prefs;
+                        st.ensure_bar_initial_pos();
+                        st.render_candidate();
+                        st.render_floating_bar();
                     });
                 }
                 LRESULT(0)
@@ -1952,11 +1969,9 @@ mod win_impl {
             WM_ECHO_VOICE => {
                 let rec = latest_voice().lock().ok().and_then(|mut g| g.take());
                 if let Some(rec) = rec {
-                    UI_STATE.with(|cell| {
-                        if let Some(ref mut st) = *cell.borrow_mut() {
-                            st.prefs.voice_recording = rec;
-                            st.render_floating_bar();
-                        }
+                    with_ui_state(|st| {
+                        st.prefs.voice_recording = rec;
+                        st.render_floating_bar();
                     });
                 }
                 LRESULT(0)
@@ -1980,46 +1995,37 @@ mod win_impl {
             WM_MOUSEMOVE => {
                 let px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                UI_STATE.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
-                        if !st.cand_tracking {
-                            let mut tme = TRACKMOUSEEVENT {
-                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                                dwFlags: TME_LEAVE,
-                                hwndTrack: hwnd,
-                                dwHoverTime: 0,
-                            };
-                            let _ = TrackMouseEvent(&mut tme);
-                            st.cand_tracking = true;
-                        }
-                        let hit = hit_test_cand(st, px, py);
-                        if hit != st.cand_hover {
-                            st.cand_hover = hit;
-                            st.render_candidate();
-                        }
+                with_ui_state(|st| {
+                    if !st.cand_tracking {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        st.cand_tracking = true;
+                    }
+                    let hit = hit_test_cand(st, px, py);
+                    if hit != st.cand_hover {
+                        st.cand_hover = hit;
+                        st.render_candidate();
                     }
                 });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                UI_STATE.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
-                        st.cand_tracking = false;
-                        if st.cand_hover != CandHit::None {
-                            st.cand_hover = CandHit::None;
-                            st.render_candidate();
-                        }
+                with_ui_state(|st| {
+                    st.cand_tracking = false;
+                    if st.cand_hover != CandHit::None {
+                        st.cand_hover = CandHit::None;
+                        st.render_candidate();
                     }
                 });
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                let hand = UI_STATE.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .map(|st| st.cand_hover != CandHit::None)
-                        .unwrap_or(false)
-                });
+                let hand = with_ui_state_ref(|st| st.cand_hover != CandHit::None).unwrap_or(false);
                 if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
                     SetCursor(Some(cur));
                 }
@@ -2028,39 +2034,37 @@ mod win_impl {
             WM_LBUTTONUP => {
                 let px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                UI_STATE.with(|cell| {
-                    if let Some(ref st) = *cell.borrow() {
-                        let Some(ref ev) = st.last_event else {
-                            return;
-                        };
-                        match hit_test_cand(st, px, py) {
-                            CandHit::Candidate(hit_idx) => {
-                                if let Some(h) = st.cand_hits.get(hit_idx) {
-                                    send_cmd(ImeUiCommand::SelectCandidate {
-                                        session_id: ev.session_id,
-                                        page_no: Some(h.page_no),
-                                        index: h.index,
-                                        label: h.label.clone(),
-                                    });
-                                }
-                            }
-                            CandHit::PrevPage
-                                if ev.context.page_no > 0
-                                    || !ev.context.expanded_rows.is_empty() =>
-                            {
-                                send_cmd(ImeUiCommand::ChangePage {
+                with_ui_state_ref(|st| {
+                    let Some(ref ev) = st.last_event else {
+                        return;
+                    };
+                    match hit_test_cand(st, px, py) {
+                        CandHit::Candidate(hit_idx) => {
+                            if let Some(h) = st.cand_hits.get(hit_idx) {
+                                send_cmd(ImeUiCommand::SelectCandidate {
                                     session_id: ev.session_id,
-                                    backward: true,
+                                    page_no: Some(h.page_no),
+                                    index: h.index,
+                                    label: h.label.clone(),
                                 });
                             }
-                            CandHit::NextPage if !ev.context.is_last_page => {
-                                send_cmd(ImeUiCommand::ChangePage {
-                                    session_id: ev.session_id,
-                                    backward: false,
-                                });
-                            }
-                            _ => {}
                         }
+                        CandHit::PrevPage
+                            if ev.context.page_no > 0
+                                || !ev.context.expanded_rows.is_empty() =>
+                        {
+                            send_cmd(ImeUiCommand::ChangePage {
+                                session_id: ev.session_id,
+                                backward: true,
+                            });
+                        }
+                        CandHit::NextPage if !ev.context.is_last_page => {
+                            send_cmd(ImeUiCommand::ChangePage {
+                                session_id: ev.session_id,
+                                backward: false,
+                            });
+                        }
+                        _ => {}
                     }
                 });
                 LRESULT(0)
@@ -2068,19 +2072,17 @@ mod win_impl {
             WM_RBUTTONUP => {
                 let px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                UI_STATE.with(|cell| {
-                    if let Some(ref st) = *cell.borrow() {
-                        let Some(ref ev) = st.last_event else {
-                            return;
-                        };
-                        if let CandHit::Candidate(hit_idx) = hit_test_cand(st, px, py) {
-                            if let Some(h) = st.cand_hits.get(hit_idx) {
-                                send_cmd(ImeUiCommand::DeleteCandidate {
-                                    session_id: ev.session_id,
-                                    page_no: Some(h.page_no),
-                                    index: h.index,
-                                });
-                            }
+                with_ui_state_ref(|st| {
+                    let Some(ref ev) = st.last_event else {
+                        return;
+                    };
+                    if let CandHit::Candidate(hit_idx) = hit_test_cand(st, px, py) {
+                        if let Some(h) = st.cand_hits.get(hit_idx) {
+                            send_cmd(ImeUiCommand::DeleteCandidate {
+                                session_id: ev.session_id,
+                                page_no: Some(h.page_no),
+                                index: h.index,
+                            });
                         }
                     }
                 });
@@ -2088,22 +2090,20 @@ mod win_impl {
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                UI_STATE.with(|cell| {
-                    if let Some(ref st) = *cell.borrow() {
-                        if let Some(ref ev) = st.last_event {
-                            if delta > 0
-                                && (ev.context.page_no > 0 || !ev.context.expanded_rows.is_empty())
-                            {
-                                send_cmd(ImeUiCommand::ChangePage {
-                                    session_id: ev.session_id,
-                                    backward: true,
-                                });
-                            } else if delta < 0 && !ev.context.is_last_page {
-                                send_cmd(ImeUiCommand::ChangePage {
-                                    session_id: ev.session_id,
-                                    backward: false,
-                                });
-                            }
+                with_ui_state_ref(|st| {
+                    if let Some(ref ev) = st.last_event {
+                        if delta > 0
+                            && (ev.context.page_no > 0 || !ev.context.expanded_rows.is_empty())
+                        {
+                            send_cmd(ImeUiCommand::ChangePage {
+                                session_id: ev.session_id,
+                                backward: true,
+                            });
+                        } else if delta < 0 && !ev.context.is_last_page {
+                            send_cmd(ImeUiCommand::ChangePage {
+                                session_id: ev.session_id,
+                                backward: false,
+                            });
                         }
                     }
                 });
@@ -2120,18 +2120,17 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        match msg {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER if wparam.0 == TIMER_PILL_FADE => {
-                UI_STATE.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
-                        st.tick_mode_pill();
-                    }
+                with_ui_state(|st| {
+                    st.tick_mode_pill();
                 });
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+        }))
+        .unwrap_or(LRESULT(0))
     }
 
     unsafe extern "system" fn tip_wnd_proc(
@@ -2140,10 +2139,13 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_MOUSEACTIVATE {
-            return LRESULT(MA_NOACTIVATE as isize);
-        }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if msg == WM_MOUSEACTIVATE {
+                return LRESULT(MA_NOACTIVATE as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }))
+        .unwrap_or(LRESULT(0))
     }
 
     unsafe extern "system" fn bar_wnd_proc(
@@ -2168,14 +2170,10 @@ mod win_impl {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER if wparam.0 == TIMER_BAR_TOOLTIP => {
                 let _ = KillTimer(Some(hwnd), TIMER_BAR_TOOLTIP);
-                UI_STATE.with(|cell| {
-                    if let Ok(mut b) = cell.try_borrow_mut() {
-                        if let Some(ref mut st) = *b {
-                            if !st.bar_dragging && st.bar_hover != BarHit::None {
-                                let hit = st.bar_hover;
-                                st.show_bar_tooltip(hit);
-                            }
-                        }
+                with_ui_state(|st| {
+                    if !st.bar_dragging && st.bar_hover != BarHit::None {
+                        let hit = st.bar_hover;
+                        st.show_bar_tooltip(hit);
                     }
                 });
                 LRESULT(0)
@@ -2183,92 +2181,79 @@ mod win_impl {
             WM_MOUSEMOVE => {
                 let px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                UI_STATE.with(|cell| {
-                    if let Ok(mut b) = cell.try_borrow_mut() {
-                        if let Some(ref mut st) = *b {
-                            if st.bar_dragging {
-                                st.hide_bar_tooltip();
-                                let mut cur = POINT::default();
-                                if GetCursorPos(&mut cur).is_ok() {
-                                    let dx = cur.x - st.bar_drag_start_cursor.x;
-                                    let dy = cur.y - st.bar_drag_start_cursor.y;
-                                    if dx.abs() > 4 || dy.abs() > 4 {
-                                        st.bar_drag_moved = true;
-                                    }
-                                    if st.bar_drag_moved {
-                                        let (dpi, work) = monitor_dpi_and_work_area(cur.x, cur.y);
-                                        let scale = (dpi / 96.0).clamp(1.0, 4.0);
-                                        let win_w = ((FLOAT_BAR_W + SHADOW_PAD * 2.0) * scale)
-                                            .ceil() as i32;
-                                        let win_h = ((FLOAT_BAR_H + SHADOW_PAD * 2.0) * scale)
-                                            .ceil() as i32;
-                                        let pad_px = (SHADOW_PAD * scale).round() as i32;
-                                        st.bar_dpi = dpi;
-                                        st.bar_scale = scale;
-                                        st.bar_x = (st.bar_drag_start_win.0 + dx).clamp(
-                                            work.left - pad_px + 4,
-                                            work.right - win_w + pad_px - 4,
-                                        );
-                                        st.bar_y = (st.bar_drag_start_win.1 + dy).clamp(
-                                            work.top - pad_px + 4,
-                                            work.bottom - win_h + pad_px - 4,
-                                        );
-                                        st.render_floating_bar();
-                                    }
-                                }
-                                return;
+                with_ui_state(|st| {
+                    if st.bar_dragging {
+                        st.hide_bar_tooltip();
+                        let mut cur = POINT::default();
+                        if GetCursorPos(&mut cur).is_ok() {
+                            let dx = cur.x - st.bar_drag_start_cursor.x;
+                            let dy = cur.y - st.bar_drag_start_cursor.y;
+                            if dx.abs() > 4 || dy.abs() > 4 {
+                                st.bar_drag_moved = true;
                             }
-                            if !st.bar_tracking {
-                                let mut tme = TRACKMOUSEEVENT {
-                                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                                    dwFlags: TME_LEAVE,
-                                    hwndTrack: hwnd,
-                                    dwHoverTime: 0,
-                                };
-                                let _ = TrackMouseEvent(&mut tme);
-                                st.bar_tracking = true;
-                            }
-                            let hit = hit_test_bar(st, px, py);
-                            if hit != st.bar_hover {
-                                st.bar_hover = hit;
+                            if st.bar_drag_moved {
+                                let (dpi, work) = monitor_dpi_and_work_area(cur.x, cur.y);
+                                let scale = (dpi / 96.0).clamp(1.0, 4.0);
+                                let win_w = ((FLOAT_BAR_W + SHADOW_PAD * 2.0) * scale)
+                                    .ceil() as i32;
+                                let win_h = ((FLOAT_BAR_H + SHADOW_PAD * 2.0) * scale)
+                                    .ceil() as i32;
+                                let pad_px = (SHADOW_PAD * scale).round() as i32;
+                                st.bar_dpi = dpi;
+                                st.bar_scale = scale;
+                                st.bar_x = (st.bar_drag_start_win.0 + dx).clamp(
+                                    work.left - pad_px + 4,
+                                    work.right - win_w + pad_px - 4,
+                                );
+                                st.bar_y = (st.bar_drag_start_win.1 + dy).clamp(
+                                    work.top - pad_px + 4,
+                                    work.bottom - win_h + pad_px - 4,
+                                );
                                 st.render_floating_bar();
-                                st.hide_bar_tooltip();
-                                if hit != BarHit::None {
-                                    let _ = SetTimer(
-                                        Some(hwnd),
-                                        TIMER_BAR_TOOLTIP,
-                                        BAR_TOOLTIP_DELAY_MS,
-                                        None,
-                                    );
-                                }
                             }
+                        }
+                        return;
+                    }
+                    if !st.bar_tracking {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        st.bar_tracking = true;
+                    }
+                    let hit = hit_test_bar(st, px, py);
+                    if hit != st.bar_hover {
+                        st.bar_hover = hit;
+                        st.render_floating_bar();
+                        st.hide_bar_tooltip();
+                        if hit != BarHit::None {
+                            let _ = SetTimer(
+                                Some(hwnd),
+                                TIMER_BAR_TOOLTIP,
+                                BAR_TOOLTIP_DELAY_MS,
+                                None,
+                            );
                         }
                     }
                 });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                UI_STATE.with(|cell| {
-                    if let Ok(mut b) = cell.try_borrow_mut() {
-                        if let Some(ref mut st) = *b {
-                            st.bar_tracking = false;
-                            st.hide_bar_tooltip();
-                            if st.bar_hover != BarHit::None {
-                                st.bar_hover = BarHit::None;
-                                st.render_floating_bar();
-                            }
-                        }
+                with_ui_state(|st| {
+                    st.bar_tracking = false;
+                    st.hide_bar_tooltip();
+                    if st.bar_hover != BarHit::None {
+                        st.bar_hover = BarHit::None;
+                        st.render_floating_bar();
                     }
                 });
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                let hand = UI_STATE.with(|cell| {
-                    cell.try_borrow()
-                        .ok()
-                        .and_then(|b| b.as_ref().map(|st| st.bar_hover != BarHit::None))
-                        .unwrap_or(false)
-                });
+                let hand = with_ui_state_ref(|st| st.bar_hover != BarHit::None).unwrap_or(false);
                 if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
                     SetCursor(Some(cur));
                 }
@@ -2277,22 +2262,18 @@ mod win_impl {
             WM_LBUTTONDOWN => {
                 let px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let should_capture = UI_STATE.with(|cell| {
-                    if let Ok(mut b) = cell.try_borrow_mut() {
-                        if let Some(ref mut st) = *b {
-                            st.hide_bar_tooltip();
-                            let mut cur = POINT::default();
-                            let _ = GetCursorPos(&mut cur);
-                            st.bar_dragging = true;
-                            st.bar_drag_moved = false;
-                            st.bar_drag_start_cursor = cur;
-                            st.bar_drag_start_win = (st.bar_x, st.bar_y);
-                            st.bar_down_hit = hit_test_bar(st, px, py);
-                            return true;
-                        }
-                    }
-                    false
-                });
+                let should_capture = with_ui_state(|st| {
+                    st.hide_bar_tooltip();
+                    let mut cur = POINT::default();
+                    let _ = GetCursorPos(&mut cur);
+                    st.bar_dragging = true;
+                    st.bar_drag_moved = false;
+                    st.bar_drag_start_cursor = cur;
+                    st.bar_drag_start_win = (st.bar_x, st.bar_y);
+                    st.bar_down_hit = hit_test_bar(st, px, py);
+                    true
+                })
+                .unwrap_or(false);
                 // 必须在释放 RefCell 借用后再调用 SetCapture，避免同步重入 WM_CAPTURECHANGED
                 if should_capture {
                     SetCapture(hwnd);
@@ -2300,32 +2281,29 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let action = UI_STATE.with(|cell| {
-                    if let Ok(mut b) = cell.try_borrow_mut() {
-                        if let Some(ref mut st) = *b {
-                            if st.bar_dragging {
-                                st.bar_dragging = false;
-                                let moved = st.bar_drag_moved;
-                                st.bar_drag_moved = false;
-                                let pos = (st.bar_x, st.bar_y);
-                                let hit = st.bar_down_hit;
-                                let caps_lock = st.last_status.is_caps_lock;
-                                let bar_rect = st.bar_card_screen_rect();
-                                st.hide_bar_tooltip();
-                                if st.pending_hide_bar {
-                                    let _ = SetTimer(
-                                        Some(st.cand_hwnd),
-                                        TIMER_BAR_AUTOHIDE,
-                                        BAR_AUTOHIDE_DEBOUNCE_MS,
-                                        None,
-                                    );
-                                }
-                                return Some((moved, pos, hit, caps_lock, bar_rect));
-                            }
+                let action = with_ui_state(|st| {
+                    if st.bar_dragging {
+                        st.bar_dragging = false;
+                        let moved = st.bar_drag_moved;
+                        st.bar_drag_moved = false;
+                        let pos = (st.bar_x, st.bar_y);
+                        let hit = st.bar_down_hit;
+                        let caps_lock = st.last_status.is_caps_lock;
+                        let bar_rect = st.bar_card_screen_rect();
+                        st.hide_bar_tooltip();
+                        if st.pending_hide_bar {
+                            let _ = SetTimer(
+                                Some(st.cand_hwnd),
+                                TIMER_BAR_AUTOHIDE,
+                                BAR_AUTOHIDE_DEBOUNCE_MS,
+                                None,
+                            );
                         }
+                        return Some((moved, pos, hit, caps_lock, bar_rect));
                     }
                     None
-                });
+                })
+                .flatten();
                 // 先释放 RefCell 再调 ReleaseCapture，彻底避免 WM_CAPTURECHANGED 重入导致 RefCell panic
                 if let Some((moved, pos, hit, caps_lock, bar_rect)) = action {
                     let _ = ReleaseCapture();
@@ -2382,14 +2360,9 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
-                let bar_rect = UI_STATE.with(|cell| {
-                    if let Ok(mut b) = cell.try_borrow_mut() {
-                        if let Some(ref mut st) = *b {
-                            st.hide_bar_tooltip();
-                            return Some(st.bar_card_screen_rect());
-                        }
-                    }
-                    None
+                let bar_rect = with_ui_state(|st| {
+                    st.hide_bar_tooltip();
+                    st.bar_card_screen_rect()
                 });
                 if let Some(r) = bar_rect {
                     send_cmd(ImeUiCommand::ShowFloatingBarMenu {
@@ -2575,9 +2548,12 @@ mod win_impl {
                 bar_drag_start_win: (0, 0),
                 bar_down_hit: BarHit::None,
                 bar_tooltip_hit: BarHit::None,
+                pending_win_ops: Vec::new(),
             };
             st.ensure_bar_initial_pos();
             st.render_floating_bar();
+            let init_ops = std::mem::take(&mut st.pending_win_ops);
+            apply_win_ops(init_ops);
 
             CAND_HWND_RAW.store(cand_hwnd.0 as isize, Ordering::SeqCst);
             UI_STATE.with(|cell| {
@@ -2585,7 +2561,7 @@ mod win_impl {
             });
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

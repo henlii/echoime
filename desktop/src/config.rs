@@ -164,6 +164,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub ime_auto_space_cn_en: bool,
     #[serde(default = "default_true")]
+    pub ime_auto_convert_symbol: bool,
+    #[serde(default = "default_true")]
+    pub ime_auto_pair_punct: bool,
+    #[serde(default = "default_true")]
     pub ime_remember_app_mode: bool,
     #[serde(default)]
     pub offline_privacy_mode: bool,
@@ -332,6 +336,8 @@ impl Default for AppConfig {
             onboarding_completed: false,
             ime_emoji_enabled: true,
             ime_auto_space_cn_en: false,
+            ime_auto_convert_symbol: true,
+            ime_auto_pair_punct: true,
             ime_remember_app_mode: true,
             offline_privacy_mode: false,
             correction_default_migrated_v2: false,
@@ -526,26 +532,135 @@ impl AppConfig {
     }
 
     pub fn load_or_default(path: &Path) -> Self {
-        let mut cfg = fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
-            .unwrap_or_default();
+        let mut cfg = match fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("config.json");
+                    let backup = path.with_file_name(format!("{fname}.corrupt.{ts}"));
+                    let backup_ok = fs::rename(path, &backup).is_ok()
+                        || fs::copy(path, &backup).is_ok();
+                    let msg = if backup_ok {
+                        format!(
+                            "配置文件 {} 解析失败（{e}），已备份至 {} 并恢复默认配置",
+                            path.display(),
+                            backup.display()
+                        )
+                    } else {
+                        format!(
+                            "配置文件 {} 解析失败（{e}），备份失败，已恢复默认配置",
+                            path.display()
+                        )
+                    };
+                    eprintln!("[EchoIME] {msg}");
+                    let log_path = data_dir().join("echoime.log");
+                    if let Some(parent) = log_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if let Ok(mut f) = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path)
+                    {
+                        use std::io::Write as _;
+                        let _ = writeln!(f, "[startup] {msg}");
+                    }
+                    AppConfig::default()
+                }
+            },
+            Err(_) => AppConfig::default(),
+        };
         cfg.resolve_defaults();
         cfg
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
-        }
         let body = serde_json::to_string_pretty(self).map_err(|e| format!("序列化配置失败：{e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, body.as_bytes()).map_err(|e| format!("写入临时配置失败：{e}"))?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path).map_err(|e| format!("替换配置文件失败：{e}"))
+        write_bytes_atomic(path, body.as_bytes())
     }
+}
+
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 生成同目录下的唯一临时文件路径（含进程 ID 与原子递增序号，避免多线程/多实例冲突）。
+pub fn unique_temp_path(dest: &Path, tag: &str) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    parent.join(format!(".{fname}.{tag}.{pid}.{seq}.tmp"))
+}
+
+/// 原子替换目标文件（绝不先 `remove_file(dest)`，避免落盘中途崩溃导致原文件丢失）。
+pub fn atomic_rename_replace(src: &Path, dest: &Path) -> std::io::Result<()> {
+    match fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    MoveFileExW, MOVEFILE_REPLACE_EXISTING,
+                };
+                let src_w: Vec<u16> = src
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let dest_w: Vec<u16> = dest
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let ok = unsafe {
+                    MoveFileExW(src_w.as_ptr(), dest_w.as_ptr(), MOVEFILE_REPLACE_EXISTING)
+                };
+                if ok != 0 {
+                    return Ok(());
+                }
+                let _ = err;
+                Err(std::io::Error::last_os_error())
+            }
+            #[cfg(not(windows))]
+            {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// 写入唯一临时文件并原子替换目标路径。
+pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    let tmp = unique_temp_path(path, "write");
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入临时文件失败：{e}"));
+    }
+    if let Err(e) = atomic_rename_replace(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("原子替换文件失败：{e}"));
+    }
+    Ok(())
 }
 
 pub fn is_valid_device_id(id: &str) -> bool {

@@ -581,10 +581,10 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
             .create()
 
         var summarizeJob: kotlinx.coroutines.Job? = null
-        var summarizeCall: okhttp3.Call? = null
+        var summarizeCancel: (() -> Unit)? = null
         dialog.setOnDismissListener {
-            summarizeCall?.cancel()
-            summarizeCall = null
+            summarizeCancel?.invoke()
+            summarizeCancel = null
             summarizeJob?.cancel()
             summarizeJob = null
         }
@@ -624,11 +624,11 @@ class EchoAiSettingsFragment : PaddingPreferenceFragment() {
                             userContent = userContent,
                             model = llmModel,
                             temperature = 0.3,
-                            onCallCreated = { summarizeCall = it },
+                            onCancelReady = { summarizeCancel = it },
                             onDelta = {}
                         )
                     }
-                    summarizeCall = null
+                    summarizeCancel = null
                     if (!dialog.isShowing) return@launch
                     btn.isEnabled = true
                     btn.setText(R.string.echo_ai_style_profile_summarize_btn)

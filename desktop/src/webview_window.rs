@@ -184,6 +184,46 @@ mod win_impl {
         f(args, out)
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct ComGuid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const IID_IUNKNOWN: ComGuid = ComGuid {
+        data1: 0x0000_0000,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    // ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler
+    const IID_CREATE_ENV_HANDLER: ComGuid = ComGuid {
+        data1: 0x4E8A_3389,
+        data2: 0xC9D8,
+        data3: 0x4BD2,
+        data4: [0xB6, 0xB5, 0x12, 0x4F, 0xEE, 0x6C, 0xC1, 0x4D],
+    };
+    // ICoreWebView2CreateCoreWebView2ControllerCompletedHandler
+    const IID_CREATE_CTRL_HANDLER: ComGuid = ComGuid {
+        data1: 0x6C48_19F3,
+        data2: 0xC9B7,
+        data3: 0x4260,
+        data4: [0x81, 0x27, 0xC9, 0xF5, 0xBD, 0xE7, 0xF6, 0x8C],
+    };
+    // ICoreWebView2WebMessageReceivedEventHandler
+    const IID_WEB_MSG_HANDLER: ComGuid = ComGuid {
+        data1: 0x5721_3F19,
+        data2: 0x00E6,
+        data3: 0x49FA,
+        data4: [0x8E, 0x07, 0x89, 0x8E, 0xA0, 0x1E, 0xCB, 0xD2],
+    };
+
+    const E_POINTER: HRESULT = 0x8000_4003u32 as i32;
+    const E_NOINTERFACE: HRESULT = 0x8000_4002u32 as i32;
+
     // ==================== 通用 COM 回调对象 ====================
     #[repr(C)]
     struct CallbackVtbl {
@@ -197,6 +237,7 @@ mod win_impl {
     struct ComCallback {
         vtbl: *const CallbackVtbl,
         ref_count: AtomicU32,
+        expected_iid: ComGuid,
         kind: WindowKind,
         on_invoke: fn(WindowKind, isize, *mut c_void),
     }
@@ -210,15 +251,26 @@ mod win_impl {
 
     unsafe extern "system" fn cb_qi(
         this: *mut c_void,
-        _riid: *const c_void,
+        riid: *const c_void,
         ppv: *mut *mut c_void,
     ) -> HRESULT {
         if ppv.is_null() {
-            return -2147467261; // E_POINTER
+            return E_POINTER;
         }
-        *ppv = this;
-        cb_add_ref(this);
-        0 // S_OK
+        if riid.is_null() {
+            *ppv = null_mut();
+            return E_NOINTERFACE;
+        }
+        let requested = *(riid as *const ComGuid);
+        let obj = &*(this as *const ComCallback);
+        if requested == IID_IUNKNOWN || requested == obj.expected_iid {
+            *ppv = this;
+            cb_add_ref(this);
+            0 // S_OK
+        } else {
+            *ppv = null_mut();
+            E_NOINTERFACE
+        }
     }
 
     unsafe extern "system" fn cb_add_ref(this: *mut c_void) -> u32 {
@@ -250,11 +302,13 @@ mod win_impl {
 
     fn make_callback(
         kind: WindowKind,
+        expected_iid: ComGuid,
         on_invoke: fn(WindowKind, isize, *mut c_void),
     ) -> *mut c_void {
         Box::into_raw(Box::new(ComCallback {
             vtbl: &CALLBACK_VTBL,
             ref_count: AtomicU32::new(1),
+            expected_iid,
             kind,
             on_invoke,
         })) as *mut c_void
@@ -394,7 +448,7 @@ mod win_impl {
             out
         });
         for (k, hwnd) in to_attach {
-            let cb = make_callback(k, on_controller_created);
+            let cb = make_callback(k, IID_CREATE_CTRL_HANDLER, on_controller_created);
             unsafe {
                 let _ = env_create_controller(env_ptr, hwnd, cb);
                 com_release(cb);
@@ -428,7 +482,7 @@ mod win_impl {
                 com_release(settings_ptr);
             }
 
-            let msg_cb = make_callback(kind, on_web_message_received);
+            let msg_cb = make_callback(kind, IID_WEB_MSG_HANDLER, on_web_message_received);
             let mut token: i64 = 0;
             let _ = wv_add_web_message_received(wv_ptr, msg_cb, &mut token);
             com_release(msg_cb);
@@ -627,7 +681,7 @@ mod win_impl {
             }
         });
         if !existing_env.is_null() {
-            let cb = make_callback(kind, on_controller_created);
+            let cb = make_callback(kind, IID_CREATE_CTRL_HANDLER, on_controller_created);
             let _ = env_create_controller(existing_env, hwnd, cb);
             com_release(cb);
         } else if need_create {
@@ -652,7 +706,7 @@ mod win_impl {
             let user_data = data_dir().join("WebView2");
             let _ = std::fs::create_dir_all(&user_data);
             let ud_w = to_wide(&user_data.to_string_lossy());
-            let cb = make_callback(kind, on_env_created);
+            let cb = make_callback(kind, IID_CREATE_ENV_HANDLER, on_env_created);
             let hr = create_fn(null(), ud_w.as_ptr(), null_mut(), cb);
             com_release(cb);
             if hr < 0 {

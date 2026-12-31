@@ -80,7 +80,7 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub config: RwLock<AppConfig>,
     pub paused: AtomicBool,
-    pub shutdown: AtomicBool,
+    pub shutdown: Arc<AtomicBool>,
 
     pub sc_healthy: AtomicBool,
     pub webdav_healthy: AtomicBool,
@@ -113,6 +113,7 @@ pub struct AppState {
     pub ai_status: RwLock<String>,
     pub ai_busy: AtomicBool,
     pub ai_cancel: AtomicBool,
+    pub ai_req_gen: AtomicU64,
     pub last_foreground_hwnd: AtomicIsize,
 
     // 桌面 3 期：内置独立 librime 引擎与命名管道句柄、本地剪贴板历史
@@ -144,7 +145,7 @@ impl AppState {
             config_path,
             config: RwLock::new(config),
             paused: AtomicBool::new(initial_paused),
-            shutdown: AtomicBool::new(false),
+            shutdown: Arc::new(AtomicBool::new(false)),
             sc_healthy: AtomicBool::new(false),
             webdav_healthy: AtomicBool::new(false),
             sse_connected: AtomicBool::new(false),
@@ -173,6 +174,7 @@ impl AppState {
             ai_status: RwLock::new("就绪".to_string()),
             ai_busy: AtomicBool::new(false),
             ai_cancel: AtomicBool::new(false),
+            ai_req_gen: AtomicU64::new(0),
             last_foreground_hwnd: AtomicIsize::new(0),
             builtin_ime: RwLock::new(None),
             clipboard_history: Mutex::new(ClipboardHistoryStore::load_or_default(
@@ -271,6 +273,18 @@ impl AppState {
 
     pub fn sc_cache_dir(&self) -> PathBuf {
         data_dir().join("cache").join("syncclipboard")
+    }
+
+    pub fn sc_upload_tmp_dir(&self) -> PathBuf {
+        data_dir().join("cache").join("syncclipboard_push")
+    }
+
+    pub fn clipboard_history_images_dir(&self) -> PathBuf {
+        data_dir().join("cache").join("clipboard_history")
+    }
+
+    pub fn transfer_outbox_dir(&self) -> PathBuf {
+        data_dir().join("cache").join("transfer_outbox")
     }
 
     pub fn clipboard_history_path(&self) -> PathBuf {

@@ -28,6 +28,8 @@ object RimeSyncController {
 
     suspend fun triggerDeploy(): Result<Unit> = executeSubConfig("deploy")
 
+    suspend fun triggerReloadPunct(): Result<Unit> = executeSubConfig("reload_punct")
+
     private suspend fun executeSubConfig(path: String): Result<Unit> = mutex.withLock {
         withContext(Dispatchers.IO) {
             runCatching {

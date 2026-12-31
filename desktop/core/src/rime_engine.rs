@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 pub struct KeyProcessOutput {
     pub eaten: bool,
     pub commit: Option<String>,
+    pub cursor_delta: i32,
+    pub delete_before: u32,
+    pub delete_next: bool,
     pub context: ImeContext,
     pub status: ImeStatus,
 }
@@ -30,6 +33,9 @@ pub trait ImeBackend {
     fn has_session(&self, session_id: u64) -> bool;
     fn update_surrounding_context(&mut self, _session_id: u64, _left: &str, _right: &str) {}
     fn set_no_learn(&mut self, _session_id: u64, _no_learn: bool) {}
+    fn context_tail_char(&self, _session_id: u64) -> Option<char> {
+        None
+    }
     fn process_key(&mut self, session_id: u64, keycode: i32, mask: i32) -> KeyProcessOutput;
     fn commit_composition(&mut self, session_id: u64) -> KeyProcessOutput;
     fn clear_composition(&mut self, session_id: u64) -> KeyProcessOutput;
@@ -68,6 +74,7 @@ pub struct IpcRouter<B: ImeBackend> {
     last_status: HashMap<u64, ImeStatus>,
     fallback_ascii_mode: bool,
     fallback_simplified: bool,
+    fallback_ascii_punct: bool,
     fallback_caps_lock: Option<bool>,
     emoji_enabled: bool,
     auto_space_cn_en: bool,
@@ -124,6 +131,7 @@ impl<B: ImeBackend> IpcRouter<B> {
             last_status: HashMap::new(),
             fallback_ascii_mode: false,
             fallback_simplified: true,
+            fallback_ascii_punct: false,
             fallback_caps_lock: None,
             emoji_enabled: true,
             auto_space_cn_en: false,
@@ -289,16 +297,18 @@ impl<B: ImeBackend> IpcRouter<B> {
         self.last_status.insert(session_id, new_status.clone());
         self.fallback_ascii_mode = new_status.is_ascii_mode;
         self.fallback_simplified = new_status.is_simplified;
+        self.fallback_ascii_punct = new_status.is_ascii_punct;
         badge
     }
 
-    /// 供悬浮状态栏调用：切换当前焦点会话（或全局回退态）的 `ascii_mode` / `simplification`。
+    /// 供悬浮状态栏调用：切换当前焦点会话（或全局回退态）的 `ascii_mode` / `simplification` / `ascii_punct`。
     pub fn toggle_option_focused(&mut self, option: &str) -> UiRenderEvent {
         if let Some(sid) = self.focused_session {
             let (_, cur_status) = self.backend.get_state(sid);
             let next_val = match option {
                 "ascii_mode" => !cur_status.is_ascii_mode,
                 "simplification" => !cur_status.is_simplified,
+                "ascii_punct" => !cur_status.is_ascii_punct,
                 _ => false,
             };
             let (_, ev) = self.handle(IpcRequest::SetOption {
@@ -319,6 +329,10 @@ impl<B: ImeBackend> IpcRouter<B> {
                 self.fallback_simplified = !self.fallback_simplified;
                 Some(if self.fallback_simplified { "简" } else { "繁" }.to_string())
             }
+            "ascii_punct" => {
+                self.fallback_ascii_punct = !self.fallback_ascii_punct;
+                None
+            }
             _ => None,
         };
         UiRenderEvent {
@@ -330,6 +344,7 @@ impl<B: ImeBackend> IpcRouter<B> {
             status: ImeStatus {
                 is_ascii_mode: self.fallback_ascii_mode,
                 is_simplified: self.fallback_simplified,
+                is_ascii_punct: self.fallback_ascii_punct,
                 is_caps_lock: self.fallback_caps_lock.unwrap_or(false),
                 ..Default::default()
             },
@@ -348,6 +363,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                     self.last_committed_char.remove(&session_id);
                     self.fallback_ascii_mode = status.is_ascii_mode;
                     self.fallback_simplified = status.is_simplified;
+                    self.fallback_ascii_punct = status.is_ascii_punct;
                     (IpcResponse::Session { session_id, status }, None)
                 }
                 Err(message) => (IpcResponse::Error { message }, None),
@@ -368,6 +384,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                         status: ImeStatus {
                             is_ascii_mode: self.fallback_ascii_mode,
                             is_simplified: self.fallback_simplified,
+                            is_ascii_punct: self.fallback_ascii_punct,
                             is_caps_lock: self.fallback_caps_lock.unwrap_or(false),
                             ..Default::default()
                         },
@@ -399,8 +416,37 @@ impl<B: ImeBackend> IpcRouter<B> {
                 // 松开时传翻转后状态，因此按下时再异或一次得到翻转后的真实大写状态。
                 let is_caps_down = keycode == 0xffe5 && (mask & 0x4000_0000) == 0;
                 out.status.is_caps_lock = ((mask & 0x02) != 0) ^ is_caps_down;
-                let commit = if no_learn {
-                    self.last_committed_char.remove(&session_id);
+                let commit = if no_learn || out.delete_before > 0 || out.cursor_delta != 0 {
+                    if no_learn {
+                        self.last_committed_char.remove(&session_id);
+                    } else if let Some(ref text) = out.commit {
+                        let ch_before = if out.cursor_delta < 0 {
+                            let keep = text
+                                .chars()
+                                .count()
+                                .saturating_sub(out.cursor_delta.unsigned_abs() as usize);
+                            keep.checked_sub(1).and_then(|idx| text.chars().nth(idx))
+                        } else {
+                            text.chars().last()
+                        };
+                        if let Some(ch) = ch_before {
+                            self.last_committed_char.insert(session_id, ch);
+                        }
+                    } else if out.cursor_delta > 0 {
+                        let skipped = if has_surrounding {
+                            right_context
+                                .chars()
+                                .nth((out.cursor_delta as usize).saturating_sub(1))
+                        } else {
+                            None
+                        }
+                        .or_else(|| self.backend.context_tail_char(session_id));
+                        if let Some(ch) = skipped {
+                            self.last_committed_char.insert(session_id, ch);
+                        } else {
+                            self.last_committed_char.remove(&session_id);
+                        }
+                    }
                     out.commit
                 } else {
                     self.apply_commit_spacing(session_id, out.commit)
@@ -415,7 +461,25 @@ impl<B: ImeBackend> IpcRouter<B> {
                         if let Some(ch) = char::from_u32(keycode as u32) {
                             self.last_committed_char.insert(session_id, ch);
                         }
-                    } else if matches!(keycode, 0xff08 | 0xff09 | 0xff0d | 0xff1b | 0xff50..=0xff57 | 0xffff) {
+                    } else if (0xFFB0..=0xFFB9).contains(&keycode) {
+                        let ch = char::from(b'0' + (keycode - 0xFFB0) as u8);
+                        self.last_committed_char.insert(session_id, ch);
+                    } else if matches!(
+                        keycode,
+                        0xff08
+                            | 0xff09
+                            | 0xff0d
+                            | 0xff1b
+                            | 0xff50..=0xff57
+                            | 0xff8d
+                            | 0xff95..=0xff9f
+                            | 0xffaa
+                            | 0xffab
+                            | 0xffad
+                            | 0xffae
+                            | 0xffaf
+                            | 0xffff
+                    ) {
                         self.last_committed_char.remove(&session_id);
                     }
                 }
@@ -437,6 +501,9 @@ impl<B: ImeBackend> IpcRouter<B> {
                     IpcResponse::KeyResult {
                         eaten: out.eaten,
                         commit,
+                        cursor_delta: out.cursor_delta,
+                        delete_before: out.delete_before,
+                        delete_next: out.delete_next,
                         context: out.context,
                         status: out.status,
                     },
@@ -461,6 +528,9 @@ impl<B: ImeBackend> IpcRouter<B> {
                     IpcResponse::KeyResult {
                         eaten: out.eaten,
                         commit,
+                        cursor_delta: out.cursor_delta,
+                        delete_before: out.delete_before,
+                        delete_next: out.delete_next,
                         context: out.context,
                         status: out.status,
                     },
@@ -484,6 +554,9 @@ impl<B: ImeBackend> IpcRouter<B> {
                     IpcResponse::KeyResult {
                         eaten: out.eaten,
                         commit: out.commit,
+                        cursor_delta: out.cursor_delta,
+                        delete_before: out.delete_before,
+                        delete_next: out.delete_next,
                         context: out.context,
                         status: out.status,
                     },
@@ -509,6 +582,9 @@ impl<B: ImeBackend> IpcRouter<B> {
                     IpcResponse::KeyResult {
                         eaten: out.eaten,
                         commit,
+                        cursor_delta: out.cursor_delta,
+                        delete_before: out.delete_before,
+                        delete_next: out.delete_next,
                         context: out.context,
                         status: out.status,
                     },
@@ -533,6 +609,9 @@ impl<B: ImeBackend> IpcRouter<B> {
                     IpcResponse::KeyResult {
                         eaten: out.eaten,
                         commit: out.commit,
+                        cursor_delta: out.cursor_delta,
+                        delete_before: out.delete_before,
+                        delete_next: out.delete_next,
                         context: out.context,
                         status: out.status,
                     },
@@ -560,6 +639,9 @@ impl<B: ImeBackend> IpcRouter<B> {
                     IpcResponse::KeyResult {
                         eaten: out.eaten,
                         commit: out.commit,
+                        cursor_delta: out.cursor_delta,
+                        delete_before: out.delete_before,
+                        delete_next: out.delete_next,
                         context: out.context,
                         status: out.status,
                     },
@@ -574,6 +656,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 self.last_status.insert(session_id, status.clone());
                 self.fallback_ascii_mode = status.is_ascii_mode;
                 self.fallback_simplified = status.is_simplified;
+                self.fallback_ascii_punct = status.is_ascii_punct;
                 let caret = self.carets.get(&session_id).copied().unwrap_or_default();
                 let ev = UiRenderEvent {
                     session_id,
@@ -599,6 +682,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                         status: ImeStatus {
                             is_ascii_mode: self.fallback_ascii_mode,
                             is_simplified: self.fallback_simplified,
+                            is_ascii_punct: self.fallback_ascii_punct,
                             is_caps_lock: self.fallback_caps_lock.unwrap_or(false),
                             ..Default::default()
                         },
@@ -673,6 +757,7 @@ impl<B: ImeBackend> IpcRouter<B> {
                 let next_val = match option.as_str() {
                     "ascii_mode" => !cur_status.is_ascii_mode,
                     "simplification" => !cur_status.is_simplified,
+                    "ascii_punct" => !cur_status.is_ascii_punct,
                     _ => false,
                 };
                 self.handle(IpcRequest::SetOption {
@@ -704,6 +789,7 @@ pub struct EchoRimeEngine {
     session_rerankers: HashMap<u64, SessionReranker>,
     promoted_override: HashMap<u64, (usize, ImeCandidate)>,
     typo_overlay: HashMap<u64, Vec<ImeCandidate>>,
+    override_highlight: HashMap<u64, usize>,
     scratch_rime_sid: Option<RimeSessionId>,
 }
 
@@ -727,6 +813,7 @@ impl EchoRimeEngine {
             session_rerankers: HashMap::new(),
             promoted_override: HashMap::new(),
             typo_overlay: HashMap::new(),
+            override_highlight: HashMap::new(),
             scratch_rime_sid: None,
         };
         engine.init_rime(true, false)?;
@@ -737,6 +824,7 @@ impl EchoRimeEngine {
         self.reranker_model = model;
         self.session_rerankers.clear();
         self.promoted_override.clear();
+        self.override_highlight.clear();
     }
 
     fn enable_meta_option(&self, rime_sid: RimeSessionId) {
@@ -750,6 +838,9 @@ impl EchoRimeEngine {
     }
 
     fn ensure_scratch_session(&mut self) -> Option<RimeSessionId> {
+        if !self.initialized {
+            return None;
+        }
         if let Some(sid) = self.scratch_rime_sid {
             return Some(sid);
         }
@@ -785,15 +876,25 @@ impl EchoRimeEngine {
                 merged.extend(ctx.candidates.iter().cloned());
                 merged.truncate(max_len);
                 ctx.candidates = merged;
+                if let Some(&hl) = self.override_highlight.get(&session_id) {
+                    if hl < ctx.candidates.len() {
+                        ctx.highlighted_index = hl;
+                    }
+                }
             }
             return;
         }
         if let Some((promoted_idx, promoted_cand)) = self.promoted_override.get(&session_id) {
             if *promoted_idx < ctx.candidates.len() {
                 ctx.candidates.remove(*promoted_idx);
+                ctx.candidates.insert(0, promoted_cand.clone());
+                ctx.candidates.truncate(max_len);
+                if let Some(&hl) = self.override_highlight.get(&session_id) {
+                    if hl < ctx.candidates.len() {
+                        ctx.highlighted_index = hl;
+                    }
+                }
             }
-            ctx.candidates.insert(0, promoted_cand.clone());
-            ctx.candidates.truncate(max_len);
         }
     }
 
@@ -825,6 +926,7 @@ impl EchoRimeEngine {
     ) {
         self.promoted_override.remove(&session_id);
         self.typo_overlay.remove(&session_id);
+        self.override_highlight.remove(&session_id);
 
         if !status.is_composing
             || status.is_ascii_mode
@@ -927,9 +1029,10 @@ impl EchoRimeEngine {
                 reserved: std::ptr::null_mut(),
             },
         };
+        let page_len = ctx.candidates.len();
         let mut meta_cands: Vec<(String, String, bool, bool)> = Vec::new();
         if unsafe { iter_begin(sid, &mut iter) == RIME_TRUE } {
-            while meta_cands.len() < 16 && unsafe { iter_next(&mut iter) == RIME_TRUE } {
+            while meta_cands.len() < page_len && unsafe { iter_next(&mut iter) == RIME_TRUE } {
                 let text = unsafe { cstr_to_string(iter.candidate.text) };
                 let raw_comment = unsafe { cstr_to_string(iter.candidate.comment) };
                 let (clean_comment, meta) = strip_echoime_meta(&raw_comment);
@@ -953,15 +1056,17 @@ impl EchoRimeEngine {
             .map(|(t, _, ans, dict)| (t.clone(), *ans, *dict))
             .collect();
         if let Some(promoted) = rr.best_promotion(&facts) {
-            let (p_text, p_comment, _, _) = &meta_cands[promoted];
-            let promoted_cand = ImeCandidate {
-                text: p_text.clone(),
-                comment: p_comment.clone(),
-                ..Default::default()
-            };
-            self.promoted_override
-                .insert(session_id, (promoted, promoted_cand));
-            self.apply_active_overrides(session_id, status, ctx);
+            if promoted > 0 && promoted < page_len {
+                let (p_text, p_comment, _, _) = &meta_cands[promoted];
+                let promoted_cand = ImeCandidate {
+                    text: p_text.clone(),
+                    comment: p_comment.clone(),
+                    ..Default::default()
+                };
+                self.promoted_override
+                    .insert(session_id, (promoted, promoted_cand));
+                self.apply_active_overrides(session_id, status, ctx);
+            }
         }
     }
 
@@ -994,15 +1099,16 @@ impl EchoRimeEngine {
         };
 
         let api = self.lib.api();
+        let Some(init) = api.initialize else {
+            return Err("librime 缺少 initialize 接口".to_string());
+        };
         unsafe {
             if call_setup {
                 if let Some(setup) = api.setup {
                     setup(&mut traits);
                 }
             }
-            if let Some(init) = api.initialize {
-                init(&mut traits);
-            }
+            init(&mut traits);
             if let Some(start_maint) = api.start_maintenance {
                 if start_maint(if full_check { RIME_TRUE } else { RIME_FALSE }) == RIME_TRUE {
                     if let Some(join) = api.join_maintenance_thread {
@@ -1017,6 +1123,9 @@ impl EchoRimeEngine {
 
     /// 进程内真静默词库同步：直接调用 `librime.sync_user_data()`，不弹任何系统气泡。
     pub fn sync_user_data_silent(&mut self) -> Result<(), String> {
+        if !self.initialized {
+            return Err("librime 尚未初始化".to_string());
+        }
         let api = self.lib.api();
         let Some(sync_fn) = api.sync_user_data else {
             return Err("librime 未提供 sync_user_data 接口".to_string());
@@ -1031,19 +1140,39 @@ impl EchoRimeEngine {
 
     /// 进程内真静默重新部署，自动重建活跃会话。
     pub fn deploy_silent(&mut self) -> Result<(), String> {
-        let old_keys: Vec<u64> = self.sessions.keys().copied().collect();
         let api = self.lib.api();
-        unsafe {
-            if let Some(fin) = api.finalize {
-                fin();
-            }
+        if api.initialize.is_none() {
+            return Err("librime 缺少 initialize 接口，放弃重新部署".to_string());
         }
-        self.initialized = false;
+        // 在 finalize 前先验证目录路径参数，避免中途失败导致引擎不可用
+        let _ = CString::new(self.shared_data_dir.to_string_lossy().as_bytes())
+            .map_err(|e| format!("shared_data_dir 无效：{e}"))?;
+        let _ = CString::new(self.user_data_dir.to_string_lossy().as_bytes())
+            .map_err(|e| format!("user_data_dir 无效：{e}"))?;
+        let _ = CString::new(self.log_dir.to_string_lossy().as_bytes())
+            .map_err(|e| format!("log_dir 无效：{e}"))?;
+
+        let old_keys: Vec<u64> = self.sessions.keys().copied().collect();
+        if self.initialized {
+            unsafe {
+                if let Some(clean) = api.cleanup_all_sessions {
+                    clean();
+                }
+                if let Some(fin) = api.finalize {
+                    fin();
+                }
+            }
+            self.initialized = false;
+        }
         self.sessions.clear();
         self.scratch_rime_sid = None;
         self.promoted_override.clear();
         self.typo_overlay.clear();
-        self.init_rime(false, true)?;
+        self.override_highlight.clear();
+        if let Err(e) = self.init_rime(false, true) {
+            let _ = self.init_rime(false, false);
+            return Err(e);
+        }
         for id in old_keys {
             if let Some(create) = self.lib.api().create_session {
                 let rime_sid = unsafe { create() };
@@ -1065,6 +1194,9 @@ impl EchoRimeEngine {
     }
 
     fn resolve_or_create_rime_session(&mut self, session_id: u64) -> Option<RimeSessionId> {
+        if !self.initialized {
+            return None;
+        }
         if let Some(&sid) = self.sessions.get(&session_id) {
             if let Some(find) = self.lib.api().find_session {
                 if unsafe { find(sid) == RIME_TRUE } {
@@ -1220,6 +1352,9 @@ impl Drop for EchoRimeEngine {
 
 impl ImeBackend for EchoRimeEngine {
     fn create_session(&mut self, _app_name: &str) -> Result<(u64, ImeStatus), String> {
+        if !self.initialized {
+            return Err("librime 尚未初始化".to_string());
+        }
         let create = self
             .lib
             .api()
@@ -1241,10 +1376,13 @@ impl ImeBackend for EchoRimeEngine {
         self.session_rerankers.remove(&session_id);
         self.promoted_override.remove(&session_id);
         self.typo_overlay.remove(&session_id);
+        self.override_highlight.remove(&session_id);
         if let Some(rime_sid) = self.sessions.remove(&session_id) {
-            if let Some(destroy) = self.lib.api().destroy_session {
-                unsafe {
-                    destroy(rime_sid);
+            if self.initialized {
+                if let Some(destroy) = self.lib.api().destroy_session {
+                    unsafe {
+                        destroy(rime_sid);
+                    }
                 }
             }
         }
@@ -1259,11 +1397,12 @@ impl ImeBackend for EchoRimeEngine {
             return KeyProcessOutput::default();
         };
 
+        const IGNORED_LOCK_MASKS: i32 = (1 << 1) | (1 << 4);
         let has_override = self.typo_overlay.contains_key(&session_id)
             || self.promoted_override.contains_key(&session_id);
-        if has_override && mask == 0 {
+        if has_override && (mask & !IGNORED_LOCK_MASKS) == 0 {
             let ui_idx = if keycode == 0x20 {
-                Some(0usize)
+                Some(self.override_highlight.get(&session_id).copied().unwrap_or(0))
             } else if (0x31..=0x39).contains(&keycode) {
                 Some((keycode - 0x31) as usize)
             } else {
@@ -1290,6 +1429,7 @@ impl ImeBackend for EchoRimeEngine {
             commit,
             context,
             status,
+            ..Default::default()
         }
     }
 
@@ -1299,6 +1439,7 @@ impl ImeBackend for EchoRimeEngine {
         };
         self.promoted_override.remove(&session_id);
         self.typo_overlay.remove(&session_id);
+        self.override_highlight.remove(&session_id);
         let eaten = self
             .lib
             .api()
@@ -1314,6 +1455,7 @@ impl ImeBackend for EchoRimeEngine {
             commit,
             context,
             status,
+            ..Default::default()
         }
     }
 
@@ -1323,6 +1465,7 @@ impl ImeBackend for EchoRimeEngine {
         };
         self.promoted_override.remove(&session_id);
         self.typo_overlay.remove(&session_id);
+        self.override_highlight.remove(&session_id);
         if let Some(clear) = self.lib.api().clear_composition {
             unsafe {
                 clear(sid);
@@ -1335,6 +1478,7 @@ impl ImeBackend for EchoRimeEngine {
             commit: None,
             context,
             status,
+            ..Default::default()
         }
     }
 
@@ -1343,7 +1487,21 @@ impl ImeBackend for EchoRimeEngine {
             return KeyProcessOutput::default();
         };
 
-        if let Some(overlay) = self.typo_overlay.remove(&session_id) {
+        if self.typo_overlay.contains_key(&session_id) {
+            let mut preview_ctx = self.read_context(sid);
+            let status = self.read_status(sid);
+            self.apply_active_overrides(session_id, &status, &mut preview_ctx);
+            if index >= preview_ctx.candidates.len() {
+                return KeyProcessOutput {
+                    eaten: false,
+                    commit: None,
+                    context: preview_ctx,
+                    status,
+                    ..Default::default()
+                };
+            }
+            let overlay = self.typo_overlay.remove(&session_id).unwrap();
+            self.override_highlight.remove(&session_id);
             if index < overlay.len() {
                 let chosen = overlay[index].text.clone();
                 if let Some(clear) = self.lib.api().clear_composition {
@@ -1360,6 +1518,7 @@ impl ImeBackend for EchoRimeEngine {
                     commit,
                     context,
                     status,
+                    ..Default::default()
                 };
             }
             let rime_idx = index - overlay.len();
@@ -1379,29 +1538,58 @@ impl ImeBackend for EchoRimeEngine {
                 commit,
                 context,
                 status,
+                ..Default::default()
             };
         }
 
-        let eaten = if let Some((promoted, _)) = self.promoted_override.remove(&session_id) {
-            let target_abs = if index == 0 {
+        if self.promoted_override.contains_key(&session_id) {
+            let mut preview_ctx = self.read_context(sid);
+            let status = self.read_status(sid);
+            self.apply_active_overrides(session_id, &status, &mut preview_ctx);
+            if index >= preview_ctx.candidates.len() {
+                return KeyProcessOutput {
+                    eaten: false,
+                    commit: None,
+                    context: preview_ctx,
+                    status,
+                    ..Default::default()
+                };
+            }
+            let (promoted, _) = self.promoted_override.remove(&session_id).unwrap();
+            self.override_highlight.remove(&session_id);
+            let target_page_idx = if index == 0 {
                 promoted
             } else if index <= promoted {
                 index - 1
             } else {
                 index
             };
-            self.lib
-                .api()
-                .select_candidate
-                .map(|f| unsafe { f(sid, target_abs) == RIME_TRUE })
-                .unwrap_or(false)
-        } else {
-            self.lib
+            let eaten = self
+                .lib
                 .api()
                 .select_candidate_on_current_page
-                .map(|f| unsafe { f(sid, index) == RIME_TRUE })
-                .unwrap_or(false)
-        };
+                .map(|f| unsafe { f(sid, target_page_idx) == RIME_TRUE })
+                .unwrap_or(false);
+            let commit = self.read_commit(sid);
+            self.record_commit_context(session_id, &commit);
+            let (mut context, first_meta) = self.read_context_with_first_meta(sid);
+            let status = self.read_status(sid);
+            self.enhance_context(session_id, sid, &status, &mut context, first_meta);
+            return KeyProcessOutput {
+                eaten,
+                commit,
+                context,
+                status,
+                ..Default::default()
+            };
+        }
+
+        let eaten = self
+            .lib
+            .api()
+            .select_candidate_on_current_page
+            .map(|f| unsafe { f(sid, index) == RIME_TRUE })
+            .unwrap_or(false);
         let commit = self.read_commit(sid);
         self.record_commit_context(session_id, &commit);
         let (mut context, first_meta) = self.read_context_with_first_meta(sid);
@@ -1412,6 +1600,7 @@ impl ImeBackend for EchoRimeEngine {
             commit,
             context,
             status,
+            ..Default::default()
         }
     }
 
@@ -1421,6 +1610,7 @@ impl ImeBackend for EchoRimeEngine {
         };
         self.promoted_override.remove(&session_id);
         self.typo_overlay.remove(&session_id);
+        self.override_highlight.remove(&session_id);
         let eaten = self
             .lib
             .api()
@@ -1434,6 +1624,7 @@ impl ImeBackend for EchoRimeEngine {
             commit: None,
             context,
             status,
+            ..Default::default()
         }
     }
 
@@ -1443,26 +1634,39 @@ impl ImeBackend for EchoRimeEngine {
         };
         let has_override = self.typo_overlay.contains_key(&session_id)
             || self.promoted_override.contains_key(&session_id);
-        let eaten = if has_override {
-            true
-        } else {
-            self.lib
-                .api()
-                .highlight_candidate_on_current_page
-                .map(|f| unsafe { f(sid, index) == RIME_TRUE })
-                .unwrap_or(false)
-        };
-        let mut context = self.read_context(sid);
-        let status = self.read_status(sid);
-        self.apply_active_overrides(session_id, &status, &mut context);
-        if has_override && index < context.candidates.len() {
-            context.highlighted_index = index;
+        if has_override {
+            let mut context = self.read_context(sid);
+            let status = self.read_status(sid);
+            self.apply_active_overrides(session_id, &status, &mut context);
+            let eaten = if index < context.candidates.len() {
+                self.override_highlight.insert(session_id, index);
+                context.highlighted_index = index;
+                true
+            } else {
+                false
+            };
+            return KeyProcessOutput {
+                eaten,
+                commit: None,
+                context,
+                status,
+                ..Default::default()
+            };
         }
+        let eaten = self
+            .lib
+            .api()
+            .highlight_candidate_on_current_page
+            .map(|f| unsafe { f(sid, index) == RIME_TRUE })
+            .unwrap_or(false);
+        let context = self.read_context(sid);
+        let status = self.read_status(sid);
         KeyProcessOutput {
             eaten,
             commit: None,
             context,
             status,
+            ..Default::default()
         }
     }
 
@@ -1472,6 +1676,7 @@ impl ImeBackend for EchoRimeEngine {
         };
         self.promoted_override.remove(&session_id);
         self.typo_overlay.remove(&session_id);
+        self.override_highlight.remove(&session_id);
         let eaten = self
             .lib
             .api()
@@ -1485,6 +1690,7 @@ impl ImeBackend for EchoRimeEngine {
             commit: None,
             context,
             status,
+            ..Default::default()
         }
     }
 
@@ -1494,6 +1700,7 @@ impl ImeBackend for EchoRimeEngine {
         };
         self.promoted_override.remove(&session_id);
         self.typo_overlay.remove(&session_id);
+        self.override_highlight.remove(&session_id);
         if let (Some(set_opt), Ok(opt_c)) = (self.lib.api().set_option, CString::new(option)) {
             unsafe {
                 set_opt(sid, opt_c.as_ptr(), if value { RIME_TRUE } else { RIME_FALSE });
@@ -1600,6 +1807,7 @@ mod tests {
                         commit: None,
                         context,
                         status,
+                        ..Default::default()
                     };
                 }
             }
@@ -1609,6 +1817,7 @@ mod tests {
                 commit: None,
                 context,
                 status,
+                ..Default::default()
             }
         }
         fn commit_composition(&mut self, _session_id: u64) -> KeyProcessOutput {
@@ -1619,6 +1828,7 @@ mod tests {
                 commit: if text.is_empty() { None } else { Some(text) },
                 context,
                 status,
+                ..Default::default()
             }
         }
         fn clear_composition(&mut self, _session_id: u64) -> KeyProcessOutput {
@@ -1629,6 +1839,7 @@ mod tests {
                 commit: None,
                 context,
                 status,
+                ..Default::default()
             }
         }
         fn select_candidate(&mut self, _session_id: u64, index: usize) -> KeyProcessOutput {
@@ -1641,6 +1852,7 @@ mod tests {
                 commit: chosen,
                 context,
                 status,
+                ..Default::default()
             }
         }
         fn delete_candidate(&mut self, _session_id: u64, _index: usize) -> KeyProcessOutput {
@@ -1650,6 +1862,7 @@ mod tests {
                 commit: None,
                 context,
                 status,
+                ..Default::default()
             }
         }
         fn highlight_candidate(&mut self, _session_id: u64, _index: usize) -> KeyProcessOutput {
@@ -1659,6 +1872,7 @@ mod tests {
                 commit: None,
                 context,
                 status,
+                ..Default::default()
             }
         }
         fn change_page(&mut self, _session_id: u64, _backward: bool) -> KeyProcessOutput {
@@ -1668,6 +1882,7 @@ mod tests {
                 commit: None,
                 context,
                 status,
+                ..Default::default()
             }
         }
         fn set_option(

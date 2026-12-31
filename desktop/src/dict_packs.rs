@@ -16,10 +16,20 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+const MAX_DICT_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DICT_PACK_BYTES: u64 = 64 * 1024 * 1024;
+
+static DICT_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn dict_op_lock() -> &'static Mutex<()> {
+    DICT_OP_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 pub const DEFAULT_DICT_MANIFEST_URL: &str =
     "https://github.com/henlii/echoime/releases/download/dict-packs-latest/dict-manifest.json";
@@ -240,12 +250,7 @@ pub fn ensure_bundled_seed_packs(state: &Arc<AppState>) {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("原子替换失败: {e}"))
+    crate::config::write_bytes_atomic(path, bytes)
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -254,12 +259,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    let t = s.trim();
+    t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn file_matches_sha256(path: &Path, expected_sha: &str) -> bool {
-    if !path.is_file() {
+    if !path.is_file() || !is_valid_sha256_hex(expected_sha) {
         return false;
-    }
-    if expected_sha.trim().is_empty() {
-        return true;
     }
     fs::read(path)
         .map(|b| sha256_hex(&b).eq_ignore_ascii_case(expected_sha.trim()))
@@ -355,6 +362,33 @@ fn build_http_client() -> Result<Client, String> {
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }
 
+fn read_response_limited(
+    mut resp: reqwest::blocking::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes {
+            return Err(format!("{label} 超过体积安全上限"));
+        }
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| format!("读取 {label} 响应失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if (out.len() as u64).saturating_add(n as u64) > max_bytes {
+            return Err(format!("{label} 超过体积安全上限"));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
 fn download_pack_bytes(
     client: &Client,
     pack: &DictPackMeta,
@@ -362,6 +396,9 @@ fn download_pack_bytes(
 ) -> Result<Vec<u8>, String> {
     if pack.url.trim().is_empty() {
         return Err(format!("分类 {} 缺少下载地址", pack.id));
+    }
+    if !is_valid_sha256_hex(&pack.sha256) {
+        return Err(format!("{} 缺少有效的 SHA-256 校验值，已拒绝下载", pack.name));
     }
     let url = resolve_download_url(&pack.url, mirror_prefix);
     let resp = client
@@ -371,15 +408,10 @@ fn download_pack_bytes(
     if !resp.status().is_success() {
         return Err(format!("下载 {} 返回 HTTP {}", pack.name, resp.status().as_u16()));
     }
-    let bytes = resp
-        .bytes()
-        .map_err(|e| format!("读取 {} 响应失败: {e}", pack.name))?
-        .to_vec();
-    if !pack.sha256.trim().is_empty() {
-        let actual = sha256_hex(&bytes);
-        if !actual.eq_ignore_ascii_case(pack.sha256.trim()) {
-            return Err(format!("{} 校验失败（SHA-256 不匹配）", pack.name));
-        }
+    let bytes = read_response_limited(resp, MAX_DICT_PACK_BYTES, &pack.name)?;
+    let actual = sha256_hex(&bytes);
+    if !actual.eq_ignore_ascii_case(pack.sha256.trim()) {
+        return Err(format!("{} 校验失败（SHA-256 不匹配）", pack.name));
     }
     Ok(bytes)
 }
@@ -393,6 +425,9 @@ pub fn sync_dict_packs(state: &Arc<AppState>, force: bool) -> Result<String, Str
         }
         return Ok(msg);
     }
+    let _op_guard = dict_op_lock()
+        .lock()
+        .map_err(|_| "分类词库操作锁异常".to_string())?;
     if state
         .dict_syncing
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -412,9 +447,7 @@ pub fn sync_dict_packs(state: &Arc<AppState>, force: bool) -> Result<String, Str
         if !resp.status().is_success() {
             return Err(format!("拉取词库清单返回 HTTP {}", resp.status().as_u16()));
         }
-        let body = resp
-            .bytes()
-            .map_err(|e| format!("读取词库清单失败: {e}"))?;
+        let body = read_response_limited(resp, MAX_DICT_MANIFEST_BYTES, "词库清单")?;
         let manifest: DictManifest = serde_json::from_slice(&body)
             .map_err(|e| format!("解析词库清单失败: {e}"))?;
         write_atomic(&cached_manifest_path(), &body)?;
@@ -463,6 +496,9 @@ pub fn sync_dict_packs(state: &Arc<AppState>, force: bool) -> Result<String, Str
 }
 
 pub fn toggle_dict_pack(state: &Arc<AppState>, pack_id: &str, enabled: bool) -> Result<String, String> {
+    let _op_guard = dict_op_lock()
+        .lock()
+        .map_err(|_| "分类词库操作锁异常".to_string())?;
     let (offline, mirror) = {
         let c = state.config.read().unwrap();
         (c.offline_privacy_mode, c.model_mirror_prefix.clone())

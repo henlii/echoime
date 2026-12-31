@@ -12,6 +12,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -94,6 +96,8 @@ object EchoDictPackManager {
 
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val syncingFlag = AtomicBoolean(false)
+    private val prefsLock = Any()
+    private val rebuildMutex = Mutex()
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -169,21 +173,24 @@ object EchoDictPackManager {
         val appCtx = ctx.applicationContext
         val prefs = AppPrefs.getInstance().internal
         val seed = seedManifest()
-        val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
-        val known = loadIdList(prefs.knownDictPacksJson.getValue(), defaultPackIds)
-        var prefChanged = false
-        for (p in seed.packs) {
-            if (p.id !in known) {
-                known.add(p.id)
-                prefChanged = true
-                if (p.defaultEnabled && p.id !in enabled) {
-                    enabled.add(p.id)
+        val enabled = synchronized(prefsLock) {
+            val curEnabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
+            val known = loadIdList(prefs.knownDictPacksJson.getValue(), defaultPackIds)
+            var prefChanged = false
+            for (p in seed.packs) {
+                if (p.id !in known) {
+                    known.add(p.id)
+                    prefChanged = true
+                    if (p.defaultEnabled && p.id !in curEnabled) {
+                        curEnabled.add(p.id)
+                    }
                 }
             }
-        }
-        if (prefChanged) {
-            prefs.knownDictPacksJson.setValue(saveIdList(known))
-            prefs.enabledDictPacksJson.setValue(saveIdList(enabled))
+            if (prefChanged) {
+                prefs.knownDictPacksJson.setValue(saveIdList(known))
+                prefs.enabledDictPacksJson.setValue(saveIdList(curEnabled))
+            }
+            curEnabled
         }
 
         val seedDir = File(RimeBootstrap.wowtypeDataDir(extDataDir), "seed-packs")
@@ -202,9 +209,10 @@ object EchoDictPackManager {
 
         val targetExtra = extraDictsFile(appCtx, extDataDir)
         if (seededAny || !targetExtra.isFile) {
-            writeMergedExtraDicts(appCtx, enabled, targetExtra)
             if (triggerReload) {
-                bgScope.launch { RimeSyncController.triggerDeploy() }
+                bgScope.launch { rebuildExtraDictsAndReload(appCtx, extDataDir) }
+            } else {
+                writeMergedExtraDicts(appCtx, enabled, targetExtra)
             }
         }
     }
@@ -249,15 +257,17 @@ object EchoDictPackManager {
 
     fun checkInBackgroundIfDue(ctx: Context, force: Boolean = false) {
         val appCtx = ctx.applicationContext
-        val prefs = AppPrefs.getInstance().internal
-        ensureBundledSeedPacks(appCtx, triggerReload = true)
-        if (!force && !prefs.dictAutoUpdate.getValue()) return
-        val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
-        val anyMissing = enabled.any { !packFile(appCtx, it).isFile }
-        val lastMs = prefs.lastDictCheckMs.getValue().toLongOrNull() ?: 0L
-        val due = force || anyMissing || (System.currentTimeMillis() - lastMs >= CHECK_INTERVAL_MS)
-        if (!due) return
         bgScope.launch {
+            ensureBundledSeedPacks(appCtx, triggerReload = true)
+            val prefs = AppPrefs.getInstance().internal
+            if (!force && !prefs.dictAutoUpdate.getValue()) return@launch
+            val enabled = synchronized(prefsLock) {
+                loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
+            }
+            val anyMissing = enabled.any { !packFile(appCtx, it).isFile }
+            val lastMs = prefs.lastDictCheckMs.getValue().toLongOrNull() ?: 0L
+            val due = force || anyMissing || (System.currentTimeMillis() - lastMs >= CHECK_INTERVAL_MS)
+            if (!due) return@launch
             syncNow(appCtx, force = force)
         }
     }
@@ -278,27 +288,30 @@ object EchoDictPackManager {
             val manifest = json.decodeFromString<DictManifest>(manifestBytes.toString(Charsets.UTF_8))
             writeAtomic(manifestFile(appCtx), manifestBytes)
 
-            val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
-            val known = loadIdList(prefs.knownDictPacksJson.getValue(), defaultPackIds)
-            var prefChanged = false
-            for (p in manifest.packs) {
-                if (p.id !in known) {
-                    known.add(p.id)
-                    prefChanged = true
-                    if (p.defaultEnabled && p.id !in enabled) {
-                        enabled.add(p.id)
+            val enabledSnapshot = synchronized(prefsLock) {
+                val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
+                val known = loadIdList(prefs.knownDictPacksJson.getValue(), defaultPackIds)
+                var prefChanged = false
+                for (p in manifest.packs) {
+                    if (p.id !in known) {
+                        known.add(p.id)
+                        prefChanged = true
+                        if (p.defaultEnabled && p.id !in enabled) {
+                            enabled.add(p.id)
+                        }
                     }
                 }
-            }
-            if (prefChanged) {
-                prefs.knownDictPacksJson.setValue(saveIdList(known))
-                prefs.enabledDictPacksJson.setValue(saveIdList(enabled))
+                if (prefChanged) {
+                    prefs.knownDictPacksJson.setValue(saveIdList(known))
+                    prefs.enabledDictPacksJson.setValue(saveIdList(enabled))
+                }
+                enabled.toList()
             }
             prefs.lastDictCheckMs.setValue(System.currentTimeMillis().toString())
 
             var updated = 0
             for (p in manifest.packs) {
-                if (p.id !in enabled) continue
+                if (p.id !in enabledSnapshot) continue
                 val local = packFile(appCtx, p.id)
                 if (!force && fileMatchesSha256(local, p.sha256)) continue
                 _state.value = _state.value.copy(downloadingId = p.id)
@@ -308,7 +321,7 @@ object EchoDictPackManager {
                 updated++
             }
 
-            rebuildExtraDictsAndReload(appCtx, enabled)
+            rebuildExtraDictsAndReload(appCtx)
             val msg = if (updated > 0) {
                 "已更新 $updated 个分类词库"
             } else {
@@ -332,8 +345,6 @@ object EchoDictPackManager {
         withContext(Dispatchers.IO) {
             val appCtx = ctx.applicationContext
             val prefs = AppPrefs.getInstance().internal
-            val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
-            val known = loadIdList(prefs.knownDictPacksJson.getValue(), defaultPackIds)
 
             try {
                 if (enable && !packFile(appCtx, packId).isFile) {
@@ -347,17 +358,21 @@ object EchoDictPackManager {
                     writeAtomic(packFile(appCtx, packId), bytes)
                     _state.value = _state.value.copy(downloadingId = null)
                 }
-                if (packId !in known) {
-                    known.add(packId)
-                    prefs.knownDictPacksJson.setValue(saveIdList(known))
+                synchronized(prefsLock) {
+                    val enabled = loadIdList(prefs.enabledDictPacksJson.getValue(), defaultPackIds)
+                    val known = loadIdList(prefs.knownDictPacksJson.getValue(), defaultPackIds)
+                    if (packId !in known) {
+                        known.add(packId)
+                        prefs.knownDictPacksJson.setValue(saveIdList(known))
+                    }
+                    if (enable) {
+                        if (packId !in enabled) enabled.add(packId)
+                    } else {
+                        enabled.removeAll { it == packId }
+                    }
+                    prefs.enabledDictPacksJson.setValue(saveIdList(enabled))
                 }
-                if (enable) {
-                    if (packId !in enabled) enabled.add(packId)
-                } else {
-                    enabled.removeAll { it == packId }
-                }
-                prefs.enabledDictPacksJson.setValue(saveIdList(enabled))
-                rebuildExtraDictsAndReload(appCtx, enabled)
+                rebuildExtraDictsAndReload(appCtx)
                 val msg = if (enable) "已启用分类词库" else "已关闭分类词库"
                 refreshUiState(appCtx, msg)
                 Result.success(msg)
@@ -381,9 +396,20 @@ object EchoDictPackManager {
         writeAtomic(targetExtra, sb.toString().toByteArray(Charsets.UTF_8))
     }
 
-    private suspend fun rebuildExtraDictsAndReload(ctx: Context, enabledIds: List<String>) {
-        writeMergedExtraDicts(ctx, enabledIds, extraDictsFile(ctx))
-        RimeSyncController.triggerDeploy()
+    private suspend fun rebuildExtraDictsAndReload(
+        ctx: Context,
+        extDataDir: File = RimeBootstrap.resolveExtDataDir(ctx.applicationContext)
+    ) {
+        rebuildMutex.withLock {
+            val latestEnabled = synchronized(prefsLock) {
+                loadIdList(
+                    AppPrefs.getInstance().internal.enabledDictPacksJson.getValue(),
+                    defaultPackIds
+                )
+            }
+            writeMergedExtraDicts(ctx, latestEnabled, extraDictsFile(ctx, extDataDir))
+            RimeSyncController.triggerDeploy()
+        }
     }
 
     private fun downloadPack(meta: DictPackMeta, mirrorPrefix: String): ByteArray {

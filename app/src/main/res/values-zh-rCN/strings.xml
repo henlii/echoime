@@ -688,4 +688,24 @@
     <string name="echo_update_banner_title">EchoIME v%1$s 可用</string>
     <string name="echo_update_one_tap">去安装</string>
     <string name="echo_update_latest">当前已是最新版本</string>
+    <string name="echo_kbd_cat_appearance">外观与尺寸</string>
+    <string name="echo_kbd_cat_toolbar">工具栏与提示</string>
+    <string name="echo_kbd_cat_gestures">按键与手势</string>
+    <string name="echo_kbd_cat_feedback">振动与音效</string>
+    <string name="echo_kbd_sum_reset_on_focus">切换输入框时自动退出表情、符号或剪贴板面板并回到键盘</string>
+    <string name="echo_kbd_sum_expand_toolbar">无输入时在顶部直接显示常用功能图标，关闭则收起为折叠按钮</string>
+    <string name="echo_kbd_sum_toolbar_labels">在工具栏图标下方同时显示简短文字名称</string>
+    <string name="echo_kbd_sum_inline_suggestions">在工具栏区域展示密码管理器（如 Bitwarden）和验证码自动填充条</string>
+    <string name="echo_kbd_sum_popup">按下字母键时在上方弹出放大的按键气泡预览</string>
+    <string name="echo_kbd_sum_keep_uppercase">中文与小写状态下键盘键帽字母仍统一显示为大写</string>
+    <string name="echo_kbd_sum_expand_area">将屏幕最左右两侧的边缘热区并入边键，减少边缘误触漏按</string>
+    <string name="echo_kbd_sum_space_swipe">在空格键上左右滑动即可精确移动光标</string>
+    <string name="echo_kbd_sum_kbd_swipe">在键盘字母区左右滑动移动光标</string>
+    <string name="echo_kbd_sum_lang_key">在底行显示中英/输入法切换键</string>
+    <string name="echo_cand_cat_virtual">虚拟键盘候选栏</string>
+    <string name="echo_cand_cat_floating">外接物理键盘悬浮窗</string>
+    <string name="echo_adv_cat_system_voice">第三方系统语音入口</string>
+    <string name="echo_adv_cat_data">用户数据管理</string>
+    <string name="echo_adv_system_voice_title">显示系统第三方语音键</string>
+    <string name="echo_adv_system_voice_summary">在工具栏额外显示切换到系统第三方语音输入法的按钮，与内置语音输入互不影响</string>
 </resources>

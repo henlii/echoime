@@ -66,7 +66,12 @@ class EchoAudioRecorder {
             val rec = createAudioRecord(bufferBytes)
                 ?: throw IllegalStateException("麦克风初始化失败，可能正被其他应用占用")
 
-            rec.startRecording()
+            try {
+                rec.startRecording()
+            } catch (e: Throwable) {
+                runCatching { rec.release() }
+                throw e
+            }
             audioRecord = rec
             startedAtMs = System.currentTimeMillis()
             recording.set(true)

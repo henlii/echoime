@@ -149,7 +149,9 @@ class T9Keyboard(
     }
 
     override fun onAttach() {
-        updateComposingState(false, emptyList())
+        if (!isComposing) {
+            refreshIdleSidebar()
+        }
     }
 
     override fun onReturnDrawableUpdate(returnDrawable: Int) {

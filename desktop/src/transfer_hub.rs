@@ -20,10 +20,21 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+const MAX_CONCURRENT_RELAY_DOWNLOADS: usize = 8;
+static ACTIVE_RELAY_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+
+fn is_valid_stream_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -316,6 +327,9 @@ fn receive_file_relay(
     offer: &HubRelayOfferEvent,
     downloads_dir: &Path,
 ) -> Result<TransferChatMessage, String> {
+    if !is_valid_stream_id(&offer.stream_id) {
+        return Err("非法的实时中转流 ID".to_string());
+    }
     if offer.content_length > MAX_MANUAL_DOWNLOAD_BYTES {
         return Err("远端文件超过 256 MB 限制".to_string());
     }
@@ -343,15 +357,19 @@ fn receive_file_relay(
         };
         target = downloads_dir.join(unique);
     }
-    let tmp = PathBuf::from(format!("{}.part", target.to_string_lossy()));
+    let tmp = crate::config::unique_temp_path(&target, "relay");
 
     let client = short_client(300)?;
-    let url = format!(
-        "{}/api/v1/transfer/relay/recv/{}",
-        base_url.trim_end_matches('/'),
-        offer.stream_id
-    );
-    let mut rb = client.get(&url).header("X-Echo-Node-Id", self_id);
+    let mut url = url::Url::parse(base_url.trim_end_matches('/'))
+        .map_err(|_| "无效的中转服务地址".to_string())?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|_| "中转服务地址不支持路径段拼接".to_string())?;
+        segs.pop_if_empty();
+        segs.extend(["api", "v1", "transfer", "relay", "recv", &offer.stream_id]);
+    }
+    let mut rb = client.get(url).header("X-Echo-Node-Id", self_id);
     if let Some(a) = auth {
         rb = rb.header("Authorization", a);
     }
@@ -548,6 +566,31 @@ pub fn transfer_hub_loop(state: Arc<AppState>) {
                                     if let Ok(offer) =
                                         serde_json::from_str::<HubRelayOfferEvent>(data)
                                     {
+                                        if ACTIVE_RELAY_DOWNLOADS
+                                            .fetch_update(
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                                |c| {
+                                                    if c < MAX_CONCURRENT_RELAY_DOWNLOADS {
+                                                        Some(c + 1)
+                                                    } else {
+                                                        None
+                                                    }
+                                                },
+                                            )
+                                            .is_err()
+                                        {
+                                            state.log("实时中转并发下载数已达上限，已跳过新请求");
+                                            continue;
+                                        }
+                                        struct RelayDownloadGuard;
+                                        impl Drop for RelayDownloadGuard {
+                                            fn drop(&mut self) {
+                                                ACTIVE_RELAY_DOWNLOADS
+                                                    .fetch_sub(1, Ordering::AcqRel);
+                                            }
+                                        }
+                                        let guard = RelayDownloadGuard;
                                         let st_c = state.clone();
                                         let base_c = base.clone();
                                         let auth_c = auth.clone();
@@ -556,6 +599,7 @@ pub fn transfer_hub_loop(state: Arc<AppState>) {
                                             st_c.config.read().unwrap().downloads_dir.clone(),
                                         );
                                         thread::spawn(move || {
+                                            let _guard = guard;
                                             match receive_file_relay(
                                                 &base_c,
                                                 auth_c.as_deref(),
@@ -641,8 +685,8 @@ fn handle_incoming_signal(state: &Arc<AppState>, sig: HubSignalRequest) {
         );
         let sys_msg = TransferChatMessage {
             id: format!("sys_relay_{}_{}", sig.from_node_id, now),
-            peer_node_id: sig.from_node_id,
-            sender_node_id: sender_name.clone(),
+            peer_node_id: sig.from_node_id.clone(),
+            sender_node_id: sig.from_node_id,
             sender_name: sender_name.clone(),
             direction: "system".to_string(),
             kind: "system".to_string(),

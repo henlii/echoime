@@ -28,6 +28,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -779,30 +783,14 @@ object SyncClipboardCoordinator {
         }
     }
 
+    private val sseJson = Json { ignoreUnknownKeys = true }
+
     private fun parseSseJsonStringField(dataLine: String, fieldName: String): String? {
-        val marker = "\"$fieldName\""
-        val idx = dataLine.indexOf(marker)
-        if (idx < 0) return null
-        val colon = dataLine.indexOf(':', idx + marker.length)
-        if (colon < 0) return null
-        val firstQuote = dataLine.indexOf('"', colon + 1)
-        if (firstQuote < 0) return null
-        val sb = StringBuilder()
-        var i = firstQuote + 1
-        while (i < dataLine.length) {
-            val ch = dataLine[i]
-            if (ch == '\\' && i + 1 < dataLine.length) {
-                sb.append(dataLine[i + 1])
-                i += 2
-                continue
-            }
-            if (ch == '"') {
-                return sb.toString().takeIf { it.isNotBlank() }
-            }
-            sb.append(ch)
-            i++
-        }
-        return null
+        val obj = runCatching { sseJson.parseToJsonElement(dataLine) as? JsonObject }.getOrNull()
+            ?: return null
+        val primitive = obj[fieldName] as? JsonPrimitive ?: return null
+        if (!primitive.isString) return null
+        return primitive.contentOrNull?.takeIf { it.isNotBlank() }
     }
 
     internal fun parseSseClipboardEtag(dataLine: String): String? =

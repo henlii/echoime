@@ -8,11 +8,15 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.SystemClock
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fcitx.fcitx5.android.R
@@ -33,6 +37,7 @@ import org.mechdancer.dependency.manager.ManagedHandler
 import org.mechdancer.dependency.manager.managedHandler
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 键盘内按住空格语音输入总控：
@@ -58,11 +63,63 @@ class EchoVoiceController :
     private var autoHideJob: Job? = null
     private var hasVoiceComposing = false
     private var fcitxResetForVoice = false
+    private val voiceRunGen = java.util.concurrent.atomic.AtomicLong(0L)
+
+    private data class EditorSessionKey(
+        val packageName: String?,
+        val fieldId: Int,
+        val inputType: Int,
+        val fieldName: String?
+    )
 
     private var activeStreamSession: EchoOfflineAsrClient.StreamSession? = null
     private var activeOfflineModel: Pair<EchoOfflineModelSpec, EchoOfflineAsrModelLocator.ResolvedAsrModelFiles>? = null
+    private var voiceStartSessionKey: EditorSessionKey? = null
     private val streamBufferLock = Any()
     private val streamAccumulator = ByteArrayOutputStream(STREAM_CHUNK_BYTES * 2)
+
+    private fun currentEditorSessionKey(): EditorSessionKey? {
+        val info = service.currentInputEditorInfo ?: return null
+        return EditorSessionKey(
+            packageName = info.packageName,
+            fieldId = info.fieldId,
+            inputType = info.inputType,
+            fieldName = info.fieldName
+        )
+    }
+
+    private fun isPasswordEditor(info: EditorInfo?): Boolean {
+        if (info == null) return false
+        val cls = info.inputType and InputType.TYPE_MASK_CLASS
+        val variation = info.inputType and InputType.TYPE_MASK_VARIATION
+        return when (cls) {
+            InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
+    }
+
+    private suspend fun <T> runCancellableIo(block: (onCancelReady: ((() -> Unit) -> Unit)) -> T): T =
+        withContext(Dispatchers.IO) {
+            val cancelRef = AtomicReference<(() -> Unit)?>(null)
+            val job = currentCoroutineContext()[Job]
+            val handle = job?.invokeOnCompletion { cause ->
+                if (cause != null) cancelRef.get()?.invoke()
+            }
+            try {
+                block { cancelFn ->
+                    cancelRef.set(cancelFn)
+                    if (job?.isActive == false) {
+                        cancelFn()
+                    }
+                }
+            } finally {
+                handle?.dispose()
+                cancelRef.set(null)
+            }
+        }
 
     fun onVoiceTapToggle() {
         if (recorder.isRecording()) {
@@ -77,6 +134,7 @@ class EchoVoiceController :
         if (activeJob?.isActive == true) {
             return
         }
+        voiceRunGen.incrementAndGet()
         inCancelZone = false
         hasVoiceComposing = false
         fcitxResetForVoice = false
@@ -84,6 +142,7 @@ class EchoVoiceController :
         previewJob = null
         cancelActiveStreamSession()
         activeOfflineModel = null
+        voiceStartSessionKey = currentEditorSessionKey()
 
         val hasMic = ContextCompat.checkSelfPermission(
             service,
@@ -232,7 +291,7 @@ class EchoVoiceController :
                     }
                     val effectivePreviewPrompt = org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper
                         .buildOnlineAsrPrompt(voicePrefs.asrPrompt.getValue(), userEnglishPreview)
-                    withContext(Dispatchers.IO) {
+                    runCancellableIo { onCancelReady ->
                         EchoAsrClient(
                             primaryUrl = voicePrefs.asrPrimaryUrl.getValue().trim(),
                             backupUrl = voicePrefs.asrBackupUrl.getValue().trim(),
@@ -242,7 +301,8 @@ class EchoVoiceController :
                             wavBytes = snap.wavBytes,
                             model = voicePrefs.asrModel.getValue(),
                             language = voicePrefs.asrLanguage.getValue(),
-                            prompt = effectivePreviewPrompt
+                            prompt = effectivePreviewPrompt,
+                            onCancelReady = onCancelReady
                         )
                     }.getOrNull()?.text?.trim().orEmpty()
                 }
@@ -288,6 +348,7 @@ class EchoVoiceController :
             return
         }
         if (cancel) {
+            voiceRunGen.incrementAndGet()
             cancelActiveStreamSession()
             recorder.cancel()
             clearPreviewIfNeeded()
@@ -300,6 +361,7 @@ class EchoVoiceController :
         val streamSession = activeStreamSession
         activeStreamSession = null
         val cachedOffline = activeOfflineModel
+        val expectedSession = voiceStartSessionKey ?: currentEditorSessionKey()
 
         overlayUi.showProcessing(service.getString(R.string.echo_voice_transcribing))
         activeJob = service.lifecycleScope.launch {
@@ -328,6 +390,7 @@ class EchoVoiceController :
                         isOfflineMode = isOfflineMode,
                         cachedOffline = cachedOffline,
                         streamSession = streamSession,
+                        expectedSession = expectedSession,
                         releaseAtMs = releaseAtMs,
                         stopMs = stopMs
                     )
@@ -341,6 +404,7 @@ class EchoVoiceController :
         isOfflineMode: Boolean,
         cachedOffline: Pair<EchoOfflineModelSpec, EchoOfflineAsrModelLocator.ResolvedAsrModelFiles>?,
         streamSession: EchoOfflineAsrClient.StreamSession?,
+        expectedSession: EditorSessionKey?,
         releaseAtMs: Long,
         stopMs: Long
     ) {
@@ -419,7 +483,7 @@ class EchoVoiceController :
             val timeoutSec = voicePrefs.asrTimeoutSec.getValue()
 
             val asrStartMs = SystemClock.elapsedRealtime()
-            val asrResult = withContext(Dispatchers.IO) {
+            val asrResult = runCancellableIo { onCancelReady ->
                 EchoAsrClient(
                     primaryUrl = primaryUrl,
                     backupUrl = backupUrl,
@@ -429,9 +493,11 @@ class EchoVoiceController :
                     wavBytes = stopResult.wavBytes,
                     model = model,
                     language = language,
-                    prompt = prompt
+                    prompt = prompt,
+                    onCancelReady = onCancelReady
                 )
             }
+            currentCoroutineContext().ensureActive()
             val asrMs = (SystemClock.elapsedRealtime() - asrStartMs).coerceAtLeast(0L)
 
             val transcribed = asrResult.getOrElse { err ->
@@ -470,7 +536,7 @@ class EchoVoiceController :
                 val polishStartMs = SystemClock.elapsedRealtime()
                 val effectivePolishPrompt = org.fcitx.fcitx5.android.echoime.ai.EchoBilingualVoiceHelper
                     .buildVoicePolishSystemPrompt(voicePrefs.llmSystemPrompt.getValue(), userEnglish)
-                val polished = withContext(Dispatchers.IO) {
+                val polished = runCancellableIo { onCancelReady ->
                     EchoLlmClient(
                         primaryUrl = llmUrl,
                         backupUrl = llmBackup,
@@ -479,9 +545,11 @@ class EchoVoiceController :
                     ).polishVoiceText(
                         rawText = rawText,
                         model = llmModel,
-                        systemPrompt = effectivePolishPrompt
+                        systemPrompt = effectivePolishPrompt,
+                        onCancelReady = onCancelReady
                     )
                 }
+                currentCoroutineContext().ensureActive()
                 val polishMs = (SystemClock.elapsedRealtime() - polishStartMs).coerceAtLeast(0L)
                 polished.onSuccess {
                     if (it.isNotBlank()) {
@@ -500,11 +568,23 @@ class EchoVoiceController :
             userEnglish = userEnglish,
             autoSpaceCnEn = service.isAutoSpaceCnEnAllowedForCurrentEditor()
         )
+        val pipelineJob = currentCoroutineContext()[Job]
+        val runGen = voiceRunGen.get()
+        currentCoroutineContext().ensureActive()
         overlayUi.hide()
+        if (isPasswordEditor(service.currentInputEditorInfo) ||
+            (expectedSession != null && currentEditorSessionKey() != expectedSession)
+        ) {
+            clearPreviewIfNeeded()
+            return
+        }
         hasVoiceComposing = false
         service.postFcitxJob {
             reset()
             service.lifecycleScope.launch(Dispatchers.Main) {
+                if (pipelineJob?.isCancelled == true || voiceRunGen.get() != runGen) return@launch
+                if (isPasswordEditor(service.currentInputEditorInfo)) return@launch
+                if (expectedSession != null && currentEditorSessionKey() != expectedSession) return@launch
                 service.commitText(finalText)
             }
         }
@@ -520,6 +600,7 @@ class EchoVoiceController :
     }
 
     fun release() {
+        voiceRunGen.incrementAndGet()
         autoHideJob?.cancel()
         previewJob?.cancel()
         previewJob = null

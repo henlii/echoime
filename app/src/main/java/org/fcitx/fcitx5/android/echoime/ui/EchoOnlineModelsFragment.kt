@@ -35,6 +35,7 @@ import org.fcitx.fcitx5.android.echoime.ai.EchoLlmClient
 import org.fcitx.fcitx5.android.echoime.ai.EchoModelKind
 import org.fcitx.fcitx5.android.echoime.ai.EchoModelProvider
 import org.fcitx.fcitx5.android.echoime.ai.EchoModelProviderCatalog
+import org.fcitx.fcitx5.android.echoime.ai.EchoOnlineEndpointCatalog
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
 import org.fcitx.fcitx5.android.utils.toast
 import splitties.dimensions.dp
@@ -362,6 +363,7 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
         // 在线拉取 /models 弹窗
         val fetchedCache = mutableMapOf<String, List<String>>()
         fun showRemoteModelsPicker(models: List<String>, isAsr: Boolean) {
+            if (!isAdded || activity?.isFinishing == true) return
             val pickerRoot = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(ctx.dp(16), ctx.dp(8), ctx.dp(16), ctx.dp(4))
@@ -418,7 +420,15 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
                 ctx.toast("请先填写 API 接口地址")
                 return@setOnClickListener
             }
+            if (!EchoOnlineEndpointCatalog.isValidHttpUrl(url)) {
+                ctx.toast("接口地址必须以 http:// 或 https:// 开头且包含有效主机名")
+                return@setOnClickListener
+            }
             val backup = backupUrlInput.text.toString().trim()
+            if (backup.isNotEmpty() && !EchoOnlineEndpointCatalog.isValidHttpUrl(backup)) {
+                ctx.toast("备用地址必须以 http:// 或 https:// 开头且包含有效主机名")
+                return@setOnClickListener
+            }
             val key = resolveCurrentKey()
             val isAsr = kindSpinner.selectedItemPosition == 1
             val cacheKey = "$url|$backup|${key.hashCode()}"
@@ -437,6 +447,7 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
                         timeoutSec = 20
                     ).fetchModels()
                 }
+                if (!isAdded || activity?.isFinishing == true) return@launch
                 fetchBtn.isEnabled = true
                 fetchBtn.text = "获取模型"
                 res.onSuccess { list ->
@@ -492,14 +503,21 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
             text = "测试连通"
             setOnClickListener {
                 val url = urlInput.text.toString().trim()
-                val mdl = modelInput.text.toString().trim()
                 if (url.isEmpty()) {
                     ctx.toast("请先填写接口地址")
+                    return@setOnClickListener
+                }
+                if (!EchoOnlineEndpointCatalog.isValidHttpUrl(url)) {
+                    ctx.toast("接口地址必须以 http:// 或 https:// 开头且包含有效主机名")
                     return@setOnClickListener
                 }
                 val isAsr = kindSpinner.selectedItemPosition == 1
                 val key = resolveCurrentKey()
                 val backup = backupUrlInput.text.toString().trim()
+                if (backup.isNotEmpty() && !EchoOnlineEndpointCatalog.isValidHttpUrl(backup)) {
+                    ctx.toast("备用地址必须以 http:// 或 https:// 开头且包含有效主机名")
+                    return@setOnClickListener
+                }
                 val timeout = timeoutInput.text.toString().toIntOrNull()?.coerceIn(5, 120) ?: 20
                 ctx.toast("正在测试连通性…")
                 viewLifecycleOwner.lifecycleScope.launch {
@@ -510,6 +528,7 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
                             EchoLlmClient(url, backup, key, timeout).testConnection()
                         }
                     }
+                    if (!isAdded || activity?.isFinishing == true) return@launch
                     context?.toast(res.fold(onSuccess = { it }, onFailure = { "连通失败：${it.message}" }))
                 }
             }
@@ -520,12 +539,33 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
         val builder = AlertDialog.Builder(ctx)
             .setTitle(if (isNew) "添加模型" else "编辑模型")
             .setView(scroll)
-            .setPositiveButton("保存") { _, _ ->
+            .setPositiveButton("保存", null)
+            .setNegativeButton(android.R.string.cancel, null)
+
+        if (!isNew) {
+            builder.setNeutralButton("删除") { _, _ ->
+                EchoConfiguredModelStore.delete(voicePrefs, existing!!.id)
+                ctx.toast("已删除模型配置")
+                rebuildScreen()
+            }
+        }
+        val dialog = builder.create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val url = urlInput.text.toString().trim()
                 val mdl = modelInput.text.toString().trim()
                 if (url.isEmpty() || mdl.isEmpty()) {
                     ctx.toast("请填写接口地址和模型 ID")
-                    return@setPositiveButton
+                    return@setOnClickListener
+                }
+                if (!EchoOnlineEndpointCatalog.isValidHttpUrl(url)) {
+                    ctx.toast("接口地址必须以 http:// 或 https:// 开头且包含有效主机名")
+                    return@setOnClickListener
+                }
+                val backup = backupUrlInput.text.toString().trim()
+                if (backup.isNotEmpty() && !EchoOnlineEndpointCatalog.isValidHttpUrl(backup)) {
+                    ctx.toast("备用地址必须以 http:// 或 https:// 开头且包含有效主机名")
+                    return@setOnClickListener
                 }
                 val tplIdx = templateSpinner.selectedItemPosition - 1
                 val tpl = templates.getOrNull(tplIdx)
@@ -536,7 +576,7 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
                     providerId = tpl?.id ?: (existing?.providerId ?: "custom"),
                     providerName = providerNameInput.text.toString().trim(),
                     baseUrl = url,
-                    backupUrl = backupUrlInput.text.toString().trim(),
+                    backupUrl = backup,
                     apiKey = resolveCurrentKey(),
                     model = mdl,
                     language = langInput.text.toString().trim(),
@@ -544,17 +584,10 @@ class EchoOnlineModelsFragment : PaddingPreferenceFragment() {
                 )
                 EchoConfiguredModelStore.upsert(voicePrefs, item)
                 ctx.toast("模型配置已保存")
-                rebuildScreen()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-
-        if (!isNew) {
-            builder.setNeutralButton("删除") { _, _ ->
-                EchoConfiguredModelStore.delete(voicePrefs, existing!!.id)
-                ctx.toast("已删除模型配置")
+                dialog.dismiss()
                 rebuildScreen()
             }
         }
-        builder.show()
+        dialog.show()
     }
 }

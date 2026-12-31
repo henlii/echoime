@@ -8,11 +8,13 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,11 +29,17 @@ jobs:
           sudo apt-get install -y mingw-w64
       - name: Build Windows Desktop Installer
         run: |
-          bash scripts/fetch-rime-ice.sh || true
+          bash scripts/fetch-rime-ice.sh
           bash scripts/package-windows-desktop.sh
       - name: Generate update-manifest.json
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if [[ ! "$INPUT_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid release tag: $INPUT_TAG" >&2
+            exit 1
+          fi
+          TAG="$INPUT_TAG"
           WIN_VER="$(python3 -c '
           import re
           txt = open("desktop/Cargo.toml", encoding="utf-8").read()

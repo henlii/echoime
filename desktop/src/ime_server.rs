@@ -148,8 +148,16 @@ impl BuiltinImeHandle {
         wcfg: &WeaselAppearanceConfig,
         horizontal: bool,
         emoji_enabled: bool,
+        auto_convert_symbol: bool,
+        auto_pair_punct: bool,
     ) {
-        let settings = wowtype_settings_from_weasel(wcfg, horizontal, emoji_enabled);
+        let settings = wowtype_settings_from_weasel(
+            wcfg,
+            horizontal,
+            emoji_enabled,
+            auto_convert_symbol,
+            auto_pair_punct,
+        );
         if let Ok(mut guard) = self.router.lock() {
             guard.backend_mut().apply_settings(settings);
         }
@@ -175,6 +183,8 @@ pub fn wowtype_settings_from_weasel(
     wcfg: &WeaselAppearanceConfig,
     horizontal: bool,
     emoji_enabled: bool,
+    auto_convert_symbol: bool,
+    auto_pair_punct: bool,
 ) -> WowTypeSettings {
     WowTypeSettings {
         input_schema: wcfg.input_schema.clone(),
@@ -187,6 +197,8 @@ pub fn wowtype_settings_from_weasel(
         punct_toggle_hotkey: wcfg.punct_toggle_hotkey.clone(),
         emoji_enabled,
         typo_correction: wcfg.enable_correction,
+        auto_convert_symbol,
+        auto_pair_punct,
         fuzzy_zh_ch_sh: wcfg.fuzzy_zh_ch_sh,
         fuzzy_l_n: wcfg.fuzzy_l_n,
         fuzzy_f_h: wcfg.fuzzy_f_h,
@@ -250,13 +262,24 @@ pub fn try_start_builtin_ime(
         return None;
     };
 
-    let (device_id, horizontal, emoji_enabled, auto_space, remember_app, custom_phrases) = {
+    let (
+        device_id,
+        horizontal,
+        emoji_enabled,
+        auto_space,
+        auto_convert_symbol,
+        auto_pair_punct,
+        remember_app,
+        custom_phrases,
+    ) = {
         let cfg = state.config.read().unwrap();
         (
             cfg.device_id.clone(),
             cfg.ime_horizontal,
             cfg.ime_emoji_enabled,
             cfg.ime_auto_space_cn_en,
+            cfg.ime_auto_convert_symbol,
+            cfg.ime_auto_pair_punct,
             cfg.ime_remember_app_mode,
             cfg.custom_phrases.clone(),
         )
@@ -268,7 +291,13 @@ pub fn try_start_builtin_ime(
     let _ = std::fs::create_dir_all(&sync_dir);
 
     let wcfg = load_weasel_config(&user_dir);
-    let initial_settings = wowtype_settings_from_weasel(&wcfg, horizontal, emoji_enabled);
+    let initial_settings = wowtype_settings_from_weasel(
+        &wcfg,
+        horizontal,
+        emoji_enabled,
+        auto_convert_symbol,
+        auto_pair_punct,
+    );
 
     let mut engine = match WowTypeEngine::start(
         &data_dir,
@@ -437,11 +466,16 @@ fn handle_ime_ui_commands(
                 }
             }
             ImeUiCommand::ToggleHorizontal => {
-                let (horizontal, emoji_enabled) = {
+                let (horizontal, emoji_enabled, auto_convert_symbol, auto_pair_punct) = {
                     let mut cfg = state.config.write().unwrap();
                     cfg.ime_horizontal = !cfg.ime_horizontal;
                     let _ = cfg.save_atomic(&state.config_path);
-                    (cfg.ime_horizontal, cfg.ime_emoji_enabled)
+                    (
+                        cfg.ime_horizontal,
+                        cfg.ime_emoji_enabled,
+                        cfg.ime_auto_convert_symbol,
+                        cfg.ime_auto_pair_punct,
+                    )
                 };
                 let wcfg = load_weasel_config(&default_echoime_rime_dir());
                 if let Ok(mut guard) = router.lock() {
@@ -449,6 +483,8 @@ fn handle_ime_ui_commands(
                         &wcfg,
                         horizontal,
                         emoji_enabled,
+                        auto_convert_symbol,
+                        auto_pair_punct,
                     ));
                 }
                 candidate_window::update_preferences(prefs_from_state(&state));
@@ -547,6 +583,9 @@ fn nonblocking_maint_response(req: &IpcRequest) -> IpcResponse {
         | IpcRequest::ChangePage { .. } => IpcResponse::KeyResult {
             eaten: false,
             commit: None,
+            cursor_delta: 0,
+            delete_before: 0,
+            delete_next: false,
             context: Default::default(),
             status: Default::default(),
         },
@@ -616,15 +655,84 @@ fn run_windows_pipe_server(
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
     };
-    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
+        FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetUserNameW(lp_buffer: *mut u16, pcb_buffer: *mut u32) -> i32;
+    }
+
+    fn current_windows_username() -> String {
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) };
+        if ok != 0 && len > 1 {
+            let n = (len as usize).saturating_sub(1).min(buf.len());
+            let name = String::from_utf16_lossy(&buf[..n]).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        std::env::var("USERNAME").unwrap_or_else(|_| "default".to_string())
+    }
+
+    fn current_user_sid_string() -> Option<String> {
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                || token.is_null()
+            {
+                return None;
+            }
+            let mut needed = 0u32;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            if needed == 0 {
+                CloseHandle(token);
+                return None;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                needed,
+                &mut needed,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid_w: *mut u16 = std::ptr::null_mut();
+            if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_w) == 0 || sid_w.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *sid_w.add(len) != 0 {
+                len += 1;
+            }
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_w, len));
+            LocalFree(sid_w as *mut std::ffi::c_void);
+            if sid.starts_with("S-") {
+                Some(sid)
+            } else {
+                None
+            }
+        }
+    }
 
     struct PipeStream(HANDLE);
     impl Read for PipeStream {
@@ -670,15 +778,20 @@ fn run_windows_pipe_server(
         }
     }
 
-    let user = std::env::var("USERNAME").unwrap_or_else(|_| "default".to_string());
+    let user = current_windows_username();
     let pipe_name = pipe_name_for_user(&user);
     let pipe_w: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     state.log(format!("EchoIME 命名管道服务已监听：{pipe_name}"));
 
-    // 放行 Low Integrity 与 ALL APPLICATION PACKAGES（UWP/Win11 记事本等），仅授予读写权限并拒绝远程客户端
-    let sddl: Vec<u16> = "S:(ML;;NW;;;LW)D:(A;;GRGW;;;SY)(A;;GRGW;;;AU)(A;;GRGW;;;AC)\0"
-        .encode_utf16()
-        .collect();
+    // 放行 Low Integrity 与 ALL APPLICATION PACKAGES（UWP/Win11 记事本等），
+    // 仅授予 SYSTEM、当前用户 SID 与 AppContainer 读写权限，移除宽泛 AU 并拒绝远程客户端
+    let sddl_str = match current_user_sid_string() {
+        Some(user_sid) => format!(
+            "S:(ML;;NW;;;LW)D:(A;;GRGW;;;SY)(A;;GRGW;;;{user_sid})(A;;GRGW;;;AC)\0"
+        ),
+        None => "S:(ML;;NW;;;LW)D:(A;;GRGW;;;SY)(A;;GRGW;;;OW)(A;;GRGW;;;AC)\0".to_string(),
+    };
+    let sddl: Vec<u16> = sddl_str.encode_utf16().collect();
     let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
     let has_sd = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -700,11 +813,17 @@ fn run_windows_pipe_server(
     };
 
     const PIPE_REJECT_REMOTE_CLIENTS_FLAG: u32 = 0x0000_0008;
+    let mut first_instance = true;
     while !state.shutdown.load(Ordering::Relaxed) {
+        let open_mode = if first_instance {
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            PIPE_ACCESS_DUPLEX
+        };
         let pipe = unsafe {
             CreateNamedPipeW(
                 pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS_FLAG,
                 PIPE_UNLIMITED_INSTANCES,
                 65536,
@@ -714,9 +833,16 @@ fn run_windows_pipe_server(
             )
         };
         if pipe == INVALID_HANDLE_VALUE {
+            if first_instance {
+                state.log(format!(
+                    "EchoIME 命名管道首实例创建失败（错误码 {}），稍后重试",
+                    unsafe { GetLastError() }
+                ));
+            }
             thread::sleep(std::time::Duration::from_millis(200));
             continue;
         }
+        first_instance = false;
         let connected = unsafe {
             let ok = ConnectNamedPipe(pipe, std::ptr::null_mut());
             ok != 0 || GetLastError() == ERROR_PIPE_CONNECTED

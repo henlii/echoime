@@ -347,7 +347,7 @@ impl WebDavClient {
                                 )));
                             }
                         }
-                        let tmp = dest_path.with_extension("echoime_tmp");
+                        let tmp = crate::config::unique_temp_path(dest_path, "webdav");
                         let mut file = File::create(&tmp)
                             .map_err(|e| SyncError::NonRetryable(format!("创建临时文件失败：{e}")))?;
                         let mut total = 0u64;
@@ -373,10 +373,7 @@ impl WebDavClient {
                         file.flush()
                             .map_err(|e| SyncError::NonRetryable(format!("刷盘失败：{e}")))?;
                         drop(file);
-                        if dest_path.exists() {
-                            let _ = fs::remove_file(dest_path);
-                        }
-                        fs::rename(&tmp, dest_path).map_err(|e| {
+                        crate::config::atomic_rename_replace(&tmp, dest_path).map_err(|e| {
                             let _ = fs::remove_file(&tmp);
                             SyncError::NonRetryable(format!("落盘重命名失败：{e}"))
                         })?;

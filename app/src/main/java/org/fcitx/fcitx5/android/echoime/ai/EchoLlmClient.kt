@@ -116,7 +116,8 @@ class EchoLlmClient(
     fun polishVoiceText(
         rawText: String,
         model: String,
-        systemPrompt: String
+        systemPrompt: String,
+        onCancelReady: ((() -> Unit) -> Unit)? = null
     ): Result<String> = runCatching {
         require(rawText.isNotBlank()) { "待润色文本为空" }
         val effectiveModel = model.trim()
@@ -140,12 +141,21 @@ class EchoLlmClient(
                     .post(bodyBytes.toRequestBody(MEDIA_TYPE_JSON))
                     .applyBearerAuth(apiKey)
                     .build()
-                httpClient.newCall(req).execute()
+                val call = httpClient.newCall(req)
+                onCancelReady?.invoke { call.cancel() }
+                try {
+                    call.execute()
+                } catch (e: IOException) {
+                    if (call.isCanceled()) {
+                        throw NonRetryableSyncException("已取消生成", e)
+                    }
+                    throw e
+                }
             },
             handleResponse = { response, _, _ ->
                 when (response.code) {
                     in 200..299 -> {
-                        val raw = response.body?.string().orEmpty()
+                        val raw = readBodyBoundedUtf8(response.body, MAX_LLM_RESPONSE_BYTES)
                         val parsed = json.decodeFromString<ChatResponse>(raw)
                         val content = parsed.choices.firstOrNull()?.message?.content?.trim().orEmpty()
                         if (content.isEmpty()) rawText else content
@@ -222,7 +232,7 @@ class EchoLlmClient(
             handleResponse = { response, _, _ ->
                 when (response.code) {
                     in 200..299 -> {
-                        val raw = response.body?.string().orEmpty()
+                        val raw = readBodyBoundedUtf8(response.body, MAX_LLM_RESPONSE_BYTES)
                         val parsed = json.decodeFromString<ChatResponse>(raw)
                         val content = parsed.choices.firstOrNull()?.message?.content.orEmpty()
                         parsePredictionLines(
@@ -246,7 +256,7 @@ class EchoLlmClient(
      * 通用 OpenAI 兼容流式对话接口（SSE `stream: true`）：
      * - 支持标准 text/event-stream 逐片流式回调；
      * - 遇到不兼容流式而返回整包 JSON 的网关时自动无缝回退；
-     * - 通过 onCallCreated 暴露 OkHttp Call 供上层随时中断。
+     * - 通过 onCancelReady 暴露取消回调供上层随时中断，避免 UI 层直接依赖 OkHttp 类型。
      */
     fun streamChatCompletion(
         systemPrompt: String,
@@ -254,7 +264,7 @@ class EchoLlmClient(
         model: String,
         temperature: Double = 0.3,
         maxTokens: Int? = null,
-        onCallCreated: ((okhttp3.Call) -> Unit)? = null,
+        onCancelReady: ((() -> Unit) -> Unit)? = null,
         onDelta: (accumulatedText: String) -> Unit
     ): Result<String> = runCatching {
         require(userContent.isNotBlank()) { "输入内容为空" }
@@ -283,7 +293,7 @@ class EchoLlmClient(
                     .applyBearerAuth(apiKey)
                     .build()
                 val call = httpClient.newCall(req)
-                onCallCreated?.invoke(call)
+                onCancelReady?.invoke { call.cancel() }
                 try {
                     call.execute()
                 } catch (e: IOException) {
@@ -300,24 +310,28 @@ class EchoLlmClient(
                         val body = response.body ?: throw IOException("LLM 响应体为空")
                         val acc = StringBuilder()
                         if (contentType.contains("text/event-stream", ignoreCase = true)) {
-                            val source = body.source()
-                            while (true) {
-                                if (Thread.currentThread().isInterrupted) {
-                                    throw IOException("已取消生成")
-                                }
-                                val line = source.readUtf8Line() ?: break
-                                val trimmed = line.trim()
-                                if (!trimmed.startsWith("data:")) continue
-                                val payload = trimmed.removePrefix("data:").trim()
-                                if (payload == "[DONE]") break
-                                val piece = parseSseDeltaChunk(payload)
-                                if (!piece.isNullOrEmpty()) {
-                                    acc.append(piece)
-                                    onDelta(acc.toString())
+                            val bounded = BoundedInputStream(body.byteStream(), MAX_LLM_RESPONSE_BYTES)
+                            java.io.BufferedReader(
+                                java.io.InputStreamReader(bounded, Charsets.UTF_8)
+                            ).use { reader ->
+                                while (true) {
+                                    if (Thread.currentThread().isInterrupted) {
+                                        throw IOException("已取消生成")
+                                    }
+                                    val line = reader.readLine() ?: break
+                                    val trimmed = line.trim()
+                                    if (!trimmed.startsWith("data:")) continue
+                                    val payload = trimmed.removePrefix("data:").trim()
+                                    if (payload == "[DONE]") break
+                                    val piece = parseSseDeltaChunk(payload)
+                                    if (!piece.isNullOrEmpty()) {
+                                        acc.append(piece)
+                                        onDelta(acc.toString())
+                                    }
                                 }
                             }
                         } else {
-                            val raw = body.string()
+                            val raw = readBodyBoundedUtf8(body, MAX_LLM_RESPONSE_BYTES)
                             if (raw.trimStart().startsWith("data:")) {
                                 for (line in raw.lineSequence()) {
                                     val trimmed = line.trim()
@@ -412,18 +426,53 @@ class EchoLlmClient(
         attempt.value
     }
 
+    private class BoundedInputStream(
+        private val delegate: java.io.InputStream,
+        private val maxBytes: Int
+    ) : java.io.InputStream() {
+        private var readBytes = 0
+
+        override fun read(): Int {
+            val b = delegate.read()
+            if (b != -1) {
+                readBytes++
+                if (readBytes > maxBytes) throw IOException("LLM 响应体超过上限")
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = delegate.read(b, off, len)
+            if (n > 0) {
+                readBytes += n
+                if (readBytes > maxBytes) throw IOException("LLM 响应体超过上限")
+            }
+            return n
+        }
+
+        override fun close() {
+            delegate.close()
+        }
+    }
+
     private fun readBodyBoundedUtf8(body: okhttp3.ResponseBody?, maxBytes: Int): String {
         if (body == null) return ""
+        val contentLength = body.contentLength()
+        if (contentLength > maxBytes) {
+            throw IOException("LLM 响应体超过上限")
+        }
         val out = java.io.ByteArrayOutputStream()
         val buf = ByteArray(16 * 1024)
         var total = 0
         body.byteStream().use { input ->
-            while (total < maxBytes) {
-                val toRead = minOf(buf.size, maxBytes - total)
-                val n = input.read(buf, 0, toRead)
+            while (true) {
+                val n = input.read(buf)
                 if (n <= 0) break
-                out.write(buf, 0, n)
                 total += n
+                if (total > maxBytes) {
+                    throw IOException("LLM 响应体超过上限")
+                }
+                out.write(buf, 0, n)
             }
         }
         return out.toString(Charsets.UTF_8.name())
@@ -508,7 +557,8 @@ class EchoLlmClient(
             return choice.delta?.content ?: choice.message?.content
         }
 
-        private const val MAX_MODELS_RESPONSE_BYTES = 8 * 1024 * 1024
+        private const val MAX_LLM_RESPONSE_BYTES = 1 * 1024 * 1024
+        private const val MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
         private val ASR_MODEL_REGEX = Regex(
             "whisper|asr|transcribe|sensevoice|speech|audio|stt|paraformer|funasr|telespeech|voxtral",
             RegexOption.IGNORE_CASE

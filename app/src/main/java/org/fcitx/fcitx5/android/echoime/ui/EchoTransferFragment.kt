@@ -8,6 +8,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
@@ -15,6 +16,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.text.TextUtils
+import android.util.LruCache
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
@@ -81,16 +83,20 @@ class EchoTransferFragment : Fragment() {
     private lateinit var fileSendBtn: TextView
     private lateinit var textSendBtn: TextView
     private lateinit var chatInputEdit: EditText
-    private var relayPollJob: kotlinx.coroutines.Job? = null
+
+    private val thumbCache = object : LruCache<String, Bitmap>(8 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.byteCount / 1024).coerceAtLeast(1)
+    }
 
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
     private val deviceAdapter = DeviceListAdapter()
     private val chatAdapter = ChatMessageAdapter()
 
     private val storeListener: () -> Unit = {
-        if (isAdded) {
+        if (isAdded && view != null) {
             activity?.runOnUiThread {
-                if (isAdded) {
+                if (isAdded && view != null) {
                     refreshUiFromStore()
                 }
             }
@@ -98,9 +104,9 @@ class EchoTransferFragment : Fragment() {
     }
 
     private val nodesListener: () -> Unit = {
-        if (isAdded) {
+        if (isAdded && view != null) {
             activity?.runOnUiThread {
-                if (isAdded) {
+                if (isAdded && view != null) {
                     discoveredNodes = EchoFileTransferEngine.getCachedOnlineNodes()
                     selectedPeer?.let { cur ->
                         discoveredNodes.firstOrNull { it.nodeId.equals(cur.nodeId, ignoreCase = true) }?.let { updated ->
@@ -449,8 +455,6 @@ class EchoTransferFragment : Fragment() {
 
     override fun onPause() {
         super.onPause()
-        relayPollJob?.cancel()
-        relayPollJob = null
         EchoTransferChatStore.activeChatPeerId = null
     }
 
@@ -462,25 +466,11 @@ class EchoTransferFragment : Fragment() {
     }
 
     override fun onDestroyView() {
-        relayPollJob?.cancel()
-        relayPollJob = null
+        thumbCache.evictAll()
         EchoTransferChatStore.activeChatPeerId = null
         EchoTransferChatStore.removeListener(storeListener)
         EchoFileTransferEngine.removeNodesListener(nodesListener)
         super.onDestroyView()
-    }
-
-    private fun startRelayPoller() {
-        relayPollJob?.cancel()
-        val ctx = context ?: return
-        relayPollJob = viewLifecycleOwner.lifecycleScope.launch {
-            while (true) {
-                kotlinx.coroutines.delay(5_000L)
-                if (EchoFileTransferEngine.isWebDavConfigured()) {
-                    EchoFileTransferEngine.pollSessionMessages(ctx)
-                }
-            }
-        }
     }
 
     private fun updateSelfHeader() {
@@ -541,8 +531,6 @@ class EchoTransferFragment : Fragment() {
     }
 
     private fun showDeviceListView() {
-        relayPollJob?.cancel()
-        relayPollJob = null
         selectedPeer = null
         EchoTransferChatStore.activeChatPeerId = null
         chatPane.visibility = View.GONE
@@ -821,16 +809,40 @@ class EchoTransferFragment : Fragment() {
                         background = roundedBg(if (isDark) Color.parseColor("#262A34") else Color.WHITE, dp(10))
                         setPadding(dp(6), dp(6), dp(6), dp(6))
                     }
-                    val file = File(msg.localPath)
-                    if (file.isFile) {
-                        val bmp = decodeSampledBitmap(file, ctx.dp(220), ctx.dp(220))
-                        if (bmp != null) {
-                            card.addView(ImageView(ctx).apply {
-                                setImageBitmap(bmp)
-                                adjustViewBounds = true
-                                maxWidth = dp(220)
-                                maxHeight = dp(220)
-                            })
+                    val reqPath = msg.localPath
+                    holder.box.tag = reqPath
+                    val imgView = ImageView(ctx).apply {
+                        tag = reqPath
+                        adjustViewBounds = true
+                        maxWidth = dp(220)
+                        maxHeight = dp(220)
+                        visibility = View.GONE
+                    }
+                    card.addView(imgView)
+                    if (reqPath.isNotBlank()) {
+                        val cached = thumbCache.get(reqPath)
+                        if (cached != null) {
+                            imgView.setImageBitmap(cached)
+                            imgView.visibility = View.VISIBLE
+                        } else if (view != null) {
+                            val reqW = ctx.dp(220)
+                            val reqH = ctx.dp(220)
+                            viewLifecycleOwner.lifecycleScope.launch {
+                                val bmp = withContext(Dispatchers.IO) {
+                                    val file = File(reqPath)
+                                    if (file.isFile) decodeSampledBitmap(file, reqW, reqH) else null
+                                }
+                                if (bmp != null) {
+                                    thumbCache.put(reqPath, bmp)
+                                    if (isAdded && view != null &&
+                                        holder.box.tag == reqPath &&
+                                        imgView.tag == reqPath
+                                    ) {
+                                        imgView.setImageBitmap(bmp)
+                                        imgView.visibility = View.VISIBLE
+                                    }
+                                }
+                            }
                         }
                     }
                     card.addView(TextView(ctx).apply {

@@ -10,8 +10,55 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = dest.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+    fs::write(&tmp, bytes)?;
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn atomic_copy_file(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = dest.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+    fs::copy(src, &tmp)?;
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn sanitize_device_id(raw: &str) -> String {
+    let filtered: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
+        .collect();
+    let trimmed = filtered.trim_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        "echoime-desktop".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 use wowtype_core::lexicon::{Lexicon, MemoryLexicon};
 use wowtype_core::lm::{BigramLm, LanguageModel};
 use wowtype_core::session::{
@@ -215,6 +262,8 @@ pub struct WowTypeSettings {
     pub punct_toggle_hotkey: String,
     pub emoji_enabled: bool,
     pub typo_correction: bool,
+    pub auto_convert_symbol: bool,
+    pub auto_pair_punct: bool,
     pub fuzzy_zh_ch_sh: bool,
     pub fuzzy_l_n: bool,
     pub fuzzy_f_h: bool,
@@ -239,6 +288,8 @@ impl Default for WowTypeSettings {
             punct_toggle_hotkey: "ctrl+period".to_string(),
             emoji_enabled: true,
             typo_correction: true,
+            auto_convert_symbol: true,
+            auto_pair_punct: true,
             fuzzy_zh_ch_sh: false,
             fuzzy_l_n: false,
             fuzzy_f_h: false,
@@ -351,7 +402,8 @@ impl WowTypeSettings {
             wubi_auto_commit: true,
             wubi_hint: true,
             association: false,
-            auto_pair_punct: false,
+            auto_pair_punct: self.auto_pair_punct,
+            numeric_punct_halfwidth: self.auto_convert_symbol,
         }
     }
 }
@@ -359,6 +411,7 @@ impl WowTypeSettings {
 struct SessionState {
     session: Session<'static>,
     context_tail: String,
+    right_context_head: Option<char>,
     has_surrounding: bool,
     no_learn: bool,
     ctrl_tap_down: Option<(u32, u64)>,
@@ -614,11 +667,7 @@ impl WowTypeEngine {
         }
         let count = self.engine_ref().lexicon().set_custom_tsv(&tsv);
         let custom_path = self.user_dir.join("custom.tsv");
-        let tmp = self.user_dir.join("custom.tsv.tmp");
-        if fs::write(&tmp, tsv.as_bytes()).is_ok() {
-            let _ = fs::remove_file(&custom_path);
-            let _ = fs::rename(&tmp, &custom_path);
-        }
+        let _ = atomic_write_file(&custom_path, tsv.as_bytes());
         count
     }
 
@@ -661,20 +710,19 @@ impl WowTypeEngine {
         self.learned_since_save = 0;
         self.last_save_at = Instant::now();
 
-        let self_id = if self.device_id.trim().is_empty() {
-            "echoime-desktop"
-        } else {
-            self.device_id.trim()
-        };
-        let self_sync_dir = self.sync_dir.join(self_id);
+        let self_id = sanitize_device_id(&self.device_id);
+        let self_sync_dir = self.sync_dir.join(&self_id);
         fs::create_dir_all(&self_sync_dir)
             .map_err(|e| format!("创建同步目录失败：{e}"))?;
 
         if user_tsv.is_file() && fs::metadata(&user_tsv).map(|m| m.len()).unwrap_or(0) > 0 {
-            let _ = fs::copy(&user_tsv, self_sync_dir.join("echoime_wowtype.user.tsv"));
+            let _ = atomic_copy_file(&user_tsv, &self_sync_dir.join("echoime_wowtype.user.tsv"));
         }
         if history_tsv.is_file() && fs::metadata(&history_tsv).map(|m| m.len()).unwrap_or(0) > 0 {
-            let _ = fs::copy(&history_tsv, self_sync_dir.join("echoime_wowtype.history.tsv"));
+            let _ = atomic_copy_file(
+                &history_tsv,
+                &self_sync_dir.join("echoime_wowtype.history.tsv"),
+            );
         }
 
         // 合并其他设备目录的 WowType 词库与输入习惯（若他机尚未升级 WowType 则兼容导入 *.userdb.txt）
@@ -1084,7 +1132,39 @@ impl WowTypeEngine {
     ) -> KeyProcessOutput {
         let eng = self.engine_ref();
         if let Some(st) = self.sessions.get_mut(&session_id) {
-            Self::record_commit_context(st, eng, frame.commit.as_deref());
+            if frame.delete_before > 0 {
+                for _ in 0..frame.delete_before {
+                    st.context_tail.pop();
+                }
+            }
+            let effective_commit: Option<String> = frame.commit.as_deref().map(|text| {
+                if frame.cursor_delta < 0 {
+                    let keep = text
+                        .chars()
+                        .count()
+                        .saturating_sub(frame.cursor_delta.unsigned_abs() as usize);
+                    st.right_context_head = text.chars().nth(keep);
+                    text.chars().take(keep).collect()
+                } else {
+                    text.to_string()
+                }
+            });
+            if frame.cursor_delta > 0 || frame.delete_next {
+                let skipped_right = if frame.cursor_delta > 0 && frame.commit.is_none() {
+                    st.right_context_head
+                } else {
+                    None
+                };
+                st.right_context_head = None;
+                st.has_surrounding = false;
+                st.session.set_right_context("");
+                eng.set_right_context("");
+                if let Some(ch) = skipped_right {
+                    let s = ch.to_string();
+                    Self::record_commit_context(st, eng, Some(&s));
+                }
+            }
+            Self::record_commit_context(st, eng, effective_commit.as_deref());
         }
         self.maybe_persist_learning(frame.forgot, frame.learned);
         let Some(mut st) = self.sessions.remove(&session_id) else {
@@ -1096,6 +1176,9 @@ impl WowTypeEngine {
         KeyProcessOutput {
             eaten: eaten_override.unwrap_or(frame.handled),
             commit: frame.commit,
+            cursor_delta: frame.cursor_delta,
+            delete_before: frame.delete_before,
+            delete_next: frame.delete_next,
             context,
             status,
         }
@@ -1115,6 +1198,7 @@ impl ImeBackend for WowTypeEngine {
             SessionState {
                 session,
                 context_tail: String::new(),
+                right_context_head: None,
                 has_surrounding: false,
                 no_learn: false,
                 ctrl_tap_down: None,
@@ -1159,6 +1243,7 @@ impl ImeBackend for WowTypeEngine {
             left.to_string()
         };
         st.has_surrounding = true;
+        st.right_context_head = right.chars().next();
         st.session.set_context(&st.context_tail);
         st.session.set_right_context(right);
         let eng = unsafe { self.engine.as_ref() };
@@ -1173,6 +1258,7 @@ impl ImeBackend for WowTypeEngine {
         st.no_learn = no_learn;
         if no_learn {
             st.context_tail.clear();
+            st.right_context_head = None;
             st.has_surrounding = false;
             st.session.set_context("");
             st.session.set_right_context("");
@@ -1180,6 +1266,12 @@ impl ImeBackend for WowTypeEngine {
             eng.set_context("");
             eng.set_right_context("");
         }
+    }
+
+    fn context_tail_char(&self, session_id: u64) -> Option<char> {
+        self.sessions
+            .get(&session_id)
+            .and_then(|st| st.context_tail.chars().last())
     }
 
     fn process_key(&mut self, session_id: u64, keycode: i32, mask: i32) -> KeyProcessOutput {
@@ -1202,6 +1294,7 @@ impl ImeBackend for WowTypeEngine {
                 commit: None,
                 context,
                 status,
+                ..Default::default()
             };
         }
 
@@ -1215,6 +1308,7 @@ impl ImeBackend for WowTypeEngine {
                 commit: None,
                 context,
                 status,
+                ..Default::default()
             };
         }
 
@@ -1234,6 +1328,7 @@ impl ImeBackend for WowTypeEngine {
                     commit: None,
                     context,
                     status,
+                    ..Default::default()
                 };
             } else if is_target_ctrl && release {
                 let valid_tap = self
@@ -1311,6 +1406,7 @@ impl ImeBackend for WowTypeEngine {
                         commit: None,
                         context,
                         status,
+                        ..Default::default()
                     };
                 } else {
                     let valid_tap = self
@@ -1328,6 +1424,7 @@ impl ImeBackend for WowTypeEngine {
                                 commit: None,
                                 context,
                                 status,
+                                ..Default::default()
                             };
                         }
                         let frame = {
@@ -1534,20 +1631,21 @@ impl ImeBackend for WowTypeEngine {
         let frame = {
             let st = self.sessions.get_mut(&session_id).unwrap();
             let mut hints = 0u32;
-            let prev_char = if st.no_learn {
+            let (prev_char, next_char) = if st.no_learn {
                 hints |= key_hints::NO_LEARN | key_hints::NO_AUTO_SPACE;
-                None
+                (None, None)
             } else {
                 if st.has_surrounding {
-                    hints |= key_hints::SURROUNDING;
+                    hints |= key_hints::SURROUNDING | key_hints::NEXT_CHAR;
                 }
-                st.context_tail.chars().last()
+                (st.context_tail.chars().last(), st.right_context_head)
             };
             let key = Key {
                 keysym: sym,
                 modifiers: mods,
                 release,
                 prev_char,
+                next_char,
                 hints,
                 time_ms: now,
                 ..Key::default()
@@ -1558,8 +1656,13 @@ impl ImeBackend for WowTypeEngine {
                 if !has_ctrl_alt && sym == keysym::BACKSPACE {
                     st.context_tail.pop();
                     st.session.set_context(&st.context_tail);
-                } else if !has_ctrl_alt && (0x20..=0x7E).contains(&sym) {
-                    if let Some(ch) = char::from_u32(sym) {
+                } else if !has_ctrl_alt && ((0x20..=0x7E).contains(&sym) || (keysym::KP_0..=keysym::KP_9).contains(&sym)) {
+                    let typed_ch = if (keysym::KP_0..=keysym::KP_9).contains(&sym) {
+                        Some(char::from(b'0' + (sym - keysym::KP_0) as u8))
+                    } else {
+                        char::from_u32(sym)
+                    };
+                    if let Some(ch) = typed_ch {
                         st.context_tail.push(ch);
                         let char_count = st.context_tail.chars().count();
                         if char_count > MAX_CONTEXT_CHARS {
@@ -1581,13 +1684,26 @@ impl ImeBackend for WowTypeEngine {
                             | keysym::DOWN
                             | keysym::HOME
                             | keysym::END
+                            | keysym::PAGE_UP
+                            | keysym::PAGE_DOWN
                             | keysym::DELETE
+                            | keysym::KP_DELETE
+                            | keysym::KP_DECIMAL
+                            | keysym::KP_ADD
+                            | keysym::KP_SUBTRACT
+                            | keysym::KP_MULTIPLY
+                            | keysym::KP_DIVIDE
+                            | 0xff95..=0xff9e
                     )
                 {
                     st.context_tail.clear();
+                    st.right_context_head = None;
                     st.has_surrounding = false;
                     st.session.set_context("");
                     st.session.set_right_context("");
+                    let eng = unsafe { self.engine.as_ref() };
+                    eng.set_context("");
+                    eng.set_right_context("");
                 }
             }
             f

@@ -388,6 +388,9 @@ pub struct Frame {
     /// 退格成对删：这次的退格没接（handled 为 false），外壳除了让应用删光标前的左标点，
     /// 还要删光标后的右标点（一个 Delete）。两下按顺序发，别和挪光标的键乱了先后。
     pub delete_next: bool,
+    /// 提交 [`Frame::commit`] 之前先删光标前的字符数（用于「符号自动转换」把数字间的全角标点
+    /// 回退替换为英文半角，例如 `12：` 再按 `0` 时 `delete_before = 1`、`commit = ":0"` → `12:0`）。
+    pub delete_before: u32,
 }
 
 /// 候选框的样子。
@@ -572,8 +575,11 @@ pub struct Config {
     pub association: bool,
     /// 中文标点自动配对：全角标点下打 `( [ < { " '` 上屏成对的（）【】《》「」“”‘’、光标放中间
     /// （[`Frame::cursor_delta`]），在里面打完再按右半边跳过补好的那个，空的一对按退格两个一起删
-    /// （[`Frame::delete_next`]）。默认关（外壳要会挪光标才开，设置里也是默认关）。
+    /// （[`Frame::delete_next`]）。默认关（外壳要会挪光标才开）。
     pub auto_pair_punct: bool,
+    /// 符号自动转换（对标微信）：中文全角标点下，先输入「数字 + 中文标点」（如 `12：`）仍保持中文标点，
+    /// 当紧接着继续输入数字时（如 `12：0`）自动把两数字之间的符号替换为英文半角（`12:0`）。默认开。
+    pub numeric_punct_halfwidth: bool,
 }
 
 impl Default for Config {
@@ -604,6 +610,7 @@ impl Default for Config {
             wubi_hint: true,
             association: false,
             auto_pair_punct: false,
+            numeric_punct_halfwidth: true,
         }
     }
 }
@@ -789,6 +796,10 @@ pub struct Session<'e> {
     cursor_delta: i32,
     /// 这次的退格要外壳连光标后的右标点一起删（frame 取走）。
     delete_next: bool,
+    /// 提交 commit 前先删光标前的字符数（frame 取走）。
+    delete_before: u32,
+    /// 数字后刚上屏、待下一键若为数字时回退替换的 `(ascii标点, 已上屏全角标点)`（如 `(':', '：')`）。
+    pending_numeric_punct: Option<(char, char)>,
 }
 
 /// 自动配对补上的一对标点（[`Config::auto_pair_punct`]）。
@@ -857,6 +868,8 @@ impl Default for Session<'_> {
             pairs: Vec::new(),
             cursor_delta: 0,
             delete_next: false,
+            delete_before: 0,
+            pending_numeric_punct: None,
         }
     }
 }
@@ -987,6 +1000,9 @@ impl<'e> Session<'e> {
             if !self.config.auto_pair_punct {
                 self.pairs.clear();
             }
+            if !self.config.numeric_punct_halfwidth {
+                self.pending_numeric_punct = None;
+            }
         }
     }
 
@@ -1050,6 +1066,7 @@ impl<'e> Session<'e> {
         };
         if stale {
             self.last_char = None;
+            self.set_context("");
         }
         // 上屏以后报来的光标前的字还是上屏之前的那个、和会话自己记的上一个字对不上：应用报周围文字慢了
         // （Electron 系慢好几拍，#295：「1:1复刻」后面的句号被当成数字后面的，成了半角点），用会话自己记的。
@@ -1062,6 +1079,11 @@ impl<'e> Session<'e> {
         // 直到按了别的键
         let kept_halfwidth = if modifier_key { self.numeric_halfwidth } else { self.numeric_halfwidth.take() };
         let undone = if modifier_key { self.halfwidth_undone } else { self.halfwidth_undone.take() };
+        let pending_numeric = if modifier_key {
+            self.pending_numeric_punct
+        } else {
+            self.pending_numeric_punct.take()
+        };
         let retyped = char::from_u32(key.keysym).filter(|&c| {
             key.action == KeyAction::None
                 && key.modifiers & (modifier::CTRL | modifier::ALT | modifier::SUPER) == 0
@@ -1134,7 +1156,7 @@ impl<'e> Session<'e> {
         }
         let handled = match self.association_key(key) {
             Some(handled) => handled,
-            None => self.handle_key(key),
+            None => self.handle_key(key, pending_numeric),
         };
         if !is_modifier_keysym(key.keysym) {
             // 任何非修饰键处理完毕后若未消耗 pending_spatial，立刻清空防串键污染下一个字母
@@ -1144,7 +1166,13 @@ impl<'e> Session<'e> {
             // 这个键交给了应用（退格、Delete、方向键、回车、快捷键、英文和半角的字……），
             // 应用里的字或光标可能变了：会话记的光标前的字、上文都不算数了。
             // 交给应用的数字、标点会话已经记了（3.14 的点），单按修饰键不算
-            if key.prev_char.is_none() && visible_symbol(key.keysym).is_none() {
+            let has_cmd = key.modifiers & (modifier::CTRL | modifier::ALT | modifier::SUPER) != 0;
+            if key.prev_char.is_none()
+                && (has_cmd
+                    || (visible_symbol(key.keysym).is_none()
+                        && !(keysym::KP_0..=keysym::KP_9).contains(&key.keysym)
+                        && key.keysym != keysym::KP_DECIMAL))
+            {
                 self.last_char = None;
             }
             if !self.composing() {
@@ -1557,7 +1585,7 @@ impl<'e> Session<'e> {
         }
     }
 
-    fn handle_key(&mut self, key: &Key) -> bool {
+    fn handle_key(&mut self, key: &Key, pending_numeric: Option<(char, char)>) -> bool {
         if self.tool.is_some() {
             return self.tool_key(key);
         }
@@ -1599,7 +1627,9 @@ impl<'e> Session<'e> {
         if key.modifiers & modifier::CAPS != 0
             && !self.composing()
             && !self.translating()
-            && char::from_u32(sym).is_some_and(|c| c.is_ascii_graphic())
+            && (char::from_u32(sym).is_some_and(|c| c.is_ascii_graphic())
+                || (keysym::KP_0..=keysym::KP_9).contains(&sym)
+                || sym == keysym::KP_DECIMAL)
         {
             return self.english_key(key);
         }
@@ -1610,7 +1640,15 @@ impl<'e> Session<'e> {
         }
         // 打拼音途中的隔音符（xi'an）下面单独处理；打五笔码时它是标点
         if let Some(c) = visible_symbol(sym).filter(|&c| !(c == '\'' && self.composing() && !self.wubi_code())) {
-            return self.symbol_key(c, key);
+            return self.symbol_key(c, key, pending_numeric);
+        }
+        // 非输入态下的小键盘数字与小数点（含 Android 数字键盘 / 26 键上滑数字）：同步更新 last_char 并支持数字间符号转换
+        if !self.composing()
+            && ((keysym::KP_0..=keysym::KP_9).contains(&sym) || sym == keysym::KP_DECIMAL)
+        {
+            if let Some(d) = keypad_ascii(sym) {
+                return self.symbol_key(d, key, pending_numeric);
+            }
         }
         // 原串标点/网址模式下，小键盘数字与小键盘运算符也一并进输入栏，不漏给应用
         if self.composing() && self.is_literal_symbol_input() {
@@ -2468,7 +2506,10 @@ impl<'e> Session<'e> {
         if key.modifiers & (modifier::CTRL | modifier::ALT | modifier::SUPER) != 0 {
             return false;
         }
-        let Some(c) = char::from_u32(key.keysym).filter(|c| c.is_ascii_graphic()) else {
+        let Some(c) = char::from_u32(key.keysym)
+            .filter(|c| c.is_ascii_graphic())
+            .or_else(|| keypad_ascii(key.keysym))
+        else {
             return false;
         };
         if c.is_ascii_alphanumeric() && self.space_before(c) {
@@ -2485,7 +2526,7 @@ impl<'e> Session<'e> {
     ///   （全角样式下有中文标点的换成中文标点，数字写法里的符号保持英文）
     /// - 没在输入：有中文标点的换成中文标点上屏；数字前面要补空格（汉字后面打数字）就自己上屏；
     ///   别的交给应用
-    fn symbol_key(&mut self, c: char, key: &Key) -> bool {
+    fn symbol_key(&mut self, c: char, key: &Key, pending_numeric: Option<(char, char)>) -> bool {
         if key.modifiers & (modifier::CTRL | modifier::ALT | modifier::SUPER) != 0 {
             return false;
         }
@@ -2510,6 +2551,7 @@ impl<'e> Session<'e> {
             }
             let text = self.punct_text(c, prev).unwrap_or_else(|| c.to_string());
             self.emit(&text);
+            self.maybe_arm_between_digits_punct(c, prev, &text);
             return true;
         }
         if self.translating() {
@@ -2519,6 +2561,9 @@ impl<'e> Session<'e> {
             return true;
         }
         if c.is_ascii_digit() {
+            if self.try_convert_between_digits(c, pending_numeric) {
+                return true;
+            }
             if self.space_before(c) {
                 self.emit(&c.to_string());
                 return true;
@@ -2529,31 +2574,94 @@ impl<'e> Session<'e> {
         if self.auto_pair_key(c, self.last_char) {
             return true;
         }
-        match self.punct_text(c, self.last_char) {
+        let prev = self.last_char;
+        match self.punct_text(c, prev) {
             Some(text) => {
                 self.emit(&text);
+                self.maybe_arm_between_digits_punct(c, prev, &text);
                 true
             }
             None => {
-                // 数字写法里的标点由应用自己打上半角（3,000）：记下来，好认「退格重打」（#336）
-                if self.config.punct_style == PunctStyle::Fullwidth
-                    && self.last_char.is_some_and(|p| p.is_ascii_digit())
-                    && crate::symbols::numeric_punct(c)
-                {
-                    self.numeric_halfwidth = Some(c);
-                }
                 self.last_char = Some(c);
                 false
             }
         }
     }
 
+    /// 若开启「符号自动转换」，在「数字 + 可转换全角中文标点」上屏后挂起待转换状态，
+    /// 此时界面上仍是中文标点（如 `12：`）；若下一键继续输入数字，再回退替换为英文标点（`12:0`）。
+    fn maybe_arm_between_digits_punct(&mut self, ascii: char, prev: Option<char>, emitted: &str) {
+        if !self.config.numeric_punct_halfwidth
+            || self.config.punct_style != PunctStyle::Fullwidth
+            || self.translating()
+            || !prev.is_some_and(|p| p.is_ascii_digit())
+            || !crate::symbols::is_between_digits_punct(ascii)
+        {
+            return;
+        }
+        let mut chars = emitted.chars();
+        if let (Some(fw), None) = (chars.next(), chars.next()) {
+            if crate::symbols::between_digits_punct_ascii(fw) == Some(ascii) {
+                self.pending_numeric_punct = Some((ascii, fw));
+            }
+        }
+    }
+
+    /// 输入数字时，检查光标前是否处于「数字 + 中文标点」（例如 `12：`）：
+    /// 命中则发出 `delete_before = 1` + `commit = "{ascii}{digit}"`（如 `:0`），把 `12：0` 原地替换为 `12:0`。
+    fn try_convert_between_digits(&mut self, digit: char, pending_numeric: Option<(char, char)>) -> bool {
+        if !self.config.numeric_punct_halfwidth
+            || self.config.punct_style != PunctStyle::Fullwidth
+            || self.translating()
+        {
+            return false;
+        }
+        let surrounding = self.hints & key_hints::SURROUNDING != 0;
+        let candidate = pending_numeric
+            .filter(|&(_, fw)| !surrounding || self.prev_char == Some(fw) || self.last_char == Some(fw))
+            .or_else(|| {
+                // 跨切面板/键盘（如安卓切到数字键盘）时，若上下文以「ASCII 数字 + 可转换中文标点」结尾也可命中
+                let mut rev = self.context.chars().rev();
+                let last = rev.next()?;
+                let prev = rev.next()?;
+                if !prev.is_ascii_digit() {
+                    return None;
+                }
+                let ascii = crate::symbols::between_digits_punct_ascii(last)?;
+                if surrounding && self.prev_char != Some(last) {
+                    return None;
+                }
+                Some((ascii, last))
+            });
+        let Some((ascii, fw)) = candidate else {
+            return false;
+        };
+        if self.pairs.last().is_some_and(|p| p.open == fw && p.inner == 0) {
+            return false;
+        }
+        if self.halfwidth_undone == Some(ascii) {
+            return false;
+        }
+        self.delete_before = 1;
+        if self.context.ends_with(fw) {
+            self.context.pop();
+        }
+        if let Some(p) = self.pairs.last_mut() {
+            p.inner = p.inner.saturating_sub(1);
+        }
+        let mut repl = String::with_capacity(2);
+        repl.push(ascii);
+        repl.push(digit);
+        self.emit(&repl);
+        true
+    }
+
     /// 自动配对（[`Config::auto_pair_punct`]，全角标点、不在「译」里）。处理了返回 true。
     ///
     /// - 右标点正好是最里面那一对的右半边：不上屏，光标右移跳过补好的那个。不管前面是什么字，
     ///   数字后面也跳（（3）），应用说光标后面不是它时（光标早挪走了）配对作废、照常上屏
-    /// - 左标点（数字后面保持半角的不配对）：上屏成对的，光标左移一格放到中间
-    fn auto_pair_key(&mut self, c: char, prev: Option<char>) -> bool {
+    /// - 左标点：上屏成对的，光标左移一格放到中间
+    fn auto_pair_key(&mut self, c: char, _prev: Option<char>) -> bool {
         if !self.config.auto_pair_punct || self.config.punct_style != PunctStyle::Fullwidth || self.translating() {
             return false;
         }
@@ -2565,10 +2673,6 @@ impl<'e> Session<'e> {
                 }
                 self.pairs.clear();
             }
-        }
-        // 数字后面保持半角的（a[3] 的 [）不配对；括号、引号数字后面也是中文的（#250），照常配对
-        if prev.is_some_and(|p| p.is_ascii_digit()) && crate::symbols::numeric_punct(c) {
-            return false;
         }
         let Some((open, close)) = crate::symbols::auto_pair(c) else {
             return false;
@@ -2657,9 +2761,10 @@ impl<'e> Session<'e> {
         }
     }
 
-    /// c 在全角样式下换成的中文标点；半角样式、数字写法里的符号、没有中文标点的是 None。
+    /// c 在全角样式下换成的中文标点；半角样式或没有中文标点的是 None。
     fn punct_text(&mut self, c: char, prev: Option<char>) -> Option<String> {
-        crate::symbols::punct_with(c, self.config.punct_style, prev, &mut self.quotes).map(str::to_owned)
+        crate::symbols::punct_no_numeric(c, self.config.punct_style, prev, &mut self.quotes)
+            .map(str::to_owned)
     }
 
     /// 上屏 text 之前要不要补一个空格（汉字和字母、数字之间，设置里的 AutoSpace）。
@@ -3360,6 +3465,8 @@ impl<'e> Session<'e> {
         }
         // 切走输入法、失去焦点、点鼠标挪了光标（应用会重置输入法）：会话看不到之后光标去了哪
         self.pairs.clear();
+        self.pending_numeric_punct = None;
+        self.delete_before = 0;
         self.reported_prev = None;
         self.commit_prev = None;
         self.close_association();
@@ -3419,6 +3526,7 @@ impl<'e> Session<'e> {
             preedit,
             cursor_delta: std::mem::take(&mut self.cursor_delta),
             delete_next: std::mem::take(&mut self.delete_next),
+            delete_before: std::mem::take(&mut self.delete_before),
             ..Frame::default()
         };
         if self.tool.is_some() {
@@ -3511,6 +3619,9 @@ impl<'e> Session<'e> {
         self.forgot = frame.forgot;
         self.learned = frame.learned;
         self.mode_changed = frame.mode_changed;
+        self.cursor_delta = frame.cursor_delta;
+        self.delete_next = frame.delete_next;
+        self.delete_before = frame.delete_before;
         let (start, count) = (frame.cand_start, frame.cand_count);
         &self.display_candidates()[start..start + count]
     }
@@ -3738,7 +3849,11 @@ impl<'e> Session<'e> {
             }
         }
         let queried = if self.t9 {
-            engine.try_t9_input(pinyin)
+            if self.sensitive() {
+                engine.try_t9_input_sensitive(pinyin)
+            } else {
+                engine.try_t9_input(pinyin)
+            }
         } else if self.sensitive() {
             engine.try_input_sensitive(pinyin)
         } else {
@@ -4115,9 +4230,12 @@ impl<'e> Session<'e> {
                     }
                     seg_key_count = 0;
                 }
-                if let Some(mapped) =
-                    crate::symbols::punct_with(ch, self.config.punct_style, prev_char, &mut quotes)
-                {
+                if let Some(mapped) = crate::symbols::punct_no_numeric(
+                    ch,
+                    self.config.punct_style,
+                    prev_char,
+                    &mut quotes,
+                ) {
                     out.push_str(mapped);
                     running_ctx.push_str(mapped);
                     prev_char = mapped.chars().last();
@@ -4164,6 +4282,13 @@ impl<'e> Session<'e> {
         self.trace_via("click");
         if self.tool.is_some() {
             let shown = self.frame(false);
+            self.pending = shown.commit;
+            self.forgot = shown.forgot;
+            self.learned = shown.learned;
+            self.mode_changed = shown.mode_changed;
+            self.cursor_delta = shown.cursor_delta;
+            self.delete_next = shown.delete_next;
+            self.delete_before = shown.delete_before;
             return self.choose(shown.cand_start + index);
         }
         let shown = self.frame(false);
@@ -4171,6 +4296,9 @@ impl<'e> Session<'e> {
         self.forgot = shown.forgot;
         self.learned = shown.learned;
         self.mode_changed = shown.mode_changed;
+        self.cursor_delta = shown.cursor_delta;
+        self.delete_next = shown.delete_next;
+        self.delete_before = shown.delete_before;
         if self.association.is_some() {
             let handled = self.choose_association(index);
             self.settle_association();
@@ -4775,25 +4903,181 @@ mod tests {
 
     #[test]
     fn deleted_digit_does_not_keep_punctuation_half_width() {
-        // #260：打了 1、退格删掉，应用还没报新的周围文字（还说光标前是 1），接着打逗号要是中文逗号
+        // 开启「符号自动转换」时，先打 1 再退格删掉、接着打逗号+数字，不应触发数字间半角替换
         let with_prev = |keysym: u32, prev: char| Key {
             keysym,
             prev_char: Some(prev),
             hints: key_hints::SURROUNDING,
             ..Key::default()
         };
+        let mut cfg = Config::default();
+        cfg.numeric_punct_halfwidth = true;
         let mut session = Session::new();
+        session.configure(cfg);
         session.key(&with_prev(u32::from(b'1'), '好'));
         assert!(!session.key(&with_prev(keysym::BACKSPACE, '1')).handled);
-        let frame = session.key(&with_prev(u32::from(b','), '1'));
-        assert_eq!(frame.commit.as_deref(), Some("，"), "{frame:?}");
-        // 应用报了新的（光标前是「好」）：照常中文标点；真的在数字后面（没按退格）：照旧半角
+        let f_comma = session.key(&with_prev(u32::from(b','), '1'));
+        assert_eq!(f_comma.commit.as_deref(), Some("，"), "{f_comma:?}");
+        // 紧接着按数字 0：因为前面的 1 已被退格，不触发替换
+        let f_zero = session.key(&with_prev(u32::from(b'0'), '，'));
+        assert_eq!(f_zero.delete_before, 0, "{f_zero:?}");
+    }
+
+    #[test]
+    fn numeric_punct_off_keeps_chinese_between_digits() {
+        // 显式关闭「符号自动转换」时，12：00 始终保持中文全角标点；默认配置应为开启
         let mut session = Session::new();
-        session.key(&with_prev(keysym::BACKSPACE, '1'));
-        assert_eq!(session.key(&with_prev(u32::from(b','), '好')).commit.as_deref(), Some("，"));
+        assert!(session.config().numeric_punct_halfwidth);
+        let mut cfg = Config::default();
+        cfg.numeric_punct_halfwidth = false;
+        session.configure(cfg);
+        assert!(!session.key(&Key::char('1')).handled);
+        assert!(!session.key(&Key::char('2')).handled);
+        let f_colon = session.key(&Key::char(':'));
+        assert_eq!(f_colon.commit.as_deref(), Some("："));
+        assert_eq!(f_colon.delete_before, 0);
+        let f_zero = session.key(&Key::char('0'));
+        assert!(!f_zero.handled);
+        assert_eq!(f_zero.delete_before, 0);
+        assert_eq!(f_zero.commit, None);
+    }
+
+    #[test]
+    fn numeric_punct_on_converts_only_between_digits() {
+        let mut cfg = Config::default();
+        cfg.numeric_punct_halfwidth = true;
         let mut session = Session::new();
-        let frame = session.key(&with_prev(u32::from(b','), '1'));
-        assert!(!frame.handled || frame.commit.as_deref() == Some(","), "{frame:?}");
+        session.configure(cfg);
+
+        // 1. 输入「12：」时保持中文冒号，不提前变英文
+        assert!(!session.key(&Key::char('1')).handled);
+        assert!(!session.key(&Key::char('2')).handled);
+        let f_colon = session.key(&Key::char(':'));
+        assert!(f_colon.handled);
+        assert_eq!(f_colon.commit.as_deref(), Some("："));
+        assert_eq!(f_colon.delete_before, 0);
+
+        // 2. 继续输入「0」时，回退删除「：」并上屏「:0」 → 「12:0」
+        let f_zero = session.key(&Key::char('0'));
+        assert!(f_zero.handled);
+        assert_eq!(f_zero.delete_before, 1);
+        assert_eq!(f_zero.commit.as_deref(), Some(":0"));
+
+        // 3. 接着输入「0」正常透传 → 「12:00」
+        let f_zero2 = session.key(&Key::char('0'));
+        assert!(!f_zero2.handled);
+        assert_eq!(f_zero2.delete_before, 0);
+
+        // 4. 输入「12：」后接非数字（例如空格），保持中文「12：」不替换
+        assert!(!session.key(&Key::char('1')).handled);
+        assert!(!session.key(&Key::char('2')).handled);
+        assert_eq!(session.key(&Key::char(':')).commit.as_deref(), Some("："));
+        let _ = session.key(&Key::press(keysym::SPACE));
+        let f_after_space = session.key(&Key::char('0'));
+        assert!(!f_after_space.handled);
+        assert_eq!(f_after_space.delete_before, 0);
+
+        // 5. 小键盘/安卓滑输数字（KP_0..KP_9）同样触发「3。14」→「3.14」
+        assert!(!session.key(&Key::press(keysym::KP_0 + 3)).handled);
+        assert_eq!(session.key(&Key::char('.')).commit.as_deref(), Some("。"));
+        let f_kp1 = session.key(&Key::press(keysym::KP_0 + 1));
+        assert!(f_kp1.handled);
+        assert_eq!(f_kp1.delete_before, 1);
+        assert_eq!(f_kp1.commit.as_deref(), Some(".1"));
+    }
+
+    #[test]
+    fn auto_pair_punct_inserts_pair_skips_close_and_deletes_pair() {
+        let mut cfg = Config::default();
+        cfg.auto_pair_punct = true;
+        let mut session = Session::new();
+        session.configure(cfg);
+
+        let f_open = session.key(&Key::char('('));
+        assert!(f_open.handled);
+        assert_eq!(f_open.commit.as_deref(), Some("（）"));
+        assert_eq!(f_open.cursor_delta, -1);
+
+        // 空的一对直接按退格：透传退格删左括号 + delete_next 删右括号
+        let f_bs = session.key(&Key::press(keysym::BACKSPACE));
+        assert!(!f_bs.handled);
+        assert!(f_bs.delete_next);
+
+        // 再次打开并在里面输完按右括号：直接跳过右括号（cursor_delta = +1）
+        assert_eq!(session.key(&Key::char('(')).commit.as_deref(), Some("（）"));
+        let f_close = session.key(&Key::char(')'));
+        assert!(f_close.handled);
+        assert_eq!(f_close.commit, None);
+        assert_eq!(f_close.cursor_delta, 1);
+
+        // 同时开启「符号自动补全」与「符号自动转换」时，1<2 不应拆碎已补全的《》
+        cfg.numeric_punct_halfwidth = true;
+        session.configure(cfg);
+        assert!(!session.key(&Key::char('1')).handled);
+        let f_book = session.key(&Key::char('<'));
+        assert_eq!(f_book.commit.as_deref(), Some("《》"));
+        assert_eq!(f_book.cursor_delta, -1);
+        let f_two = session.key(&Key::char('2'));
+        assert!(!f_two.handled);
+        assert_eq!(f_two.delete_before, 0);
+
+        // （1：0）触发数字间转换后 inner 净增 1：连续退格 3 次删掉 0、:、1，第 4 次退格应触发成对删除 delete_next=true
+        let mut s2 = Session::new();
+        s2.configure(cfg);
+        assert_eq!(s2.key(&Key::char('(')).commit.as_deref(), Some("（）"));
+        assert!(!s2.key(&Key::char('1')).handled);
+        assert_eq!(s2.key(&Key::char(':')).commit.as_deref(), Some("："));
+        let f_conv = s2.key(&Key::char('0'));
+        assert_eq!(f_conv.delete_before, 1);
+        assert_eq!(f_conv.commit.as_deref(), Some(":0"));
+        for step in 0..3 {
+            let f_bs = s2.key(&Key::press(keysym::BACKSPACE));
+            assert!(!f_bs.delete_next, "第 {} 次退格不应提前成对删", step + 1);
+        }
+        let f_pair_del = s2.key(&Key::press(keysym::BACKSPACE));
+        assert!(!f_pair_del.handled);
+        assert!(f_pair_del.delete_next, "删空（1:0）内部 3 字后第 4 次退格应触发成对删");
+    }
+
+    #[test]
+    fn keypad_decimal_caps_and_ctrl_shortcut_boundaries() {
+        let mut cfg = Config::default();
+        cfg.numeric_punct_halfwidth = true;
+        let mut s = Session::new();
+        s.configure(cfg);
+
+        // 1. 小键盘 KP_3 + KP_DECIMAL + KP_1 触发数字间转换 3。1 -> 3.1
+        assert!(!s.key(&Key::press(keysym::KP_0 + 3)).handled);
+        assert_eq!(s.key(&Key::press(keysym::KP_DECIMAL)).commit.as_deref(), Some("。"));
+        let f_kp1 = s.key(&Key::press(keysym::KP_0 + 1));
+        assert!(f_kp1.handled);
+        assert_eq!(f_kp1.delete_before, 1);
+        assert_eq!(f_kp1.commit.as_deref(), Some(".1"));
+
+        // 2. CAPS 锁定下小键盘数字直接透传，不触发数字间转换
+        assert!(!s.key(&Key::char('1')).handled);
+        assert_eq!(s.key(&Key::char(':')).commit.as_deref(), Some("："));
+        let caps_kp0 = Key {
+            keysym: keysym::KP_0,
+            modifiers: modifier::CAPS,
+            ..Key::default()
+        };
+        let f_caps = s.key(&caps_kp0);
+        assert!(!f_caps.handled);
+        assert_eq!(f_caps.delete_before, 0);
+
+        // 3. Ctrl+1 快捷键应清空 last_char，后续 : + 2 不应触发数字间转换
+        assert!(!s.key(&Key::char('1')).handled);
+        let ctrl_1 = Key {
+            keysym: u32::from(b'1'),
+            modifiers: modifier::CTRL,
+            ..Key::default()
+        };
+        assert!(!s.key(&ctrl_1).handled);
+        assert_eq!(s.key(&Key::char(':')).commit.as_deref(), Some("："));
+        let f_two = s.key(&Key::char('2'));
+        assert!(!f_two.handled);
+        assert_eq!(f_two.delete_before, 0);
     }
 
     #[test]

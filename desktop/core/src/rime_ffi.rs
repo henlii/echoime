@@ -528,6 +528,23 @@ pub struct LoadedRimeLib {
 unsafe impl Send for LoadedRimeLib {}
 
 impl LoadedRimeLib {
+    fn validate_api(api: *const RimeApi, lib_path: &Path) -> Result<(), String> {
+        if api.is_null() {
+            return Err("rime_get_api() 返回空指针".to_string());
+        }
+        let actual_size = unsafe { ptr::read(ptr::addr_of!((*api).data_size)) };
+        let min_size = rime_data_size::<RimeApi>();
+        if actual_size < min_size {
+            return Err(format!(
+                "{} 的 RimeApi::data_size={} 小于最低要求 {}（librime ABI 版本过低或不兼容）",
+                lib_path.display(),
+                actual_size,
+                min_size
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(windows)]
     pub fn load(dll_path: &Path) -> Result<Self, String> {
         use std::os::windows::ffi::OsStrExt;
@@ -562,11 +579,11 @@ impl LoadedRimeLib {
         }
         let get_api: RimeGetApiFn = unsafe { std::mem::transmute(sym) };
         let api = unsafe { get_api() };
-        if api.is_null() {
+        if let Err(err) = Self::validate_api(api, dll_path) {
             unsafe {
                 FreeLibrary(handle);
             }
-            return Err("rime_get_api() 返回空指针".to_string());
+            return Err(err);
         }
         Ok(Self { handle, api })
     }
@@ -597,11 +614,11 @@ impl LoadedRimeLib {
         }
         let get_api: RimeGetApiFn = unsafe { std::mem::transmute(sym) };
         let api = unsafe { get_api() };
-        if api.is_null() {
+        if let Err(err) = Self::validate_api(api, lib_path) {
             unsafe {
                 dlclose(handle);
             }
-            return Err("rime_get_api() 返回空指针".to_string());
+            return Err(err);
         }
         Ok(Self { handle, api })
     }

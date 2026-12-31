@@ -566,25 +566,96 @@ pub fn locate_offline_asr_model_files(
     }
 }
 
+fn is_tar_mode_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    bytes.len() >= 10
+        && matches!(bytes[0], b'-' | b'd')
+        && bytes[1..10].iter().all(|b| {
+            matches!(
+                b,
+                b'r' | b'w' | b'x' | b'-' | b's' | b'S' | b't' | b'T'
+            )
+        })
+}
+
+fn token_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        spans.push((start, i));
+    }
+    spans
+}
+
+fn extract_tar_entry_path(line: &str) -> Result<&str, String> {
+    let spans = token_spans(line);
+    let Some(&(s0, e0)) = spans.first() else {
+        return Err("归档条目为空".to_string());
+    };
+    let tok0 = &line[s0..e0];
+    if !is_tar_mode_token(tok0) {
+        return Ok(line);
+    }
+    // GNU tar -tvjf: <mode> <owner/group> <size> <YYYY-MM-DD> <HH:MM[:SS]> <path...>
+    if spans.len() >= 6 {
+        let t3 = &line[spans[3].0..spans[3].1];
+        let t4 = &line[spans[4].0..spans[4].1];
+        if t3.len() == 10
+            && t3.as_bytes()[4] == b'-'
+            && t3.as_bytes()[7] == b'-'
+            && t4.contains(':')
+        {
+            return Ok(line[spans[4].1..].trim_start());
+        }
+    }
+    // bsdtar (Windows tar.exe) -tvjf: <mode> <nlink> <uid> <gid> <size> <Mon> <DD> <HH:MM|YYYY> <path...>
+    if spans.len() >= 9 {
+        let mon = &line[spans[5].0..spans[5].1];
+        let day = &line[spans[6].0..spans[6].1];
+        let ty = &line[spans[7].0..spans[7].1];
+        let is_mon = matches!(
+            mon,
+            "Jan" | "Feb" | "Mar" | "Apr" | "May" | "Jun" | "Jul" | "Aug" | "Sep" | "Oct" | "Nov" | "Dec"
+        );
+        let is_day = !day.is_empty() && day.bytes().all(|b| b.is_ascii_digit());
+        let is_ty = ty.contains(':') || (ty.len() == 4 && ty.bytes().all(|b| b.is_ascii_digit()));
+        if is_mon && is_day && is_ty {
+            return Ok(line[spans[7].1..].trim_start());
+        }
+    }
+    Err(format!("无法严格解析归档条目路径，已拒绝解压：{line}"))
+}
+
 pub fn validate_tar_entries(listing: &str) -> Result<(), String> {
     for raw in listing.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
             continue;
         }
         // `tar -tvjf` 输出首字符为文件类型：仅放行普通文件 '-' 与目录 'd'，拦截软/硬链接等
-        let first = line.as_bytes()[0] as char;
+        let first = trimmed.as_bytes()[0] as char;
         if matches!(first, 'l' | 'h' | 'b' | 'c' | 'p')
-            || line.contains(" -> ")
-            || line.contains(" link to ")
+            || trimmed.contains(" -> ")
+            || trimmed.contains(" link to ")
         {
-            return Err(format!("归档包含链接或特殊文件，已拒绝解压：{line}"));
+            return Err(format!("归档包含链接或特殊文件，已拒绝解压：{trimmed}"));
         }
-        let path_part = if matches!(first, '-' | 'd') && line.len() > 10 {
-            line.split_whitespace().last().unwrap_or(line)
-        } else {
-            line
-        };
+        let path_part = extract_tar_entry_path(trimmed)?;
+        if path_part.is_empty() || path_part.contains('\0') {
+            return Err(format!("归档包含空路径或非法字符，已拒绝解压：{trimmed}"));
+        }
         if path_part.starts_with('/') || path_part.starts_with('\\') {
             return Err(format!("归档包含绝对路径，已拒绝解压：{path_part}"));
         }
@@ -592,8 +663,8 @@ pub fn validate_tar_entries(listing: &str) -> Result<(), String> {
             return Err(format!("归档包含盘符路径，已拒绝解压：{path_part}"));
         }
         for seg in path_part.split(['/', '\\']) {
-            if seg == ".." {
-                return Err(format!("归档包含路径穿越，已拒绝解压：{path_part}"));
+            if seg == ".." || seg.contains(':') {
+                return Err(format!("归档包含路径穿越或非法段，已拒绝解压：{path_part}"));
             }
         }
     }
@@ -645,8 +716,12 @@ where
     let part_path = models_root.join(format!(".{}.part", spec.id));
     let _ = fs::remove_file(&part_path);
 
+    let max_download_bytes = ((spec.approx_size_mb as u64).max(64) * 3 * 1024 * 1024)
+        .min(2 * 1024 * 1024 * 1024);
+
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(1800))
         .build()
         .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
 
@@ -657,6 +732,15 @@ where
         .map_err(|e| format!("下载连接失败：{e}"))?;
     if !resp.status().is_success() {
         return Err(format!("下载失败（HTTP {}）", resp.status().as_u16()));
+    }
+    if let Some(cl) = resp.content_length() {
+        if cl > max_download_bytes {
+            return Err(format!(
+                "远端模型体积超过安全上限（{} MB > {} MB）",
+                cl / (1024 * 1024),
+                max_download_bytes / (1024 * 1024)
+            ));
+        }
     }
     let total = resp
         .content_length()
@@ -680,11 +764,16 @@ where
         if n == 0 {
             break;
         }
+        downloaded = downloaded.saturating_add(n as u64);
+        if downloaded > max_download_bytes {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err("下载文件超过模型体积安全上限，已中止".to_string());
+        }
         file.write_all(&buf[..n]).map_err(|e| {
             let _ = fs::remove_file(&part_path);
             format!("写入磁盘失败：{e}")
         })?;
-        downloaded += n as u64;
         if downloaded.saturating_sub(last_reported) >= 256 * 1024 || downloaded >= total {
             last_reported = downloaded;
             on_progress(downloaded, total, "正在下载…");
@@ -713,15 +802,17 @@ where
                 format!("创建 Rime 目录失败：{e}")
             })?;
             let dest = rime_dir.join(file_name);
-            if dest.exists() {
-                let _ = fs::remove_file(&dest);
-            }
-            if fs::rename(&part_path, &dest).is_err() {
-                fs::copy(&part_path, &dest).map_err(|e| {
+            if crate::config::atomic_rename_replace(&part_path, &dest).is_err() {
+                let staged = crate::config::unique_temp_path(&dest, "gram");
+                fs::copy(&part_path, &staged).map_err(|e| {
                     let _ = fs::remove_file(&part_path);
                     format!("复制语法文件失败：{e}")
                 })?;
                 let _ = fs::remove_file(&part_path);
+                crate::config::atomic_rename_replace(&staged, &dest).map_err(|e| {
+                    let _ = fs::remove_file(&staged);
+                    format!("原子替换语法文件失败：{e}")
+                })?;
             }
             on_progress(downloaded, downloaded, "安装完成");
             Ok(dest)
@@ -783,13 +874,33 @@ where
             }
 
             let dest = models_root.join(spec.id);
-            if dest.exists() {
-                let _ = fs::remove_dir_all(&dest);
-            }
-            fs::rename(&staging, &dest).map_err(|e| {
+            let backup = models_root.join(format!(
+                ".backup_{}_{}",
+                spec.id,
+                crate::sync_clipboard::now_ms()
+            ));
+            let moved_old = if dest.exists() {
+                if backup.exists() {
+                    let _ = fs::remove_dir_all(&backup);
+                }
+                fs::rename(&dest, &backup).map_err(|e| {
+                    let _ = fs::remove_dir_all(&staging);
+                    format!("备份旧模型目录失败：{e}")
+                })?;
+                true
+            } else {
+                false
+            };
+            if let Err(e) = fs::rename(&staging, &dest) {
+                if moved_old {
+                    let _ = fs::rename(&backup, &dest);
+                }
                 let _ = fs::remove_dir_all(&staging);
-                format!("落盘模型目录失败：{e}")
-            })?;
+                return Err(format!("落盘模型目录失败：{e}"));
+            }
+            if moved_old {
+                let _ = fs::remove_dir_all(&backup);
+            }
             on_progress(downloaded, downloaded, "安装完成");
             Ok(dest)
         }
@@ -912,5 +1023,17 @@ mod tests {
             "lrwxrwxrwx 0/0 0 2026-01-01 00:00 model/link -> /etc/passwd\n"
         )
         .is_err());
+        assert!(validate_tar_entries(
+            "-rw-r--r-- 0/0 123 2026-01-01 00:00 ../evil dir/tokens.txt\n"
+        )
+        .is_err());
+        assert!(validate_tar_entries(
+            "-rw-r--r--  0 0      0       123 Jan  1 00:00 ../evil dir/tokens.txt\n"
+        )
+        .is_err());
+        assert!(validate_tar_entries(
+            "-rw-r--r--  0 0      0       123 Jan  1 00:00 model dir/tokens.txt\n"
+        )
+        .is_ok());
     }
 }

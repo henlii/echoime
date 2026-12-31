@@ -53,12 +53,12 @@ use windows_sys::Win32::UI::Shell::{
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, IsWindow, LoadImageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, IsWindow,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
     TranslateMessage, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SW_SHOWNORMAL, WM_APP,
-    WM_CLIPBOARDUPDATE, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSW,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -690,7 +690,7 @@ pub fn request_tray_quit() {
         let hwnd = ctx.hwnd.load(Ordering::Relaxed) as HWND;
         if !hwnd.is_null() {
             unsafe {
-                PostMessageW(hwnd, WM_DESTROY, 0, 0);
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
         }
     }
@@ -1098,11 +1098,13 @@ pub fn start_audio_recording() -> Result<(), String> {
             Ok(())
         }
         Ok(Err(e)) => {
+            drop(guard);
             let _ = join.join();
             Err(e)
         }
         Err(_) => {
             stop_flag.store(true, Ordering::Relaxed);
+            drop(guard);
             let _ = join.join();
             Err("麦克风初始化超时".to_string())
         }
@@ -1388,17 +1390,29 @@ fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
+    if header_size < 40 || (header_size as usize) > dib.len() {
+        return None;
+    }
     let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
     let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
     let palette_bytes = if bit_count <= 8 {
-        let colors = if clr_used > 0 { clr_used } else { 1u32 << bit_count };
-        colors * 4
+        let colors = if clr_used > 0 {
+            clr_used
+        } else {
+            1u32.checked_shl(bit_count as u32)?
+        };
+        colors.checked_mul(4)?
     } else {
         0
     };
-    let offset = 14 + header_size + palette_bytes;
-    let total_size = 14 + dib.len() as u32;
-    let mut bmp = Vec::with_capacity(14 + dib.len());
+    let offset = 14u32.checked_add(header_size)?.checked_add(palette_bytes)?;
+    let dib_len_u32 = u32::try_from(dib.len()).ok()?;
+    let total_size = 14u32.checked_add(dib_len_u32)?;
+    if offset > total_size {
+        return None;
+    }
+    let cap = 14usize.checked_add(dib.len())?;
+    let mut bmp = Vec::with_capacity(cap);
     bmp.extend_from_slice(b"BM");
     bmp.extend_from_slice(&total_size.to_le_bytes());
     bmp.extend_from_slice(&0u32.to_le_bytes());
@@ -1613,6 +1627,10 @@ unsafe extern "system" fn wnd_proc(
                         });
                 }
             }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {

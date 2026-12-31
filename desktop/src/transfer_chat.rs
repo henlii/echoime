@@ -4,12 +4,19 @@
  */
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 const MAX_MESSAGES_PER_PEER: usize = 200;
 const MAX_THUMB_BYTES: usize = 64 * 1024;
+const MAX_CONSUMED_WEBDAV_IDS: usize = 2000;
+const MAX_THUMB_CACHE_ENTRIES: usize = 256;
+const MAX_DECODE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DECODE_DIM: u32 = 16_384;
+const MAX_DECODE_PIXELS: u64 = 64_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,37 +78,46 @@ struct PersistedTransferChat {
     #[serde(default)]
     unread: HashMap<String, usize>,
     #[serde(default)]
-    consumed_webdav_ids: HashSet<String>,
+    consumed_webdav_ids: VecDeque<String>,
 }
 
 pub struct TransferChatStore {
     path: PathBuf,
     data: PersistedTransferChat,
+    consumed_webdav_set: HashSet<String>,
 }
 
 impl TransferChatStore {
     pub fn load(path: PathBuf) -> Self {
-        let data = fs::read_to_string(&path)
+        let mut data = fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<PersistedTransferChat>(&s).ok())
             .unwrap_or_default();
-        Self { path, data }
+        let mut consumed_webdav_set = HashSet::with_capacity(data.consumed_webdav_ids.len());
+        let mut deduped = VecDeque::with_capacity(data.consumed_webdav_ids.len());
+        for id in data.consumed_webdav_ids.drain(..) {
+            if consumed_webdav_set.insert(id.clone()) {
+                deduped.push_back(id);
+            }
+        }
+        while deduped.len() > MAX_CONSUMED_WEBDAV_IDS {
+            if let Some(old) = deduped.pop_front() {
+                consumed_webdav_set.remove(&old);
+            }
+        }
+        data.consumed_webdav_ids = deduped;
+        Self {
+            path,
+            data,
+            consumed_webdav_set,
+        }
     }
 
     fn save_atomic(&self) {
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let Ok(json) = serde_json::to_string_pretty(&self.data) else {
             return;
         };
-        let tmp = PathBuf::from(format!("{}.tmp", self.path.to_string_lossy()));
-        if fs::write(&tmp, json.as_bytes()).is_ok() {
-            if self.path.exists() {
-                let _ = fs::remove_file(&self.path);
-            }
-            let _ = fs::rename(&tmp, &self.path);
-        }
+        let _ = crate::config::write_bytes_atomic(&self.path, json.as_bytes());
     }
 
     pub fn append_message(&mut self, msg: TransferChatMessage, mark_unread: bool) -> bool {
@@ -186,32 +202,70 @@ impl TransferChatStore {
     }
 
     pub fn is_webdav_consumed(&self, msg_id: &str) -> bool {
-        self.data.consumed_webdav_ids.contains(msg_id)
+        self.consumed_webdav_set.contains(msg_id)
     }
 
     pub fn mark_webdav_consumed(&mut self, msg_id: &str) {
-        if self.data.consumed_webdav_ids.insert(msg_id.to_string()) {
-            if self.data.consumed_webdav_ids.len() > 2000 {
-                let keep: HashSet<String> = self
-                    .data
-                    .consumed_webdav_ids
-                    .iter()
-                    .take(1000)
-                    .cloned()
-                    .collect();
-                self.data.consumed_webdav_ids = keep;
+        if self.consumed_webdav_set.insert(msg_id.to_string()) {
+            self.data.consumed_webdav_ids.push_back(msg_id.to_string());
+            while self.data.consumed_webdav_ids.len() > MAX_CONSUMED_WEBDAV_IDS {
+                if let Some(old) = self.data.consumed_webdav_ids.pop_front() {
+                    self.consumed_webdav_set.remove(&old);
+                }
             }
             self.save_atomic();
         }
     }
 }
 
-/// 为本地图片生成轻量缩略图 data URL（限制 64 KB 内，避免大原图撑爆 WebView2）。
+#[derive(Default)]
+struct ThumbCache {
+    map: HashMap<(PathBuf, u64, u64), Option<String>>,
+    order: VecDeque<(PathBuf, u64, u64)>,
+}
+
+static THUMB_CACHE: OnceLock<Mutex<ThumbCache>> = OnceLock::new();
+
+fn thumb_cache() -> &'static Mutex<ThumbCache> {
+    THUMB_CACHE.get_or_init(|| Mutex::new(ThumbCache::default()))
+}
+
+/// 为本地图片生成轻量缩略图 data URL（按 (path, mtime, size) 缓存并限制像素防解压炸弹）。
 pub fn build_image_preview_data_url(path: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
     }
     let meta = fs::metadata(path).ok()?;
+    let size = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let cache_key = (path.to_path_buf(), mtime_ms, size);
+    if let Ok(cache) = thumb_cache().lock() {
+        if let Some(cached) = cache.map.get(&cache_key) {
+            return cached.clone();
+        }
+    }
+
+    let computed = compute_image_preview_data_url(path, size);
+    if let Ok(mut cache) = thumb_cache().lock() {
+        if !cache.map.contains_key(&cache_key) {
+            if cache.order.len() >= MAX_THUMB_CACHE_ENTRIES {
+                if let Some(oldest) = cache.order.pop_front() {
+                    cache.map.remove(&oldest);
+                }
+            }
+            cache.order.push_back(cache_key.clone());
+        }
+        cache.map.insert(cache_key, computed.clone());
+    }
+    computed
+}
+
+fn compute_image_preview_data_url(path: &Path, file_size: u64) -> Option<String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -225,14 +279,36 @@ pub fn build_image_preview_data_url(path: &Path) -> Option<String> {
         "bmp" => "image/bmp",
         _ => return None,
     };
-    if meta.len() <= MAX_THUMB_BYTES as u64 {
+    if file_size <= MAX_THUMB_BYTES as u64 {
         let bytes = fs::read(path).ok()?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         return Some(format!("data:{mime};base64,{b64}"));
     }
+    if file_size > MAX_DECODE_FILE_BYTES {
+        return None;
+    }
     #[cfg(windows)]
     {
-        let img = image::open(path).ok()?;
+        let (w, h) = image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()?;
+        if w == 0
+            || h == 0
+            || w > MAX_DECODE_DIM
+            || h > MAX_DECODE_DIM
+            || (w as u64).saturating_mul(h as u64) > MAX_DECODE_PIXELS
+        {
+            return None;
+        }
+        let img = image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .decode()
+            .ok()?;
         let thumb = img.thumbnail(280, 280);
         let mut buf = std::io::Cursor::new(Vec::new());
         thumb.write_to(&mut buf, image::ImageFormat::Jpeg).ok()?;

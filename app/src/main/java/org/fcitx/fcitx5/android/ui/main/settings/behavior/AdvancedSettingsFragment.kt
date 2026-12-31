@@ -104,7 +104,38 @@ class AdvancedSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
 
     override fun onPreferenceUiCreated(screen: PreferenceScreen) {
         val ctx = requireContext()
-        screen.addPreference(
+
+        // 从虚拟键盘页移出的上游「第三方系统语音输入法」切换入口，避免与内置语音按钮混淆
+        val voiceCat = androidx.preference.PreferenceCategory(ctx).apply {
+            isIconSpaceReserved = false
+            setTitle(R.string.echo_adv_cat_system_voice)
+        }
+        screen.addPreference(voiceCat)
+        val kbd = AppPrefs.getInstance().keyboard
+        val kbdUiByKey = kbd.managedPreferencesUi.associateBy { it.key }
+        val showVoicePref = kbdUiByKey["show_voice_input_button"]?.let { ui ->
+            ui.createUi(ctx).apply {
+                isEnabled = ui.isEnabled()
+                voiceCat.addPreference(this)
+            }
+        }
+        val preferredVoicePref = kbdUiByKey["preferred_voice_input"]?.let { ui ->
+            ui.createUi(ctx).apply {
+                isEnabled = ui.isEnabled()
+                voiceCat.addPreference(this)
+            }
+        }
+        showVoicePref?.setOnPreferenceChangeListener { _, newValue ->
+            preferredVoicePref?.isEnabled = (newValue as? Boolean) == true
+            true
+        }
+
+        val dataCat = androidx.preference.PreferenceCategory(ctx).apply {
+            isIconSpaceReserved = false
+            setTitle(R.string.echo_adv_cat_data)
+        }
+        screen.addPreference(dataCat)
+        dataCat.addPreference(
             R.string.browse_user_data_dir,
             onClick = {
                 try {
@@ -121,7 +152,7 @@ class AdvancedSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
                 }
             }) else null
         )
-        screen.addPreference(R.string.export_user_data) {
+        dataCat.addPreference(R.string.export_user_data) {
             lifecycleScope.withLoadingDialog(ctx) {
                 viewModel.fcitx.runOnReady {
                     save()
@@ -130,7 +161,7 @@ class AdvancedSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance(
                 exportLauncher.launch("fcitx5-android_${iso8601UTCDateTime(exportTimestamp)}.zip")
             }
         }
-        screen.addPreference(R.string.import_user_data) {
+        dataCat.addPreference(R.string.import_user_data) {
             AlertDialog.Builder(ctx)
                 .setIconAttribute(android.R.attr.alertDialogIcon)
                 .setTitle(R.string.import_user_data)

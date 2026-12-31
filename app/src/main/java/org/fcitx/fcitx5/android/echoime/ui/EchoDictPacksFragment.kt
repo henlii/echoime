@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
+import org.fcitx.fcitx5.android.echoime.ai.EchoOnlineEndpointCatalog
 import org.fcitx.fcitx5.android.echoime.rime.EchoDictPackManager
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
 import org.fcitx.fcitx5.android.ui.main.modified.MySwitchPreference
@@ -62,8 +63,10 @@ class EchoDictPacksFragment : PaddingPreferenceFragment() {
                 title = "立即检查更新"
                 summary = "点击拉取最新分类词库清单与热词"
                 setOnPreferenceClickListener {
+                    val appCtx = context?.applicationContext ?: return@setOnPreferenceClickListener true
                     viewLifecycleOwner.lifecycleScope.launch {
-                        val res = EchoDictPackManager.syncNow(requireContext(), force = true)
+                        val res = EchoDictPackManager.syncNow(appCtx, force = true)
+                        if (!isAdded || activity?.isFinishing == true) return@launch
                         context?.toast(res.fold(onSuccess = { it }, onFailure = { "更新失败：${it.message}" }))
                     }
                     true
@@ -90,6 +93,7 @@ class EchoDictPacksFragment : PaddingPreferenceFragment() {
                         .ifBlank { "默认（官方滚动词库）" }
                     setOnPreferenceClickListener {
                         val c = this@EchoDictPacksFragment.context ?: return@setOnPreferenceClickListener true
+                        if (!isAdded || activity?.isFinishing == true) return@setOnPreferenceClickListener true
                         val input = EditText(c).apply {
                             setText(internalPrefs.dictManifestUrl.getValue())
                             hint = EchoDictPackManager.DEFAULT_MANIFEST_URL
@@ -99,6 +103,10 @@ class EchoDictPacksFragment : PaddingPreferenceFragment() {
                             .setView(input)
                             .setPositiveButton(R.string.save) { _, _ ->
                                 val saved = input.text.toString().trim()
+                                if (saved.isNotEmpty() && !EchoOnlineEndpointCatalog.isValidHttpUrl(saved)) {
+                                    c.toast("请输入有效的 http:// 或 https:// 地址")
+                                    return@setPositiveButton
+                                }
                                 internalPrefs.dictManifestUrl.setValue(saved)
                                 summary = saved.ifBlank { "默认（官方滚动词库）" }
                             }
@@ -148,8 +156,10 @@ class EchoDictPacksFragment : PaddingPreferenceFragment() {
                     isChecked = pack.enabled
                     setOnPreferenceChangeListener { _, newVal ->
                         val want = newVal == true
+                        val appCtx = context?.applicationContext ?: return@setOnPreferenceChangeListener false
                         viewLifecycleOwner.lifecycleScope.launch {
-                            val res = EchoDictPackManager.togglePack(requireContext(), pack.id, want)
+                            val res = EchoDictPackManager.togglePack(appCtx, pack.id, want)
+                            if (!isAdded || activity?.isFinishing == true) return@launch
                             context?.toast(res.fold(onSuccess = { it }, onFailure = { "操作失败：${it.message}" }))
                         }
                         true

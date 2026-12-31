@@ -97,10 +97,24 @@ class EchoImeTsf : public ITfTextInputProcessorEx,
   bool InitLangBarButton();
   void UninitLangBarButton();
 
-  void ProcessKey(ITfContext* pContext, WPARAM wParam, LPARAM lParam, BOOL* pfEaten);
+  void ProcessKey(ITfContext* pContext, WPARAM wParam, LPARAM lParam, BOOL* pfEaten,
+                  bool is_test = false);
+  void DispatchKeyReply(ITfContext* pContext, echoime::IpcKeyReply&& reply, bool prev_ascii,
+                        bool allow_sync);
   void RequestUpdateCaret(ITfContext* pContext);
   void AbortComposition(ITfContext* pContext);
+  void ResetPendingTestKeys();
   std::string CurrentAppName() const;
+
+  struct PendingTestKey {
+    bool valid = false;
+    WPARAM wparam = 0;
+    LPARAM lparam = 0;
+    BOOL eaten = FALSE;
+    bool has_deferred_reply = false;
+    bool deferred_prev_ascii = false;
+    echoime::IpcKeyReply deferred_reply;
+  };
 
   LONG ref_count_ = 1;
   ComPtr<ITfThreadMgr> thread_mgr_;
@@ -119,13 +133,14 @@ class EchoImeTsf : public ITfTextInputProcessorEx,
   EchoLangBarButton* lang_bar_btn_raw_ = nullptr;
   ULONGLONG last_menu_ms_ = 0;
 
-  bool test_key_down_pending_ = false;
-  bool test_key_up_pending_ = false;
+  PendingTestKey test_key_down_;
+  PendingTestKey test_key_up_;
   BYTE key_state_[256] = {0};
 
   std::string cached_left_ctx_;
   std::string cached_right_ctx_;
   bool has_cached_surrounding_ = false;
+  bool cached_is_private_input_ = false;
 
   echoime::IpcClient ipc_;
 };

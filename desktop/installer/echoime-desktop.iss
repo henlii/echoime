@@ -3,7 +3,7 @@
 
 #define MyAppName "EchoIME 输入法"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.21"
+  #define MyAppVersion "0.4.22"
 #endif
 #ifndef TsfSrcSha
   #define TsfSrcSha ""
@@ -51,7 +51,8 @@ Source: "..\dist\EchoIME-Windows-x64\WebView2Loader.dll"; DestDir: "{app}"; Flag
 Source: "..\dist\EchoIME-Windows-x64\wowtype-data\*"; DestDir: "{app}\wowtype-data"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\dist\EchoIME-Windows-x64\echoime-tsf-x64.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: NeedCopyTsf64
 Source: "..\dist\EchoIME-Windows-x64\echoime-tsf-x86.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete; Check: NeedCopyTsf86
-Source: "..\dist\EchoIME-Windows-x64\tsf.sha256"; DestDir: "{app}"; Flags: ignoreversion; Check: NeedWriteTsfSha
+; 先释放到 {tmp}，待 regsvr32 成功且无待重启替换后再同步写入 {app}\tsf.sha256
+Source: "..\dist\EchoIME-Windows-x64\tsf.sha256"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall; Check: NeedWriteTsfSha
 Source: "..\dist\EchoIME-Windows-x64\echoime.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\EchoIME-Windows-x64\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\EchoIME-Windows-x64\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
@@ -61,6 +62,8 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Paramete
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--open-ui"; IconFilename: "{app}\echoime.ico"; Tasks: desktopicon
 Name: "{usersendto}\EchoIME 传文件"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--send"; IconFilename: "{app}\echoime.ico"; Tasks: sendto
 
+; 说明：TSF COM 注册、Program Files 写入、防火墙规则与高权自动更新任务需管理员权限（PrivilegesRequired=admin）。
+; HKCU 键项与 {usersendto} 面向当前提权用户会话；跨用户 UAC 提权时，主程序经 runasoriginaluser 启动后再按原用户维护用户态配置。
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "EchoIME_Companion"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 Root: HKCU; Subkey: "Software\Classes\*\shell\EchoIMESendFile"; ValueType: string; ValueName: ""; ValueData: "使用回响输入法传输"; Flags: uninsdeletekey; Tasks: contextmenu
@@ -68,16 +71,17 @@ Root: HKCU; Subkey: "Software\Classes\*\shell\EchoIMESendFile"; ValueType: strin
 Root: HKCU; Subkey: "Software\Classes\*\shell\EchoIMESendFile\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --send ""%1"""; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\EchoIMESendFile"; Flags: uninsdeletekey dontcreatekey
 
+[UninstallDelete]
+Type: files; Name: "{app}\tsf.sha256"
+
 [Run]
-Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\echoime-tsf-x64.dll"""; Flags: runhidden waituntilterminated; Tasks: registerime; Check: NeedRegisterTsf64
-Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""{app}\echoime-tsf-x86.dll"""; Flags: runhidden waituntilterminated; Tasks: registerime; Check: NeedRegisterTsf86
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""EchoIME Direct Transfer"""; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""EchoIME Direct Transfer"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:GetInteractiveRunParams}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:GetSilentRunParams}"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [UninstallRun]
-Filename: "taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "KillEchoIme"
+Filename: "taskkill.exe"; Parameters: "{code:GetTaskkillParams}"; Flags: runhidden waituntilterminated; RunOnceId: "KillEchoIme"
 Filename: "schtasks.exe"; Parameters: "/Delete /TN ""EchoIME_AutoUpdate"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DelAutoUpdateTask"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""EchoIME Direct Transfer"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFirewallRule"
 Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\echoime-tsf-x64.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregTsf64"
@@ -187,9 +191,98 @@ begin
   StringChangeEx(Result, '''', '&apos;', True);
 end;
 
+function GetTaskkillParams(Param: String): String;
+var
+  Domain, UserFilter: String;
+begin
+  Domain := Trim(GetEnv('USERDOMAIN'));
+  if Domain <> '' then
+    UserFilter := Domain + '\' + GetUserNameString
+  else
+    UserFilter := GetUserNameString;
+  // 仅终止当前用户会话下的进程，避免多用户环境误杀其他会话
+  Result := '/F /IM {#MyAppExeName} /FI "USERNAME eq ' + UserFilter + '"';
+end;
+
+function HasPendingFileReplace(const TargetPath: String): Boolean;
+var
+  PendingOps: String;
+begin
+  Result := False;
+  if RegQueryMultiStringValue(HKLM, 'SYSTEM\CurrentControlSet\Control\Session Manager', 'PendingFileRenameOperations', PendingOps) then
+  begin
+    if Pos(Lowercase(TargetPath), Lowercase(PendingOps)) > 0 then
+      Result := True;
+  end;
+end;
+
+procedure RegisterTsfAndUpdateSha;
+var
+  Dll64Path, Dll86Path, TmpShaPath, DestShaPath: String;
+  ResultCode: Integer;
+  RegOk, Pending64, Pending86: Boolean;
+begin
+  Dll64Path := ExpandConstant('{app}\echoime-tsf-x64.dll');
+  Dll86Path := ExpandConstant('{app}\echoime-tsf-x86.dll');
+  RegOk := True;
+
+  if WizardIsTaskSelected('registerime') then
+  begin
+    if Tsf64NeedsRegister then
+    begin
+      if not Exec(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + Dll64Path + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      begin
+        RegOk := False;
+        Log('EchoIME: failed to launch 64-bit regsvr32.exe');
+      end
+      else if ResultCode <> 0 then
+      begin
+        RegOk := False;
+        Log('EchoIME: 64-bit regsvr32.exe failed with exit code ' + IntToStr(ResultCode));
+      end;
+    end;
+
+    if Tsf86NeedsRegister then
+    begin
+      if not Exec(ExpandConstant('{syswow64}\regsvr32.exe'), '/s "' + Dll86Path + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      begin
+        RegOk := False;
+        Log('EchoIME: failed to launch 32-bit regsvr32.exe');
+      end
+      else if ResultCode <> 0 then
+      begin
+        RegOk := False;
+        Log('EchoIME: 32-bit regsvr32.exe failed with exit code ' + IntToStr(ResultCode));
+      end;
+    end;
+  end;
+
+  if NeedWriteTsfSha then
+  begin
+    Pending64 := HasPendingFileReplace(Dll64Path);
+    Pending86 := HasPendingFileReplace(Dll86Path);
+    TmpShaPath := ExpandConstant('{tmp}\tsf.sha256');
+    DestShaPath := ExpandConstant('{app}\tsf.sha256');
+    if RegOk and (not Pending64) and (not Pending86) and FileExists(Dll64Path) and FileExists(Dll86Path) and FileExists(TmpShaPath) then
+    begin
+      if FileCopy(TmpShaPath, DestShaPath, False) then
+        Log('EchoIME: updated tsf.sha256 after verified TSF sync & registration')
+      else
+        Log('EchoIME: failed to copy tsf.sha256 to ' + DestShaPath);
+    end
+    else
+    begin
+      Log('EchoIME: skipped updating tsf.sha256 (RegOk=' + IntToStr(Ord(RegOk)) +
+          ', Pending64=' + IntToStr(Ord(Pending64)) +
+          ', Pending86=' + IntToStr(Ord(Pending86)) + ')');
+    end;
+  end;
+end;
+
 procedure RegisterAutoUpdateTask;
 var
   XmlPath, Domain, UserId, ExePath, Xml: String;
+  XmlLines: TArrayOfString;
   ResultCode: Integer;
 begin
   Domain := GetEnv('USERDOMAIN');
@@ -227,13 +320,22 @@ begin
     '      <Arguments>--apply-staged-update</Arguments>' + #13#10 +
     '    </Exec>' + #13#10 +
     '  </Actions>' + #13#10 +
-    '</Task>' + #13#10;
+    '</Task>';
   XmlPath := ExpandConstant('{tmp}\echoime-autoupdate-task.xml');
-  if SaveStringToFile(XmlPath, Xml, False) then
+  SetArrayLength(XmlLines, 1);
+  XmlLines[0] := Xml;
+  if SaveStringsToUTF8File(XmlPath, XmlLines, False) then
   begin
-    Exec('schtasks.exe', '/Create /F /TN "EchoIME_AutoUpdate" /XML "' + XmlPath + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if not Exec('schtasks.exe', '/Create /F /TN "EchoIME_AutoUpdate" /XML "' + XmlPath + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      Log('EchoIME: failed to execute schtasks.exe for EchoIME_AutoUpdate')
+    else if ResultCode <> 0 then
+      Log('EchoIME: schtasks.exe /Create EchoIME_AutoUpdate failed with exit code ' + IntToStr(ResultCode))
+    else
+      Log('EchoIME: registered EchoIME_AutoUpdate scheduled task');
     DeleteFile(XmlPath);
-  end;
+  end
+  else
+    Log('EchoIME: failed to write UTF-8 task XML to ' + XmlPath);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -249,11 +351,12 @@ begin
   if CurStep = ssInstall then
   begin
     ComputeTsfUpdateFlags;
-    Exec('taskkill.exe', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('taskkill.exe', GetTaskkillParams(''), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(600);
   end
   else if CurStep = ssPostInstall then
   begin
+    RegisterTsfAndUpdateSha;
     RegisterAutoUpdateTask;
   end;
 end;

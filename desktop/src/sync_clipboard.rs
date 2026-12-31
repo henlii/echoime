@@ -654,7 +654,8 @@ impl SyncClipboardClient {
                         fs::create_dir_all(cache_dir)
                             .map_err(|e| SyncError::NonRetryable(format!("创建缓存目录失败：{e}")))?;
                         let safe_name = sanitize_attachment_name(&data_name);
-                        let tmp_path = cache_dir.join(format!(".tmp_{}", now_ms()));
+                        let final_path = cache_dir.join(&safe_name);
+                        let tmp_path = crate::config::unique_temp_path(&final_path, "sc_pull");
                         let mut out_file = File::create(&tmp_path)
                             .map_err(|e| SyncError::NonRetryable(format!("创建临时文件失败：{e}")))?;
                         let mut total = 0u64;
@@ -694,17 +695,29 @@ impl SyncClipboardClient {
                         out_file.flush().ok();
                         drop(out_file);
 
-                        // Evict older cached files so only 1 latest attachment stays on disk
+                        // Evict older cached files so only 1 latest attachment stays on disk,
+                        // while never deleting in-flight temp/push files or historical clip images.
                         if let Ok(entries) = fs::read_dir(cache_dir) {
                             for entry in entries.flatten() {
                                 let p = entry.path();
-                                if p != tmp_path && p.is_file() {
-                                    let _ = fs::remove_file(&p);
+                                if p == tmp_path || !p.is_file() {
+                                    continue;
                                 }
+                                let fname = p
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("");
+                                if fname.starts_with(".push_")
+                                    || fname.starts_with(".tmp_")
+                                    || fname.starts_with("clip_")
+                                    || fname.ends_with(".tmp")
+                                {
+                                    continue;
+                                }
+                                let _ = fs::remove_file(&p);
                             }
                         }
-                        let final_path = cache_dir.join(&safe_name);
-                        fs::rename(&tmp_path, &final_path).map_err(|e| {
+                        crate::config::atomic_rename_replace(&tmp_path, &final_path).map_err(|e| {
                             let _ = fs::remove_file(&tmp_path);
                             SyncError::NonRetryable(format!("落盘失败：{e}"))
                         })?;
@@ -735,6 +748,39 @@ impl SyncClipboardClient {
     }
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim();
+    if stem.is_empty() {
+        return false;
+    }
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn sanitize_attachment_name(raw: &str) -> String {
     let base = raw
         .rsplit(|c| c == '/' || c == '\\')
@@ -753,6 +799,9 @@ pub fn sanitize_attachment_name(raw: &str) -> String {
     cleaned = cleaned.trim().trim_matches('.').to_string();
     if cleaned.is_empty() {
         return "file.bin".to_string();
+    }
+    if is_windows_reserved_device_name(&cleaned) {
+        cleaned.insert(0, '_');
     }
     truncate_utf8_filename(&cleaned, 180)
 }

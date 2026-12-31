@@ -172,6 +172,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     private var pendingRemoteAttachment: SyncClipboardCoordinator.RemoteAttachment? = null
     private var isInlineSuggestionPresent: Boolean = false
     private var inlineSuggestionJob: Job? = null
+    private var updateBadgeJob: Job? = null
     private var isToolbarManuallyToggled: Boolean = false
 
     @Keep
@@ -336,7 +337,8 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         IdleUi(context, theme).apply {
             EchoUpdateManager.ensureInitialized(context)
             menuButton.setUpdateBadgeVisible(EchoUpdateManager.availableUpdate.value != null)
-            service.lifecycleScope.launch {
+            updateBadgeJob?.cancel()
+            updateBadgeJob = service.lifecycleScope.launch {
                 EchoUpdateManager.availableUpdate.collect { upd ->
                     menuButton.setUpdateBadgeVisible(upd != null)
                 }
@@ -713,6 +715,20 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         fun shouldShowClipboardSuggestion(signature: String, dismissedSignature: String): Boolean {
             return signature.isNotEmpty() && signature != dismissedSignature
         }
+    }
+
+    fun release() {
+        updateBadgeJob?.cancel()
+        updateBadgeJob = null
+        inlineSuggestionJob?.cancel()
+        inlineSuggestionJob = null
+        toolbarPopupMenu?.dismiss()
+        toolbarPopupMenu = null
+        ClipboardManager.removeOnUpdateListener(onClipboardUpdateListener)
+        SyncClipboardCoordinator.removeAttachmentListener(onRemoteAttachmentListener)
+        clipboardSuggestion.unregisterOnChangeListener(onClipboardSuggestionUpdateListener)
+        toolbarPinnedIds.unregisterOnChangeListener(onToolbarPinnedIdsChanged)
+        toolbarShowLabels.unregisterOnChangeListener(onToolbarShowLabelsChanged)
     }
 
     fun onKeyboardLayoutSwitched(@Suppress("UNUSED_PARAMETER") isNumber: Boolean) {

@@ -191,6 +191,14 @@ pub enum IpcRequest {
     },
 }
 
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
@@ -206,6 +214,12 @@ pub enum IpcResponse {
         eaten: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
+        #[serde(default, rename = "cursorDelta", skip_serializing_if = "is_zero_i32")]
+        cursor_delta: i32,
+        #[serde(default, rename = "deleteBefore", skip_serializing_if = "is_zero_u32")]
+        delete_before: u32,
+        #[serde(default, rename = "deleteNext", skip_serializing_if = "std::ops::Not::not")]
+        delete_next: bool,
         context: ImeContext,
         status: ImeStatus,
     },

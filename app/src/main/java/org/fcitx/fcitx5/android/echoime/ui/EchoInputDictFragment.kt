@@ -187,6 +187,53 @@ class EchoInputDictFragment : PaddingPreferenceFragment() {
                 }.also { addPreference(it) }
             }
 
+            addCategory("标点与符号") {
+                isIconSpaceReserved = false
+                MySwitchPreference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "符号自动转换"
+                    summary = "数字间部分符号处理为英文标点，例如 12：00 替换为 12:00"
+                    isChecked = voicePrefs.autoConvertSymbol.getValue()
+                    setOnPreferenceChangeListener { _, newValue ->
+                        val enabled = newValue as? Boolean ?: return@setOnPreferenceChangeListener false
+                        voicePrefs.autoConvertSymbol.setValue(enabled)
+                        viewLifecycleOwner.lifecycleScope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                RimeGrammarManager.syncPunctSettingsAndReload()
+                            }
+                            val c = context ?: return@launch
+                            if (res.isFailure) {
+                                c.toast("更新符号设置失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                            }
+                        }
+                        true
+                    }
+                }.also { addPreference(it) }
+
+                MySwitchPreference(ctx).apply {
+                    isIconSpaceReserved = false
+                    isSingleLineTitle = false
+                    title = "符号自动补全"
+                    summary = "自动补全成对符号的右半部分，例如输入左括号（ 时，将自动补全右括号 ）"
+                    isChecked = voicePrefs.autoPairPunct.getValue()
+                    setOnPreferenceChangeListener { _, newValue ->
+                        val enabled = newValue as? Boolean ?: return@setOnPreferenceChangeListener false
+                        voicePrefs.autoPairPunct.setValue(enabled)
+                        viewLifecycleOwner.lifecycleScope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                RimeGrammarManager.syncPunctSettingsAndReload()
+                            }
+                            val c = context ?: return@launch
+                            if (res.isFailure) {
+                                c.toast("更新符号设置失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                            }
+                        }
+                        true
+                    }
+                }.also { addPreference(it) }
+            }
+
             addCategory("词库管理") {
                 isIconSpaceReserved = false
                 dictPacksEntryPref = Preference(ctx).apply {

@@ -16,7 +16,6 @@ import org.fcitx.fcitx5.android.echoime.ai.EchoAsrModelArch
 import org.fcitx.fcitx5.android.echoime.ai.EchoOfflineAsrModelLocator
 import timber.log.Timber
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
@@ -33,7 +32,51 @@ class EchoOfflineAsrService : Service() {
     }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val finalRequestEpoch = AtomicLong(0L)
-    private val cancelledSessions = ConcurrentHashMap.newKeySet<String>()
+    private val cancelledLock = Any()
+    private val cancelledOrder = ArrayDeque<String>(MAX_CANCELLED_SESSIONS)
+    private val cancelledSessions = HashSet<String>()
+
+    private fun markSessionCancelled(sessionId: String) {
+        synchronized(cancelledLock) {
+            if (cancelledSessions.add(sessionId)) {
+                while (cancelledOrder.size >= MAX_CANCELLED_SESSIONS) {
+                    val oldest = cancelledOrder.removeFirst()
+                    cancelledSessions.remove(oldest)
+                }
+                cancelledOrder.addLast(sessionId)
+            }
+        }
+    }
+
+    private fun unmarkSessionCancelled(sessionId: String) {
+        synchronized(cancelledLock) {
+            if (cancelledSessions.remove(sessionId)) {
+                cancelledOrder.remove(sessionId)
+            }
+        }
+    }
+
+    private fun isSessionCancelled(sessionId: String): Boolean = synchronized(cancelledLock) {
+        cancelledSessions.contains(sessionId)
+    }
+
+    private fun clearCancelledSessions() {
+        synchronized(cancelledLock) {
+            cancelledSessions.clear()
+            cancelledOrder.clear()
+        }
+    }
+
+    private fun deleteTempPcmSafely(pcmPath: String) {
+        if (pcmPath.isBlank()) return
+        runCatching {
+            val allowedDir = File(cacheDir, "echoime-voice").canonicalFile
+            val target = File(pcmPath).canonicalFile
+            if (target.path.startsWith(allowedDir.path + File.separator) && target.isFile) {
+                target.delete()
+            }
+        }
+    }
 
     @Volatile
     private var destroyed = false
@@ -118,11 +161,11 @@ class EchoOfflineAsrService : Service() {
         val sessionId = data.getString(KEY_SESSION_ID).orEmpty()
         val modelId = data.getString(KEY_MODEL_ID).orEmpty()
         if (sessionId.isEmpty() || modelId.isEmpty()) return
-        cancelledSessions.remove(sessionId)
+        unmarkSessionCancelled(sessionId)
         mainHandler.removeCallbacks(idleUnloadRunnable)
         runCatching {
             worker.execute {
-                if (cancelledSessions.contains(sessionId)) return@execute
+                if (isSessionCancelled(sessionId)) return@execute
                 try {
                     val files = parseModelFiles(data)
                     engine.startStream(sessionId, modelId, files)
@@ -137,15 +180,15 @@ class EchoOfflineAsrService : Service() {
         if (data == null || destroyed || worker.isShutdown) return
         val sessionId = data.getString(KEY_SESSION_ID).orEmpty()
         val pcmBytes = data.getByteArray(KEY_PCM_BYTES) ?: return
-        if (sessionId.isEmpty() || cancelledSessions.contains(sessionId)) return
+        if (sessionId.isEmpty() || isSessionCancelled(sessionId)) return
         val wantPartial = data.getBoolean(KEY_WANT_PARTIAL, false)
         mainHandler.removeCallbacks(idleUnloadRunnable)
         runCatching {
             worker.execute {
-                if (cancelledSessions.contains(sessionId)) return@execute
+                if (isSessionCancelled(sessionId)) return@execute
                 try {
                     val partial = engine.feedStreamChunk(sessionId, pcmBytes, wantPartial)
-                    if (!partial.isNullOrEmpty() && replyTo != null && !cancelledSessions.contains(sessionId)) {
+                    if (!partial.isNullOrEmpty() && replyTo != null && !isSessionCancelled(sessionId)) {
                         val bundle = Bundle().apply {
                             putString(KEY_SESSION_ID, sessionId)
                             putString(KEY_TEXT, partial)
@@ -185,7 +228,7 @@ class EchoOfflineAsrService : Service() {
                     replyBundle.putBoolean(KEY_SUCCESS, false)
                     replyBundle.putString(KEY_ERROR, t.message ?: t.javaClass.simpleName)
                 } finally {
-                    cancelledSessions.remove(sessionId)
+                    unmarkSessionCancelled(sessionId)
                     scheduleIdleUnload()
                 }
                 runCatching {
@@ -201,10 +244,7 @@ class EchoOfflineAsrService : Service() {
         if (data == null || destroyed || worker.isShutdown) return
         val sessionId = data.getString(KEY_SESSION_ID).orEmpty()
         if (sessionId.isNotEmpty()) {
-            if (cancelledSessions.size > 32) {
-                cancelledSessions.clear()
-            }
-            cancelledSessions.add(sessionId)
+            markSessionCancelled(sessionId)
         }
         runCatching {
             worker.execute {
@@ -229,12 +269,14 @@ class EchoOfflineAsrService : Service() {
         }
 
         mainHandler.removeCallbacks(idleUnloadRunnable)
+        val pcmPathForCleanup = data.getString(KEY_PCM_PATH).orEmpty()
         runCatching {
             worker.execute {
                 val replyBundle = Bundle().apply {
                     putString(KEY_REQUEST_ID, requestId)
                 }
                 if (isPreview && capturedEpoch != finalRequestEpoch.get()) {
+                    deleteTempPcmSafely(pcmPathForCleanup)
                     replyBundle.putBoolean(KEY_SUCCESS, false)
                     replyBundle.putString(KEY_ERROR, "预览请求已过期")
                     runCatching {
@@ -250,12 +292,15 @@ class EchoOfflineAsrService : Service() {
                     val pcmBytes = if (inlineBytes != null) {
                         inlineBytes
                     } else {
-                        val pcmPath = data.getString(KEY_PCM_PATH).orEmpty()
-                        val pcmFile = File(pcmPath)
+                        val pcmFile = File(pcmPathForCleanup)
                         if (!pcmFile.isFile) {
                             throw IllegalStateException("临时音频文件不存在")
                         }
-                        pcmFile.readBytes()
+                        try {
+                            pcmFile.readBytes()
+                        } finally {
+                            deleteTempPcmSafely(pcmPathForCleanup)
+                        }
                     }
                     val res = engine.transcribePcmTimed(modelId, files, pcmBytes)
                     replyBundle.putBoolean(KEY_SUCCESS, true)
@@ -267,6 +312,7 @@ class EchoOfflineAsrService : Service() {
                     replyBundle.putBoolean(KEY_SUCCESS, false)
                     replyBundle.putString(KEY_ERROR, t.message ?: t.javaClass.simpleName)
                 } finally {
+                    deleteTempPcmSafely(pcmPathForCleanup)
                     scheduleIdleUnload()
                 }
 
@@ -283,7 +329,7 @@ class EchoOfflineAsrService : Service() {
     override fun onDestroy() {
         destroyed = true
         mainHandler.removeCallbacks(idleUnloadRunnable)
-        cancelledSessions.clear()
+        clearCancelledSessions()
         if (!worker.isShutdown) {
             runCatching { worker.execute { engine.unload() } }
             worker.shutdown()
@@ -326,5 +372,6 @@ class EchoOfflineAsrService : Service() {
         const val KEY_DECODE_MS = "decode_ms"
 
         private const val IDLE_UNLOAD_DELAY_MS = 300_000L
+        private const val MAX_CANCELLED_SESSIONS = 64
     }
 }

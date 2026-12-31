@@ -13,9 +13,11 @@ import androidx.annotation.Keep
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.transition.Slide
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.R
+import org.fcitx.fcitx5.android.core.CapabilityFlag
 import org.fcitx.fcitx5.android.core.CapabilityFlags
 import org.fcitx.fcitx5.android.core.FcitxEvent
 import org.fcitx.fcitx5.android.core.FormattedText
@@ -86,8 +88,13 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
     private var lastSymbolType: String by AppPrefs.getInstance().internal.lastSymbolLayout
     private val chineseKeyboardLayoutPref = AppPrefs.getInstance().keyboard.chineseKeyboardLayout
     private var currentIsChineseMode = true
+    private var isPasswordInput = false
     private var hasClientPreedit = false
     private var hasPanelPreedit = false
+    private var clientPreeditText = ""
+    private var panelPreeditText = ""
+    private var lastT9FetchedKey: String? = null
+    private var t9RefreshPending = false
     private var t9SyllablesJob: Job? = null
 
     @Keep
@@ -118,6 +125,7 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
     }
 
     private fun resolvePrimaryLayout(): String {
+        if (isPasswordInput) return TextKeyboard.Name
         return if (currentIsChineseMode && chineseKeyboardLayoutPref.getValue() == KeyboardLayoutMode.T9) {
             T9Keyboard.Name
         } else {
@@ -139,14 +147,39 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
         }
     }
 
-    private fun refreshT9Syllables(composing: Boolean) {
+    private fun scheduleT9SyllablesRefresh(force: Boolean = false) {
         val t9 = currentKeyboard as? T9Keyboard ?: return
-        t9SyllablesJob?.cancel()
+        val composing = hasClientPreedit || hasPanelPreedit
         if (!composing) {
+            t9RefreshPending = false
+            lastT9FetchedKey = null
+            t9SyllablesJob?.cancel()
+            t9SyllablesJob = null
             t9.updateComposingState(false, emptyList())
             return
         }
-        t9SyllablesJob = service.lifecycleScope.launch {
+        val currentKey = "$clientPreeditText\u0000$panelPreeditText"
+        if (!force && currentKey == lastT9FetchedKey && !t9RefreshPending) {
+            return
+        }
+        if (t9RefreshPending && !force) {
+            return
+        }
+        t9RefreshPending = true
+        t9SyllablesJob?.cancel()
+        t9SyllablesJob = service.lifecycleScope.launch(Dispatchers.Main) {
+            t9RefreshPending = false
+            if (!(hasClientPreedit || hasPanelPreedit)) {
+                lastT9FetchedKey = null
+                if (currentKeyboard === t9) {
+                    t9.updateComposingState(false, emptyList())
+                }
+                return@launch
+            }
+            val fetchKey = "$clientPreeditText\u0000$panelPreeditText"
+            if (!force && fetchKey == lastT9FetchedKey) {
+                return@launch
+            }
             val syllables = runCatching {
                 val raw = fcitx.runOnReady {
                     getAddonSubConfig("wowtype", "t9_syllables")
@@ -157,9 +190,25 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
                     ?.filter { it.isNotEmpty() }
                     ?: emptyList()
             }.getOrDefault(emptyList())
-            if (currentKeyboard === t9) {
+            if (currentKeyboard === t9 && (hasClientPreedit || hasPanelPreedit)) {
+                lastT9FetchedKey = fetchKey
                 t9.updateComposingState(true, syllables)
             }
+        }
+    }
+
+    private fun syncT9StateOnAttach(t9: T9Keyboard) {
+        val clientText = runCatching { fcitx.runImmediately { clientPreeditCached.toString() } }.getOrDefault("")
+        val panelText = runCatching { fcitx.runImmediately { inputPanelCached.preedit.toString() } }.getOrDefault("")
+        clientPreeditText = clientText
+        panelPreeditText = panelText
+        hasClientPreedit = clientText.isNotEmpty()
+        hasPanelPreedit = panelText.isNotEmpty()
+        if (hasClientPreedit || hasPanelPreedit) {
+            scheduleT9SyllablesRefresh(force = true)
+        } else {
+            lastT9FetchedKey = null
+            t9.updateComposingState(false, emptyList())
         }
     }
 
@@ -176,6 +225,9 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
     }
 
     private fun detachCurrentLayout() {
+        t9RefreshPending = false
+        t9SyllablesJob?.cancel()
+        t9SyllablesJob = null
         currentKeyboard?.also {
             it.onDetach()
             keyboardView.removeView(it)
@@ -194,6 +246,9 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
             it.onAttach()
             it.onReturnDrawableUpdate(returnKeyDrawable.resourceId)
             it.onInputMethodUpdate(fcitx.runImmediately { inputMethodEntryCached })
+            if (it is T9Keyboard) {
+                syncT9StateOnAttach(it)
+            }
         }
     }
 
@@ -224,6 +279,7 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
     }
 
     override fun onStartInput(info: EditorInfo, capFlags: CapabilityFlags) {
+        isPasswordInput = capFlags.has(CapabilityFlag.Password)
         val targetLayout = when (info.inputType and InputType.TYPE_MASK_CLASS) {
             InputType.TYPE_CLASS_NUMBER -> NumberKeyboard.Name
             InputType.TYPE_CLASS_PHONE -> NumberKeyboard.Name
@@ -248,29 +304,37 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
         if (empty) {
             hasClientPreedit = false
             hasPanelPreedit = false
-        }
-        if (currentKeyboard is T9Keyboard) {
-            refreshT9Syllables(!empty)
+            clientPreeditText = ""
+            panelPreeditText = ""
+            if (currentKeyboard is T9Keyboard) {
+                scheduleT9SyllablesRefresh()
+            }
         }
     }
 
     override fun onClientPreeditUpdate(data: FormattedText) {
-        hasClientPreedit = data.isNotEmpty()
-        if (currentKeyboard is T9Keyboard) {
-            refreshT9Syllables(hasClientPreedit || hasPanelPreedit)
+        val text = data.toString()
+        val changed = text != clientPreeditText
+        clientPreeditText = text
+        hasClientPreedit = text.isNotEmpty()
+        if (currentKeyboard is T9Keyboard && changed) {
+            scheduleT9SyllablesRefresh()
         }
     }
 
     override fun onInputPanelUpdate(data: FcitxEvent.InputPanelEvent.Data) {
-        hasPanelPreedit = data.preedit.isNotEmpty()
-        if (currentKeyboard is T9Keyboard) {
-            refreshT9Syllables(hasClientPreedit || hasPanelPreedit)
+        val text = data.preedit.toString()
+        val changed = text != panelPreeditText
+        panelPreeditText = text
+        hasPanelPreedit = text.isNotEmpty()
+        if (currentKeyboard is T9Keyboard && changed) {
+            scheduleT9SyllablesRefresh()
         }
     }
 
     override fun onCandidateUpdate(data: FcitxEvent.CandidateListEvent.Data) {
         if (currentKeyboard is T9Keyboard && data.candidates.isNotEmpty() && (hasClientPreedit || hasPanelPreedit)) {
-            refreshT9Syllables(true)
+            scheduleT9SyllablesRefresh()
         }
     }
 
@@ -288,12 +352,17 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(), Essentia
             it.keyActionListener = keyActionListener
             it.popupActionListener = popupActionListener
             it.onAttach()
+            if (it is T9Keyboard) {
+                syncT9StateOnAttach(it)
+            }
         }
         notifyBarLayoutChanged()
     }
 
     override fun onDetached() {
+        t9RefreshPending = false
         t9SyllablesJob?.cancel()
+        t9SyllablesJob = null
         currentKeyboard?.let {
             it.onDetach()
             it.keyActionListener = null

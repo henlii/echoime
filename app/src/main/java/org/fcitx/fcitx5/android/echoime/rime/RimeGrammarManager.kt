@@ -107,14 +107,25 @@ object RimeGrammarManager {
         return lines.joinToString("\n").trimEnd() + "\n"
     }
 
+    private fun readCurrentPunctAndTypoPrefs(defaultTypo: Boolean = true): Triple<Boolean, Boolean, Boolean> {
+        val voice = runCatching {
+            org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance().echoVoice
+        }.getOrNull()
+        val typoOn = runCatching { voice?.spellingCorrectionEnabled?.getValue() }.getOrNull() ?: defaultTypo
+        val autoConvert = runCatching { voice?.autoConvertSymbol?.getValue() }.getOrNull() ?: true
+        val autoPair = runCatching { voice?.autoPairPunct?.getValue() }.getOrNull() ?: true
+        return Triple(typoOn, autoConvert, autoPair)
+    }
+
     fun setSpellingCorrection(
         enabled: Boolean,
         extDataDir: File = RimeBootstrap.resolveExtDataDir()
     ): Result<Unit> = synchronized(lock) {
         runCatching {
+            val (latestTypo, autoConvert, autoPair) = readCurrentPunctAndTypoPrefs(defaultTypo = enabled)
             val file = customYamlFile(extDataDir)
             val existing = if (file.isFile) file.readText(Charsets.UTF_8) else null
-            val updated = buildPatchedSpellingCorrectionYaml(existing, enabled)
+            val updated = buildPatchedSpellingCorrectionYaml(existing, latestTypo)
             file.parentFile?.let { parent ->
                 if (!parent.exists()) parent.mkdirs()
             }
@@ -129,10 +140,17 @@ object RimeGrammarManager {
                 tmp.delete()
                 throw e
             }
-            Timber.i("Updated spelling correction: enabled=%s", enabled)
+            Timber.i("Updated spelling correction: enabled=%s", latestTypo)
             val schema = readActiveSchema(extDataDir)
             val fuzzy = readFuzzyFlags(extDataDir)
-            writeWowTypeConfigIni(extDataDir, schema, fuzzy, enabled)
+            writeWowTypeConfigIni(
+                extDataDir = extDataDir,
+                schemaId = schema,
+                enabledFuzzyKeys = fuzzy,
+                typoCorrection = latestTypo,
+                autoConvertSymbol = autoConvert,
+                autoPairPunct = autoPair
+            )
         }
     }
 
@@ -144,6 +162,34 @@ object RimeGrammarManager {
         if (applied.isFailure) return applied
         return RimeSyncController.triggerDeploy()
     }
+
+    suspend fun syncPunctSettingsAndReload(
+        extDataDir: File = RimeBootstrap.resolveExtDataDir()
+    ): Result<Unit> {
+        val applied = synchronized(lock) {
+            runCatching {
+                val schema = readActiveSchema(extDataDir)
+                val fuzzy = readFuzzyFlags(extDataDir)
+                val (typoOn, autoConvertSymbol, autoPairPunct) = readCurrentPunctAndTypoPrefs()
+                writeWowTypeConfigIni(
+                    extDataDir = extDataDir,
+                    schemaId = schema,
+                    enabledFuzzyKeys = fuzzy,
+                    typoCorrection = typoOn,
+                    autoConvertSymbol = autoConvertSymbol,
+                    autoPairPunct = autoPairPunct
+                )
+            }
+        }
+        if (applied.isFailure) return applied
+        return RimeSyncController.triggerReloadPunct()
+    }
+
+    suspend fun setPunctSettingsAndDeploy(
+        @Suppress("UNUSED_PARAMETER") autoConvertSymbol: Boolean,
+        @Suppress("UNUSED_PARAMETER") autoPairPunct: Boolean,
+        extDataDir: File = RimeBootstrap.resolveExtDataDir()
+    ): Result<Unit> = syncPunctSettingsAndReload(extDataDir)
 
     private fun stripManagedBlock(content: String): List<String> {
         if (content.isBlank()) return emptyList()
@@ -279,7 +325,15 @@ object RimeGrammarManager {
         extDataDir: File,
         schemaId: String,
         enabledFuzzyKeys: Set<String>,
-        typoCorrection: Boolean
+        typoCorrection: Boolean,
+        autoConvertSymbol: Boolean = runCatching {
+            org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance()
+                .echoVoice.autoConvertSymbol.getValue()
+        }.getOrDefault(true),
+        autoPairPunct: Boolean = runCatching {
+            org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance()
+                .echoVoice.autoPairPunct.getValue()
+        }.getOrDefault(true)
     ) {
         val wtDir = RimeBootstrap.wowtypeUserDir(extDataDir)
         if (!wtDir.exists()) wtDir.mkdirs()
@@ -290,6 +344,8 @@ object RimeGrammarManager {
             appendLine("schema=$safeSchema")
             appendLine("fuzzy_mask=${fuzzyMaskForKeys(enabledFuzzyKeys)}")
             appendLine("typo_correction=${if (typoCorrection) 1 else 0}")
+            appendLine("auto_convert_symbol=${if (autoConvertSymbol) 1 else 0}")
+            appendLine("auto_pair_punct=${if (autoPairPunct) 1 else 0}")
         }
         writeAtomic(cfgFile, content)
     }
@@ -445,11 +501,15 @@ object RimeGrammarManager {
             }
 
             // 4. 同步写入 WowType config.ini（支持实时热重载）
-            val typoOn = runCatching {
-                org.fcitx.fcitx5.android.data.prefs.AppPrefs.getInstance()
-                    .echoVoice.spellingCorrectionEnabled.getValue()
-            }.getOrDefault(true)
-            writeWowTypeConfigIni(extDataDir, safeSchema, enabledFuzzyKeys, typoOn)
+            val (typoOn, autoConvert, autoPair) = readCurrentPunctAndTypoPrefs()
+            writeWowTypeConfigIni(
+                extDataDir = extDataDir,
+                schemaId = safeSchema,
+                enabledFuzzyKeys = enabledFuzzyKeys,
+                typoCorrection = typoOn,
+                autoConvertSymbol = autoConvert,
+                autoPairPunct = autoPair
+            )
         }
     }
 

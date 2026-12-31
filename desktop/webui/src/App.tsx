@@ -55,16 +55,24 @@ const THEME_PREVIEWS: Record<
 };
 
 const AI_ACTIONS = [
-  { id: "polish", label: "润色" },
-  { id: "fix", label: "纠错" },
-  { id: "concise", label: "精简" },
-  { id: "expand", label: "扩写" },
-  { id: "translate_en", label: "译英文" },
-  { id: "translate_zh", label: "译中文" },
-  { id: "formal", label: "正式语气" },
-  { id: "casual", label: "轻松口语" },
-  { id: "summarize", label: "提炼要点" },
+  { id: "builtin_translate_en", label: "翻译中英" },
+  { id: "builtin_polish", label: "纠错顺句" },
+  { id: "builtin_smart_reply", label: "AI 帮回" },
+  { id: "builtin_summarize", label: "提炼要点" },
+  { id: "builtin_formal", label: "更正式" },
+  { id: "builtin_polite", label: "更委婉" },
+  { id: "builtin_bullets", label: "整理成条" },
+  { id: "builtin_translate_ja", label: "译日文" },
+  { id: "builtin_direct_ask", label: "指令直出" },
 ];
+
+const SECRET_CONFIG_KEYS = new Set<keyof DesktopConfig>([
+  "serverPassword",
+  "scPassword",
+  "rimePassword",
+  "asrApiKey",
+  "llmApiKey",
+]);
 
 function fmtBytes(b: number): string {
   if (!b || b <= 0) return "0 B";
@@ -161,6 +169,8 @@ export default function App() {
   const [transferPeerId, setTransferPeerId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
   const toastIdRef = useRef(0);
+  const dirtyConfigKeysRef = useRef<Map<keyof DesktopConfig, number>>(new Map());
+  const dirtyEditSeqRef = useRef<number>(0);
   const [phraseCode, setPhraseCode] = useState("");
   const [phraseText, setPhraseText] = useState("");
   const [aiInput, setAiInput] = useState("");
@@ -185,7 +195,22 @@ export default function App() {
       if (ev.type === "snapshot") {
         const next = ev.payload as AppSnapshot;
         setSnap(next);
-        setCfg((prev) => prev ?? next.config);
+        setCfg((prev) => {
+          if (!prev) return next.config;
+          const merged: DesktopConfig = { ...prev };
+          const dirty = dirtyConfigKeysRef.current;
+          for (const key of Object.keys(next.config) as (keyof DesktopConfig)[]) {
+            if (SECRET_CONFIG_KEYS.has(key)) {
+              continue;
+            }
+            if (!dirty.has(key)) {
+              (merged as unknown as Record<string, unknown>)[key] = next.config[key];
+            } else if (next.config[key] === prev[key]) {
+              dirty.delete(key);
+            }
+          }
+          return merged;
+        });
         if (next.aiOutputText) setAiOutput(next.aiOutputText);
       } else if (ev.type === "toast") {
         showToast(String(ev.payload ?? ""));
@@ -226,13 +251,27 @@ export default function App() {
 
   const mode: WindowMode = snap?.windowMode ?? "settings";
 
+  const clearDirtyKeys = (keys: (keyof DesktopConfig)[], upToSeq: number) => {
+    for (const k of keys) {
+      const recorded = dirtyConfigKeysRef.current.get(k);
+      if (recorded !== undefined && recorded <= upToSeq) {
+        dirtyConfigKeysRef.current.delete(k);
+      }
+    }
+  };
+
   const patchCfg = (patch: Partial<DesktopConfig>) => {
+    const seq = ++dirtyEditSeqRef.current;
+    for (const k of Object.keys(patch) as (keyof DesktopConfig)[]) {
+      dirtyConfigKeysRef.current.set(k, seq);
+    }
     setCfg((prev) => (prev ? { ...prev, ...patch } : prev));
   };
 
   const saveAppearance = async (override?: Partial<DesktopConfig>) => {
     if (!cfg) return;
     const merged = { ...cfg, ...(override ?? {}) };
+    const saveSeq = dirtyEditSeqRef.current;
     setCfg(merged);
     await invoke("save_appearance", {
       imeThemeId: merged.imeThemeId,
@@ -251,17 +290,37 @@ export default function App() {
       tradToggleHotkey: merged.tradToggleHotkey,
       punctToggleHotkey: merged.punctToggleHotkey,
     });
+    clearDirtyKeys([
+      "imeThemeId",
+      "imeHorizontal",
+      "imeFontSize",
+      "imeShowFloatingBar",
+      "imeShowModePill",
+      "fontFace",
+      "cornerRadius",
+      "roundCorner",
+      "borderWidth",
+      "pageSize",
+      "switchKey",
+      "shiftMode",
+      "pageCommaPeriod",
+      "tradToggleHotkey",
+      "punctToggleHotkey",
+    ], saveSeq);
   };
 
   const saveInputSettings = async (override?: Partial<DesktopConfig>) => {
     if (!cfg) return;
     const merged = { ...cfg, ...(override ?? {}) };
+    const saveSeq = dirtyEditSeqRef.current;
     setCfg(merged);
     await invoke("save_input_settings", {
       inputSchema: merged.inputSchema,
       enableCorrection: merged.enableCorrection,
       imeEmojiEnabled: merged.imeEmojiEnabled,
       imeAutoSpaceCnEn: merged.imeAutoSpaceCnEn,
+      imeAutoConvertSymbol: merged.imeAutoConvertSymbol,
+      imeAutoPairPunct: merged.imeAutoPairPunct,
       imeRememberAppMode: merged.imeRememberAppMode,
       offlinePrivacyMode: merged.offlinePrivacyMode,
       fuzzyZhChSh: merged.fuzzyZhChSh,
@@ -274,11 +333,31 @@ export default function App() {
       fuzzyIanIang: merged.fuzzyIanIang,
       fuzzyUanUang: merged.fuzzyUanUang,
     });
+    clearDirtyKeys([
+      "inputSchema",
+      "enableCorrection",
+      "imeEmojiEnabled",
+      "imeAutoSpaceCnEn",
+      "imeAutoConvertSymbol",
+      "imeAutoPairPunct",
+      "imeRememberAppMode",
+      "offlinePrivacyMode",
+      "fuzzyZhChSh",
+      "fuzzyLN",
+      "fuzzyFH",
+      "fuzzyRL",
+      "fuzzyAnAng",
+      "fuzzyEnEng",
+      "fuzzyInIng",
+      "fuzzyIanIang",
+      "fuzzyUanUang",
+    ], saveSeq);
   };
 
   const saveModelConfig = async (override?: Partial<DesktopConfig>) => {
     if (!cfg) return;
     const merged = { ...cfg, ...(override ?? {}) };
+    const saveSeq = dirtyEditSeqRef.current;
     setCfg(merged);
     await invoke("save_model_config", {
       voiceHotkey: merged.voiceHotkey,
@@ -299,10 +378,30 @@ export default function App() {
       llmModel: merged.llmModel,
       modelMirrorPrefix: merged.modelMirrorPrefix,
     });
+    clearDirtyKeys([
+      "voiceHotkey",
+      "aiHotkey",
+      "clipboardHotkey",
+      "asrMode",
+      "asrPrimaryUrl",
+      "asrBackupUrl",
+      "asrApiKey",
+      "asrModel",
+      "asrLanguage",
+      "offlineAsrModelId",
+      "offlineAsrCliPath",
+      "llmPostProcessEnabled",
+      "llmPrimaryUrl",
+      "llmBackupUrl",
+      "llmApiKey",
+      "llmModel",
+      "modelMirrorPrefix",
+    ], saveSeq);
   };
 
   const saveSyncConfig = async () => {
     if (!cfg) return;
+    const saveSeq = dirtyEditSeqRef.current;
     await invoke("save_sync_config", {
       serverPrimaryUrl: cfg.serverPrimaryUrl,
       serverBackupUrl: cfg.serverBackupUrl,
@@ -324,16 +423,39 @@ export default function App() {
       rimeSyncIntervalMin: cfg.rimeSyncIntervalMin,
       downloadsDir: cfg.downloadsDir,
     });
+    clearDirtyKeys([
+      "serverPrimaryUrl",
+      "serverBackupUrl",
+      "serverUsername",
+      "serverPassword",
+      "useSeparateEndpoints",
+      "scEnabled",
+      "scPrimaryUrl",
+      "scBackupUrl",
+      "scUsername",
+      "scPassword",
+      "rimeEnabled",
+      "rimePrimaryUrl",
+      "rimeBackupUrl",
+      "rimeUsername",
+      "rimePassword",
+      "displayName",
+      "deviceId",
+      "rimeSyncIntervalMin",
+      "downloadsDir",
+    ], saveSeq);
   };
 
   const saveUpdatePrefs = async (override?: Partial<DesktopConfig>) => {
     if (!cfg) return;
     const merged = { ...cfg, ...(override ?? {}) };
+    const saveSeq = dirtyEditSeqRef.current;
     setCfg(merged);
     await invoke("save_update_config", {
       autoUpdate: merged.autoUpdate,
       updateManifestUrl: merged.updateManifestUrl,
     });
+    clearDirtyKeys(["autoUpdate", "updateManifestUrl"], saveSeq);
   };
 
   if (!snap || !cfg) {
@@ -883,6 +1005,24 @@ export default function App() {
                     onChange={(v) => saveInputSettings({ imeAutoSpaceCnEn: v })}
                   />
                 </SettingRow>
+                <SettingRow
+                  label="符号自动转换"
+                  desc="数字间部分符号处理为英文标点，例如 12：00 替换为 12:00"
+                >
+                  <ToggleSwitch
+                    checked={cfg.imeAutoConvertSymbol !== false}
+                    onChange={(v) => saveInputSettings({ imeAutoConvertSymbol: v })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="符号自动补全"
+                  desc="自动补全成对符号的右半部分，例如输入左括号（ 时，将自动补全右括号 ）"
+                >
+                  <ToggleSwitch
+                    checked={cfg.imeAutoPairPunct !== false}
+                    onChange={(v) => saveInputSettings({ imeAutoPairPunct: v })}
+                  />
+                </SettingRow>
               </SettingCard>
 
               <CollapsibleSection
@@ -909,10 +1049,18 @@ export default function App() {
                       checked={cfg.dictAutoUpdate !== false}
                       onChange={async (v) => {
                         patchCfg({ dictAutoUpdate: v });
-                        await invoke("save_dict_config", {
-                          dictAutoUpdate: v,
-                          dictManifestUrl: cfg.dictManifestUrl ?? "",
-                        });
+                        const saveSeq = dirtyEditSeqRef.current;
+                        try {
+                          await invoke("save_dict_config", {
+                            dictAutoUpdate: v,
+                            dictManifestUrl: cfg.dictManifestUrl ?? "",
+                          });
+                          clearDirtyKeys(["dictAutoUpdate", "dictManifestUrl"], saveSeq);
+                        } catch (err) {
+                          showToast(
+                            err instanceof Error ? err.message : String(err || "保存词库设置失败")
+                          );
+                        }
                       }}
                     />
                   </div>
@@ -947,12 +1095,21 @@ export default function App() {
                     />
                     <PillButton
                       variant="primary"
-                      onClick={() =>
+                      onClick={() => {
+                        const saveSeq = dirtyEditSeqRef.current;
                         invoke("save_dict_config", {
                           dictAutoUpdate: cfg.dictAutoUpdate !== false,
                           dictManifestUrl: cfg.dictManifestUrl ?? "",
                         })
-                      }
+                          .then(() =>
+                            clearDirtyKeys(["dictAutoUpdate", "dictManifestUrl"], saveSeq)
+                          )
+                          .catch((err) =>
+                            showToast(
+                              err instanceof Error ? err.message : String(err || "保存词库设置失败")
+                            )
+                          );
+                      }}
                     >
                       保存
                     </PillButton>
@@ -1313,7 +1470,7 @@ export default function App() {
               >
                 <div className="p-5 space-y-3.5">
                   <div className="flex flex-wrap gap-1.5">
-                    {AI_ACTIONS.map((a) => (
+                    {(snap.aiActions?.length ? snap.aiActions : AI_ACTIONS).map((a) => (
                       <PillButton
                         key={a.id}
                         disabled={snap.aiBusy}
@@ -1322,7 +1479,13 @@ export default function App() {
                             actionId: a.id,
                             inputText: aiInput,
                             styleBucket: aiStyle,
-                          })
+                          }).catch((err) =>
+                            showToast(
+                              err instanceof Error
+                                ? err.message
+                                : String(err || "执行 AI 动作失败")
+                            )
+                          )
                         }
                       >
                         {a.label}
@@ -1404,12 +1567,23 @@ export default function App() {
                   />
                   <PillButton
                     variant="primary"
-                    onClick={() =>
+                    onClick={() => {
+                      const saveSeq = dirtyEditSeqRef.current;
                       invoke("save_style_profiles", {
                         work: cfg.styleProfileWork,
                         casual: cfg.styleProfileCasual,
                       })
-                    }
+                        .then(() =>
+                          clearDirtyKeys(["styleProfileWork", "styleProfileCasual"], saveSeq)
+                        )
+                        .catch((err) =>
+                          showToast(
+                            err instanceof Error
+                              ? err.message
+                              : String(err || "保存风格画像失败")
+                          )
+                        );
+                    }}
                   >
                     保存风格画像
                   </PillButton>
@@ -1587,10 +1761,13 @@ export default function App() {
                       checked={Boolean(cfg.explorerContextMenuEnabled)}
                       onChange={async (v) => {
                         patchCfg({ explorerContextMenuEnabled: v });
+                        const saveSeq = dirtyEditSeqRef.current;
                         try {
                           await invoke("set_explorer_context_menu", { enabled: v });
+                          clearDirtyKeys(["explorerContextMenuEnabled"], saveSeq);
                         } catch (err) {
                           patchCfg({ explorerContextMenuEnabled: !v });
+                          clearDirtyKeys(["explorerContextMenuEnabled"], dirtyEditSeqRef.current);
                           showToast(err instanceof Error ? err.message : String(err || "更新右键菜单失败"));
                         }
                       }}

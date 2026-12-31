@@ -103,7 +103,7 @@ impl BigramLm {
     }
 
     pub fn add_unigram(&mut self, word: &str, count: f64) {
-        if count <= 0.0 {
+        if !count.is_finite() || count <= 0.0 {
             return;
         }
         let slot = self.unigram.entry(word.to_string()).or_insert(0.0);
@@ -115,7 +115,7 @@ impl BigramLm {
     }
 
     pub fn add_bigram(&mut self, prev: &str, cur: &str, count: f64) {
-        if count <= 0.0 {
+        if !count.is_finite() || count <= 0.0 {
             return;
         }
         self.bigram
@@ -155,6 +155,9 @@ impl BigramLm {
             let count: f64 = count
                 .parse()
                 .with_context(|| format!("第 {} 行计数不是数字: {count}", line_no + 1))?;
+            if !count.is_finite() || count < 0.0 {
+                bail!("第 {} 行计数必须是非负有限数: {count}", line_no + 1);
+            }
             lm.add_bigram(prev, cur, count);
             lm.add_unigram(prev, count);
             lm.add_unigram(cur, count);
@@ -307,9 +310,13 @@ impl ArpaLm {
                         .trim()
                         .parse()
                         .with_context(|| format!("ARPA 第 {} 行一元概率非法", line_no + 1))?;
+                    if !log10.is_finite() {
+                        bail!("ARPA 第 {} 行一元概率不是有限数", line_no + 1);
+                    }
                     let backoff = cols
                         .get(2)
                         .and_then(|s| s.trim().parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
                         .unwrap_or(0.0);
                     lm.unigram.insert(cols[1].to_string(), (log10, backoff));
                 }
@@ -322,6 +329,9 @@ impl ArpaLm {
                         .trim()
                         .parse()
                         .with_context(|| format!("ARPA 第 {} 行二元概率非法", line_no + 1))?;
+                    if !log10.is_finite() {
+                        bail!("ARPA 第 {} 行二元概率不是有限数", line_no + 1);
+                    }
                     let mut words = cols[1].split_whitespace();
                     let (Some(a), Some(b)) = (words.next(), words.next()) else {
                         continue;
@@ -490,6 +500,30 @@ ngram 2=2
         assert!(lm.total() > 0.0);
         assert_eq!(lm.vocab(), 2);
     }
+
+    #[test]
+    fn rejects_non_finite_values() {
+        let mut lm = BigramLm::new();
+        lm.add_unigram("你", f64::NAN);
+        lm.add_unigram("你", f64::INFINITY);
+        lm.add_bigram("你", "好", f64::NAN);
+        lm.add_bigram("你", "好", f64::INFINITY);
+        assert_eq!(lm.vocab(), 0);
+        assert_eq!(lm.total(), 0.0);
+        assert!(!lm.has_bigram("你", "好"));
+
+        assert!(BigramLm::from_bigram_tsv_str("你\t好\tNaN\n").is_err());
+        assert!(BigramLm::from_bigram_tsv_str("你\t好\tinf\n").is_err());
+        assert!(BigramLm::from_bigram_tsv_str("你\t好\t-1\n").is_err());
+
+        let bad_arpa_uni = "\\1-grams:\nNaN\t你\n\\end\\\n";
+        assert!(ArpaLm::from_arpa_str(bad_arpa_uni).is_err());
+        let bad_arpa_bi = "\\1-grams:\n-1.0\t你\n\\2-grams:\ninf\t你 好\n\\end\\\n";
+        assert!(ArpaLm::from_arpa_str(bad_arpa_bi).is_err());
+        let bad_arpa_bow = "\\1-grams:\n-1.0\t你\tNaN\n\\end\\\n";
+        let arpa = ArpaLm::from_arpa_str(bad_arpa_bow).unwrap();
+        assert!(arpa.score(Some("你"), "好").is_finite());
+    }
 }
 
 /// 领域词级模型的默认权重（[`MixedLm`]）。Tatoeba 上 0.2–0.4 都试过，0.4 在领域内最好、领域外不掉。
@@ -517,7 +551,11 @@ impl MixedLm {
         Self {
             general,
             domain,
-            weight: weight.clamp(0.0, 1.0),
+            weight: if weight.is_finite() {
+                weight.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
         }
     }
 }

@@ -1468,10 +1468,20 @@ where
                     .unwrap_or(false);
                 match code {
                     200..=299 => {
+                        use std::io::Read as _;
+                        const MAX_LLM_JSON_BODY_BYTES: u64 = 4 * 1024 * 1024;
+                        const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+                        const MAX_LLM_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
                         if is_json {
-                            let raw = resp
-                                .text()
+                            let mut buf = Vec::new();
+                            resp.take(MAX_LLM_JSON_BODY_BYTES + 1)
+                                .read_to_end(&mut buf)
                                 .map_err(|e| SyncError::Retryable(format!("读取响应失败：{e}")))?;
+                            if buf.len() as u64 > MAX_LLM_JSON_BODY_BYTES {
+                                return Err(SyncError::NonRetryable("LLM 响应体积超过上限".to_string()));
+                            }
+                            let raw = String::from_utf8_lossy(&buf);
                             let content = extract_json_chat_content(&raw)
                                 .ok_or_else(|| SyncError::NonRetryable("LLM 响应缺少内容字段".to_string()))?;
                             on_progress(&content);
@@ -1485,17 +1495,27 @@ where
                                 break;
                             }
                             line.clear();
-                            let n = reader.read_line(&mut line).map_err(|e| {
-                                SyncError::Retryable(format!("流式读取中断：{e}"))
-                            })?;
+                            let n = reader
+                                .by_ref()
+                                .take((MAX_SSE_LINE_BYTES + 1) as u64)
+                                .read_line(&mut line)
+                                .map_err(|e| {
+                                    SyncError::Retryable(format!("流式读取中断：{e}"))
+                                })?;
                             if n == 0 {
                                 break;
+                            }
+                            if n > MAX_SSE_LINE_BYTES {
+                                return Err(SyncError::NonRetryable("LLM 流式单行超过安全上限".to_string()));
                             }
                             let trimmed = line.trim();
                             if trimmed == "data: [DONE]" {
                                 break;
                             }
                             if let Some(delta) = parse_sse_delta_line(trimmed) {
+                                if acc.len().saturating_add(delta.len()) > MAX_LLM_OUTPUT_BYTES {
+                                    return Err(SyncError::NonRetryable("LLM 输出内容超过安全上限".to_string()));
+                                }
                                 acc.push_str(&delta);
                                 on_progress(&acc);
                             }
@@ -1512,7 +1532,10 @@ where
                         "LLM 认证失败（HTTP {code}），请检查 API Key"
                     ))),
                     400..=499 => {
-                        let body = resp.text().unwrap_or_default();
+                        use std::io::Read as _;
+                        let mut err_buf = Vec::new();
+                        let _ = resp.take(8 * 1024).read_to_end(&mut err_buf);
+                        let body = String::from_utf8_lossy(&err_buf);
                         Err(SyncError::NonRetryable(format!(
                             "LLM 请求失败（HTTP {code}）：{}",
                             body.chars().take(160).collect::<String>()

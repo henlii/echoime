@@ -46,10 +46,12 @@ jobs:
           gh release download dict-packs-latest --dir /tmp/prev-dicts --clobber || true
 
       - name: Run self-test and curate dictionaries
+        env:
+          INPUT_FORCE: ${{ inputs.force }}
         run: |
           python3 scripts/curate-dicts.py --self-test
           FORCE_FLAG=""
-          if [ "${{ inputs.force }}" = "true" ]; then
+          if [ "$INPUT_FORCE" = "true" ]; then
             FORCE_FLAG="--force"
           fi
           python3 scripts/curate-dicts.py \
@@ -62,11 +64,12 @@ jobs:
       - name: Publish rolling dict-packs-latest release (non-latest)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_FORCE: ${{ inputs.force }}
         run: |
           if [ -f /tmp/prev-dicts/dict-manifest.json ]; then
             PREV_HASH=$(python3 -c 'import json; d=json.load(open("/tmp/prev-dicts/dict-manifest.json")); print(json.dumps(d.get("packs",[]), sort_keys=True))' | sha256sum | awk '{print $1}')
             NEW_HASH=$(python3 -c 'import json; d=json.load(open("/tmp/new-dicts/dict-manifest.json")); print(json.dumps(d.get("packs",[]), sort_keys=True))' | sha256sum | awk '{print $1}')
-            if [ "$PREV_HASH" = "$NEW_HASH" ] && [ "${{ inputs.force }}" != "true" ]; then
+            if [ "$PREV_HASH" = "$NEW_HASH" ] && [ "$INPUT_FORCE" != "true" ]; then
               echo "No dictionary pack changes detected; skipping release upload."
               exit 0
             fi

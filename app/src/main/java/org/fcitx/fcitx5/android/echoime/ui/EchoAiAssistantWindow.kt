@@ -31,7 +31,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.Call
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
@@ -109,8 +108,10 @@ class EchoAiAssistantWindow : InputWindow.ExtendedInputWindow<EchoAiAssistantWin
     private var lastStyleSourceTag: String = ""
 
     private var activeJob: Job? = null
+    private var attachLoadJob: Job? = null
+    private var requestSeq: Long = 0L
     @Volatile
-    private var activeCall: Call? = null
+    private var activeCancel: (() -> Unit)? = null
     private var presetPopup: PopupMenu? = null
 
     private val sourceToggleText by lazy {
@@ -446,6 +447,8 @@ class EchoAiAssistantWindow : InputWindow.ExtendedInputWindow<EchoAiAssistantWin
 
     override fun onAttached() {
         cancelRunningRequest()
+        attachLoadJob?.cancel()
+        attachLoadJob = null
         activeAction = null
         lastResultText = ""
         lastUsedStyleHistory = false
@@ -457,7 +460,7 @@ class EchoAiAssistantWindow : InputWindow.ExtendedInputWindow<EchoAiAssistantWin
         refreshStyleBucketLabel()
         rebuildActionChips()
 
-        service.lifecycleScope.launch {
+        attachLoadJob = service.lifecycleScope.launch {
             clipboardText = loadRecentClipboardText()
             currentSource = chooseInitialSource()
             refreshSourceButtonLabel()
@@ -466,6 +469,8 @@ class EchoAiAssistantWindow : InputWindow.ExtendedInputWindow<EchoAiAssistantWin
     }
 
     override fun onDetached() {
+        attachLoadJob?.cancel()
+        attachLoadJob = null
         cancelRunningRequest()
         presetPopup?.dismiss()
         presetPopup = null
@@ -731,6 +736,7 @@ class EchoAiAssistantWindow : InputWindow.ExtendedInputWindow<EchoAiAssistantWin
         }
 
         cancelRunningRequest()
+        val seq = ++requestSeq
         activeAction = action
         lastResultText = ""
         lastUsedStyleHistory = false
@@ -794,13 +800,13 @@ class EchoAiAssistantWindow : InputWindow.ExtendedInputWindow<EchoAiAssistantWin
                     userContent = userPayload,
                     model = llmModel,
                     temperature = if (action.mode == EchoAiActionMode.SMART_REPLY) 0.45 else 0.3,
-                    onCallCreated = { call -> activeCall = call },
+                    onCancelReady = { cancelFn -> activeCancel = cancelFn },
                     onDelta = { acc ->
                         val now = SystemClock.elapsedRealtime()
                         if (now - lastUiUpdateMs >= 45L) {
                             lastUiUpdateMs = now
                             service.lifecycleScope.launch(Dispatchers.Main) {
-                                if (activeAction?.id == action.id) {
+                                if (requestSeq == seq && activeAction?.id == action.id) {
                                     bodyTextView.text = acc
                                 }
                             }
@@ -808,7 +814,8 @@ class EchoAiAssistantWindow : InputWindow.ExtendedInputWindow<EchoAiAssistantWin
                     }
                 )
             }
-            activeCall = null
+            activeCancel = null
+            if (requestSeq != seq) return@launch
 
             val elapsedSec = String.format(Locale.ROOT, "%.1fs", (SystemClock.elapsedRealtime() - startedMs) / 1000.0)
             result.onSuccess { finalText ->
@@ -1004,8 +1011,9 @@ class EchoAiAssistantWindow : InputWindow.ExtendedInputWindow<EchoAiAssistantWin
     }
 
     private fun cancelRunningRequest() {
-        activeCall?.cancel()
-        activeCall = null
+        requestSeq++
+        activeCancel?.invoke()
+        activeCancel = null
         activeJob?.cancel()
         activeJob = null
     }

@@ -37,6 +37,8 @@ struct WowTypeState : public InputContextProperty {
 
     WowtypeSession *session_ = nullptr;
     bool engineAttached_ = false;
+    bool sensitiveSuppressed_ = false;
+    bool passwordHalfwidth_ = false;
 };
 
 class WowTypeEngine final : public InputMethodEngineV2 {
@@ -58,13 +60,15 @@ public:
     void forgetCandidate(InputContext *ic, size_t globalIndex);
     void changePage(InputContext *ic, bool backward);
 
-    WowtypeSessionConfig sessionConfig() const;
+    WowtypeSessionConfig sessionConfig(bool sensitive = false, bool forceHalfwidth = false) const;
     WowtypeEngineHandle *waitEngineReady(int timeoutMs);
 
 private:
     void loadEngineBackground();
     void associateWorkerLoop();
     void applyIniConfigLocked(WowtypeEngineHandle *eng);
+    void reloadPunctConfig();
+    void reconfigureActiveSessions();
     void loadCustomPhrasesLocked(WowtypeEngineHandle *eng);
     void loadExtraDictsLocked(WowtypeEngineHandle *eng);
     void importRimeUserdbOnceLocked(WowtypeEngineHandle *eng);
@@ -113,6 +117,8 @@ private:
 
     std::atomic<bool> traditional_{false};
     std::atomic<bool> t9Mode_{false};
+    std::atomic<bool> autoConvertSymbol_{true};
+    std::atomic<bool> autoPairPunct_{true};
     int learnedSinceSave_ = 0;
     uint64_t lastSaveMs_ = 0;
 };

@@ -15,6 +15,8 @@ pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
     "https://github.com/henlii/echoime/releases/latest/download/update-manifest.json";
 pub const UPDATE_CHECK_INTERVAL_MS: u64 = 10 * 60 * 1000;
 pub const AUTO_UPDATE_TASK_NAME: &str = "EchoIME_AutoUpdate";
+const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,10 +81,55 @@ pub fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+fn parse_semver_full(v: &str) -> Option<((u64, u64, u64), Option<Vec<String>>)> {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let no_build = clean.split('+').next()?.trim();
+    let (core, pre) = match no_build.split_once('-') {
+        Some((c, p)) => (
+            c.trim(),
+            Some(
+                p.split('.')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>(),
+            ),
+        ),
+        None => (no_build, None),
+    };
+    let tuple = parse_semver_tuple(core)?;
+    let pre = pre.filter(|v| !v.is_empty());
+    Some((tuple, pre))
+}
+
+fn compare_prerelease(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => x.cmp(y),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 pub fn is_newer_version(remote: &str, current: &str) -> bool {
-    match (parse_semver_tuple(remote), parse_semver_tuple(current)) {
-        (Some(r), Some(c)) => r > c,
-        _ => false,
+    let (Some((r_core, r_pre)), Some((c_core, c_pre))) =
+        (parse_semver_full(remote), parse_semver_full(current))
+    else {
+        return false;
+    };
+    match r_core.cmp(&c_core) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match (r_pre, c_pre) {
+            (None, Some(_)) => true,
+            (Some(_), None) | (None, None) => false,
+            (Some(rp), Some(cp)) => compare_prerelease(&rp, &cp) == std::cmp::Ordering::Greater,
+        },
     }
 }
 
@@ -112,13 +159,53 @@ pub fn candidate_urls(url: &str, mirror_prefix: &str) -> Vec<String> {
     }
 }
 
+fn is_private_or_loopback_host(parsed: &url::Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => {
+            if ip.is_loopback() {
+                return true;
+            }
+            let o = ip.octets();
+            o[0] == 10
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 pub fn validate_http_url(url: &str) -> Result<(), String> {
     let u = url.trim();
-    if u.starts_with("https://") || u.starts_with("http://") {
-        Ok(())
-    } else {
-        Err("更新地址必须为 http:// 或 https:// 协议".to_string())
+    let parsed = url::Url::parse(u).map_err(|_| "更新地址格式无效".to_string())?;
+    match parsed.scheme() {
+        "https" if parsed.host().is_some() => Ok(()),
+        "http" if is_private_or_loopback_host(&parsed) => Ok(()),
+        "http" => Err("公网更新地址必须使用 https:// 协议（仅局域网或本机私有地址允许 http://）".to_string()),
+        _ => Err("更新地址必须为 https://（或私有网络 http://）协议".to_string()),
     }
+}
+
+fn safe_update_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("更新请求重定向次数过多");
+        }
+        let next = attempt.url();
+        if next.scheme() != "https" && next.scheme() != "http" {
+            return attempt.error("禁止重定向到非 HTTP(S) 协议");
+        }
+        let came_from_https = attempt.previous().iter().any(|u| u.scheme() == "https");
+        if came_from_https && next.scheme() != "https" {
+            return attempt.error("禁止从 HTTPS 降级重定向到 HTTP");
+        }
+        if validate_http_url(next.as_str()).is_err() {
+            return attempt.error("禁止重定向到不安全的更新地址");
+        }
+        attempt.follow()
+    })
 }
 
 pub fn effective_manifest_url(cfg: &AppConfig) -> String {
@@ -148,6 +235,7 @@ pub fn check_for_update(cfg: &AppConfig, force: bool) -> Result<Option<Available
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
+        .redirect(safe_update_redirect_policy())
         .user_agent(format!("EchoIME-Desktop/{}", current_app_version()))
         .build()
         .map_err(|e| format!("初始化网络客户端失败：{e}"))?;
@@ -156,20 +244,35 @@ pub fn check_for_update(cfg: &AppConfig, force: bool) -> Result<Option<Available
     let mut saw_404 = false;
     let mut manifest_opt: Option<UpdateManifest> = None;
     for url in &urls {
+        if let Err(e) = validate_http_url(url) {
+            last_err = e;
+            continue;
+        }
         match client
             .get(url)
             .header("Cache-Control", "no-cache")
             .send()
         {
-            Ok(resp) if resp.status().is_success() => match resp.json::<UpdateManifest>() {
-                Ok(m) => {
-                    manifest_opt = Some(m);
-                    break;
+            Ok(resp) if resp.status().is_success() => {
+                let mut raw_buf = Vec::new();
+                match resp.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut raw_buf) {
+                    Ok(_) if raw_buf.len() as u64 > MAX_MANIFEST_BYTES => {
+                        last_err = "更新清单体积超过安全上限".to_string();
+                    }
+                    Ok(_) => match serde_json::from_slice::<UpdateManifest>(&raw_buf) {
+                        Ok(m) => {
+                            manifest_opt = Some(m);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = format!("解析更新清单 JSON 失败：{e}");
+                        }
+                    },
+                    Err(e) => {
+                        last_err = format!("读取更新清单失败：{e}");
+                    }
                 }
-                Err(e) => {
-                    last_err = format!("解析更新清单 JSON 失败：{e}");
-                }
-            },
+            }
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if code == 404 {
@@ -268,6 +371,7 @@ where
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
+        .redirect(safe_update_redirect_policy())
         .user_agent(format!("EchoIME-Desktop/{}", current_app_version()))
         .build()
         .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
@@ -275,6 +379,10 @@ where
     let mut last_err = String::new();
     let mut downloaded_ok = false;
     for (idx, dl_url) in dl_urls.iter().enumerate() {
+        if let Err(e) = validate_http_url(dl_url) {
+            last_err = e;
+            continue;
+        }
         if cancel_flag.load(Ordering::Relaxed) {
             let _ = fs::remove_file(&part_path);
             return Err("已取消更新下载".to_string());
@@ -298,6 +406,12 @@ where
                 continue;
             }
         };
+        if let Some(cl) = resp.content_length() {
+            if cl > MAX_INSTALLER_BYTES {
+                last_err = "安装包体积超过安全上限".to_string();
+                continue;
+            }
+        }
         let total = resp.content_length().unwrap_or(update.size);
         let mut file = File::create(&part_path).map_err(|e| format!("创建临时安装包失败：{e}"))?;
         let mut hasher = Sha256::new();
@@ -314,13 +428,18 @@ where
             match resp.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    downloaded = downloaded.saturating_add(n as u64);
+                    if downloaded > MAX_INSTALLER_BYTES {
+                        last_err = "安装包体积超过安全上限".to_string();
+                        read_failed = true;
+                        break;
+                    }
                     if let Err(e) = file.write_all(&buf[..n]) {
                         drop(file);
                         let _ = fs::remove_file(&part_path);
                         return Err(format!("写入安装包失败：{e}"));
                     }
                     hasher.update(&buf[..n]);
-                    downloaded += n as u64;
                     on_progress(UpdateDownloadProgress {
                         version: update.version.clone(),
                         downloaded_bytes: downloaded,
@@ -372,10 +491,8 @@ where
         });
     }
 
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
-    }
-    fs::rename(&part_path, &final_path).map_err(|e| format!("保存安装包失败：{e}"))?;
+    crate::config::atomic_rename_replace(&part_path, &final_path)
+        .map_err(|e| format!("保存安装包失败：{e}"))?;
     Ok(final_path)
 }
 
@@ -425,16 +542,9 @@ pub fn write_staged_update(
         sha256: update.sha256.trim().to_ascii_lowercase(),
         file_name: file_name.to_string(),
     };
-    let dir = updates_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败：{e}"))?;
     let path = staged_update_path();
-    let tmp = dir.join("staged_update.json.tmp");
     let raw = serde_json::to_string_pretty(&staged).map_err(|e| e.to_string())?;
-    fs::write(&tmp, raw.as_bytes()).map_err(|e| format!("写入更新元数据失败：{e}"))?;
-    if path.exists() {
-        let _ = fs::remove_file(&path);
-    }
-    fs::rename(&tmp, &path).map_err(|e| format!("保存更新元数据失败：{e}"))?;
+    crate::config::write_bytes_atomic(&path, raw.as_bytes())?;
     Ok(path)
 }
 
@@ -622,6 +732,11 @@ mod tests {
         assert!(is_newer_version("v1.0.0", "0.9.9"));
         assert!(!is_newer_version("v0.4.0", "0.4.0"));
         assert!(!is_newer_version("0.3.9", "0.4.0"));
+        assert!(is_newer_version("0.5.0", "0.5.0-beta.1"));
+        assert!(!is_newer_version("0.5.0-beta.1", "0.5.0"));
+        assert!(is_newer_version("0.5.0-beta.2", "0.5.0-beta.1"));
+        assert!(is_newer_version("0.5.0-rc.1", "0.5.0-beta.9"));
+        assert!(!is_newer_version("0.5.0-beta.1", "0.5.0-beta.1"));
     }
 
     #[test]
@@ -651,6 +766,8 @@ mod tests {
     fn rejects_non_http_update_url() {
         assert!(validate_http_url("https://example.com/a.exe").is_ok());
         assert!(validate_http_url("http://127.0.0.1:8080/m.json").is_ok());
+        assert!(validate_http_url("http://192.168.1.10:8080/m.json").is_ok());
+        assert!(validate_http_url("http://example.com/a.exe").is_err());
         assert!(validate_http_url("file:///C:/evil.exe").is_err());
     }
 
